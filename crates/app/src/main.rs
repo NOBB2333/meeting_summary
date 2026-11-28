@@ -57,7 +57,7 @@ struct LiveModelSnapshot {
     plan: opencap_asr::LiveModelPlan,
     availability: opencap_asr::ModelAvailability,
     files: Vec<(PathBuf, same_file::Handle, bool)>,
-    directories: Vec<PathBuf>,
+    directories: Vec<(PathBuf, same_file::Handle)>,
     punctuation_may_download: bool,
     owner_events: Option<crossbeam_channel::Receiver<opencap_asr::AsrEvent>>,
     revision_pending: bool,
@@ -403,7 +403,7 @@ impl LiveModelSnapshot {
                     plan.revision_model.directory(),
                     plan.revision_model.files(),
                     false,
-                ) || !matches!(
+                )? || !matches!(
                     model_install_journal_exists(root, plan.revision_model.directory()),
                     Ok(false)
                 ))
@@ -426,7 +426,7 @@ impl LiveModelSnapshot {
                             "punctuation",
                             &["model.int8.onnx"],
                             true,
-                        ) {
+                        )? {
                             break;
                         }
                     }
@@ -445,6 +445,7 @@ impl LiveModelSnapshot {
             if plan.context_revision && !plan.revision_model.ready(&snapshot.root) {
                 plan.context_revision = false;
             }
+            snapshot.verify_for_start()?;
             snapshot.plan = plan;
             snapshot.revision_pending = plan.context_revision;
             Ok(())
@@ -464,36 +465,34 @@ impl LiveModelSnapshot {
         self.link_files(&kind.path(root), kind.directory(), kind.files(), false)
     }
 
-    // Build optional resources under a name the worker never uses. A failed
-    // link or validation cannot leave a partial optional model at its path.
+    // The root is private and no worker sees it before construction succeeds.
+    // Create the final directory directly: Windows cannot rename a directory
+    // while the pinned files inside it have open identity handles.
     fn link_optional(
         &mut self,
         source: &std::path::Path,
         name: &str,
         files: &[&str],
         runtime: bool,
-    ) -> bool {
-        let staging_name = format!(".optional-{}", new_stable_id());
+    ) -> anyhow::Result<bool> {
         let first_file = self.files.len();
         let first_directory = self.directories.len();
-        if self
-            .link_files(source, &staging_name, files, runtime)
-            .is_err()
-        {
-            return false;
-        }
-        let staging = self.root.join(staging_name);
-        let destination = self.root.join(name);
-        if opencap_core::rename_no_replace(&staging, &destination).is_err() {
-            return false;
-        }
-        for (path, _, _) in &mut self.files[first_file..] {
-            if let Some(filename) = path.file_name() {
-                *path = destination.join(filename);
+        match self.link_files(source, name, files, runtime) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                log::warn!("可选模型快照未就绪：{error:#}");
+                let created_directory = self.directories.len() > first_directory;
+                self.rollback_optional(first_file, first_directory)?;
+                if !created_directory {
+                    match std::fs::symlink_metadata(self.root.join(name)) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                        Ok(_) => anyhow::bail!("可选模型目标已存在，未覆盖或删除"),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(false)
             }
         }
-        self.directories[first_directory] = destination;
-        true
     }
 
     fn link_files(
@@ -504,61 +503,131 @@ impl LiveModelSnapshot {
         runtime: bool,
     ) -> anyhow::Result<()> {
         use std::fs;
+        self.verify_directories()?;
         let metadata = fs::symlink_metadata(source)?;
         anyhow::ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            metadata.is_dir() && !metadata_is_link_or_reparse(&metadata),
             "模型目录不是普通目录"
         );
         let source_identity = same_file::Handle::from_path(source)?;
         let destination = self.root.join(name);
         fs::create_dir(&destination)?;
-        self.directories.push(destination.clone());
+        let destination_identity = same_file::Handle::from_path(&destination)?;
+        self.directories
+            .push((destination.clone(), destination_identity));
         let first_file = self.files.len();
         for name in files {
+            self.verify_directories()?;
             let original = source.join(name);
             let metadata = fs::symlink_metadata(&original)?;
             anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
+                metadata.is_file() && !metadata_is_link_or_reparse(&metadata),
                 "模型文件不是普通文件"
             );
             let link = destination.join(name);
+            let original_identity = same_file::Handle::from_path(&original)?;
             fs::hard_link(&original, &link).context("无法固定已安装的模型文件")?;
+            // Record ownership immediately, including when a later validation
+            // fails, so rollback never removes an unverified path.
+            self.files.push((link.clone(), original_identity, runtime));
             let metadata = fs::symlink_metadata(&link)?;
             anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
+                metadata.is_file() && !metadata_is_link_or_reparse(&metadata),
                 "模型文件在读取期间发生变化"
             );
             let identity = same_file::Handle::from_path(&link)?;
-            self.files.push((link, identity, runtime));
+            let entry = self.files.last_mut().expect("hard link was recorded");
+            anyhow::ensure!(identity == entry.1, "模型文件在链接期间发生变化");
+            entry.1 = identity;
         }
-        verify_model_links(source, &source_identity, files, &self.files[first_file..])
+        verify_model_links(source, &source_identity, files, &self.files[first_file..])?;
+        self.verify_directories()?;
+        Ok(())
+    }
+
+    fn verify_directories(&self) -> anyhow::Result<()> {
+        verify_snapshot_directories(
+            &self.root,
+            self.root_identity
+                .as_deref()
+                .context("快照根目录身份不可用")?,
+            &self.directories,
+        )
+    }
+
+    fn verify_for_start(&self) -> anyhow::Result<()> {
+        self.verify_directories()?;
+        let root_identity = self
+            .root_identity
+            .as_deref()
+            .context("快照根目录身份不可用")?;
+        for (path, identity, _) in &self.files {
+            snapshot_parent_identity(&self.root, root_identity, &self.directories, path)?;
+            anyhow::ensure!(
+                snapshot_path_is_owned(path, identity, false)?,
+                "快照文件已丢失：{}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn rollback_optional(
+        &mut self,
+        first_file: usize,
+        first_directory: usize,
+    ) -> anyhow::Result<()> {
+        self.verify_directories()?;
+        let root_identity = self
+            .root_identity
+            .as_deref()
+            .context("快照根目录身份不可用")?;
+        let files = self.files.split_off(first_file);
+        remove_snapshot_files(&self.root, root_identity, &self.directories, files)
+            .context("无法安全回滚可选模型文件")?;
+        let directories = self.directories.split_off(first_directory);
+        remove_snapshot_directories(&self.root, root_identity, directories)
+            .context("无法安全回滚可选模型目录")
     }
 
     // Only unlink files we created and whose identity still matches. A
     // detached punctuation download may still be writing; keep its lock and
     // directory until it is known to have finished, including on failure.
     fn cleanup(&mut self, keep_runtime: bool) {
-        let mut remove = Vec::new();
-        for (path, identity, runtime) in std::mem::take(&mut self.files) {
-            if keep_runtime && runtime {
-                continue;
-            }
-            let matches =
-                same_file::Handle::from_path(&path).is_ok_and(|current| current == identity);
-            // On Windows an open identity handle can prevent unlinking.
-            drop(identity);
-            if matches {
-                remove.push(path);
-            }
+        if let Err(error) = self.cleanup_checked(keep_runtime) {
+            log::warn!("放弃不安全的实时模型快照清理：{error:#}");
         }
-        for path in remove {
-            let _ = std::fs::remove_file(path);
-        }
-        for directory in self.directories.iter().rev() {
-            let _ = std::fs::remove_dir(directory);
-        }
+        self.files.clear();
+        self.directories.clear();
         self.root_identity.take();
-        let _ = std::fs::remove_dir(&self.root);
+    }
+
+    fn cleanup_checked(&mut self, keep_runtime: bool) -> anyhow::Result<()> {
+        self.verify_directories()?;
+        let root_identity = self
+            .root_identity
+            .as_deref()
+            .context("快照根目录身份不可用")?;
+        let files = std::mem::take(&mut self.files)
+            .into_iter()
+            .filter(|(_, _, runtime)| !keep_runtime || !runtime)
+            .collect();
+        remove_snapshot_files(&self.root, root_identity, &self.directories, files)?;
+        remove_snapshot_directories(
+            &self.root,
+            root_identity,
+            std::mem::take(&mut self.directories),
+        )?;
+        anyhow::ensure!(
+            snapshot_path_is_owned(&self.root, root_identity, true)?,
+            "快照根目录已丢失"
+        );
+        self.root_identity.take();
+        match std::fs::remove_dir(&self.root) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn owner_finished(
@@ -589,6 +658,171 @@ impl LiveModelSnapshot {
     }
 }
 
+fn metadata_is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn snapshot_path_is_owned(
+    path: &std::path::Path,
+    expected: &same_file::Handle,
+    directory: bool,
+) -> anyhow::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        !metadata_is_link_or_reparse(&metadata)
+            && if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            },
+        "快照路径类型已变化：{}",
+        path.display()
+    );
+    anyhow::ensure!(
+        same_file::Handle::from_path(path)? == *expected,
+        "快照路径身份已变化：{}",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn verify_snapshot_directories(
+    root: &std::path::Path,
+    root_identity: &same_file::Handle,
+    directories: &[(PathBuf, same_file::Handle)],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        snapshot_path_is_owned(root, root_identity, true)?,
+        "快照根目录已丢失"
+    );
+    for (path, identity) in directories {
+        anyhow::ensure!(path.parent() == Some(root), "快照目录层级异常");
+        anyhow::ensure!(
+            snapshot_path_is_owned(path, identity, true)?,
+            "快照目录已丢失：{}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn snapshot_parent_identity<'a>(
+    root: &std::path::Path,
+    root_identity: &'a same_file::Handle,
+    directories: &'a [(PathBuf, same_file::Handle)],
+    path: &std::path::Path,
+) -> anyhow::Result<&'a same_file::Handle> {
+    let parent = path.parent().context("快照文件没有父目录")?;
+    anyhow::ensure!(path.file_name().is_some(), "快照文件名无效");
+    if parent == root {
+        return Ok(root_identity);
+    }
+    directories
+        .iter()
+        .find(|(directory, _)| directory == parent)
+        .map(|(_, identity)| identity)
+        .context("快照文件的父目录没有固定身份")
+}
+
+#[cfg(unix)]
+fn remove_snapshot_file(parent: &same_file::Handle, path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("快照文件名无效"))?;
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::other("快照文件名无效"))?;
+    unsafe extern "C" {
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            path: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // The open directory handle anchors the unlink even if its path changes.
+    let result = unsafe { unlinkat(parent.as_file().as_raw_fd(), name.as_ptr(), 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_snapshot_file(
+    _parent: &same_file::Handle,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+fn remove_snapshot_files(
+    root: &std::path::Path,
+    root_identity: &same_file::Handle,
+    directories: &[(PathBuf, same_file::Handle)],
+    files: Vec<(PathBuf, same_file::Handle, bool)>,
+) -> anyhow::Result<()> {
+    verify_snapshot_directories(root, root_identity, directories)?;
+    let mut remove = Vec::new();
+    for (path, identity, _) in files {
+        snapshot_parent_identity(root, root_identity, directories, &path)?;
+        anyhow::ensure!(
+            snapshot_path_is_owned(&path, &identity, false)?,
+            "快照文件已丢失：{}",
+            path.display()
+        );
+        remove.push(path);
+        // Close all file handles before deleting any link on Windows.
+        drop(identity);
+    }
+    for path in remove {
+        // Stop if any parent changed after the initial check. On Unix the
+        // deletion is also relative to the pinned parent directory handle.
+        verify_snapshot_directories(root, root_identity, directories)?;
+        let parent = snapshot_parent_identity(root, root_identity, directories, &path)?;
+        remove_snapshot_file(parent, &path)
+            .with_context(|| format!("无法删除 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_snapshot_directories(
+    root: &std::path::Path,
+    root_identity: &same_file::Handle,
+    mut directories: Vec<(PathBuf, same_file::Handle)>,
+) -> anyhow::Result<()> {
+    verify_snapshot_directories(root, root_identity, &directories)?;
+    while let Some((path, identity)) = directories.pop() {
+        verify_snapshot_directories(root, root_identity, &directories)?;
+        anyhow::ensure!(path.parent() == Some(root), "快照目录层级异常");
+        let owned = snapshot_path_is_owned(&path, &identity, true);
+        drop(identity);
+        match owned {
+            Ok(true) => {
+                std::fs::remove_dir(&path)
+                    .with_context(|| format!("无法删除目录 {}", path.display()))?;
+            }
+            Ok(false) => anyhow::bail!("快照目录已丢失：{}", path.display()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn verify_model_links(
     source: &std::path::Path,
     source_identity: &same_file::Handle,
@@ -598,23 +832,27 @@ fn verify_model_links(
     anyhow::ensure!(names.len() == files.len(), "模型文件列表不完整");
     let metadata = std::fs::symlink_metadata(source)?;
     anyhow::ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        metadata.is_dir() && !metadata_is_link_or_reparse(&metadata),
         "模型目录在读取期间发生变化"
     );
     anyhow::ensure!(
         same_file::Handle::from_path(source)? == *source_identity,
         "模型目录在读取期间发生变化"
     );
-    for (name, (_, identity, _)) in names.iter().zip(files) {
+    for (name, (target, identity, _)) in names.iter().zip(files) {
         let original = source.join(name);
         let metadata = std::fs::symlink_metadata(&original)?;
         anyhow::ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
+            metadata.is_file() && !metadata_is_link_or_reparse(&metadata),
             "模型文件在读取期间发生变化"
         );
         anyhow::ensure!(
             same_file::Handle::from_path(original)? == *identity,
             "模型文件在读取期间发生变化"
+        );
+        anyhow::ensure!(
+            snapshot_path_is_owned(target, identity, false)?,
+            "模型快照目标文件已丢失"
         );
     }
     Ok(())
@@ -1744,6 +1982,12 @@ impl Recorder {
                 snapshot.cleanup(false);
             }
             anyhow::bail!("上一场逐字稿或任务仍需保留");
+        }
+        if let Some(snapshot) = &mut snapshot
+            && let Err(error) = snapshot.verify_for_start()
+        {
+            snapshot.cleanup(false);
+            return Err(error.context("实时模型快照在启动前发生变化"));
         }
         let config = self.config.clone();
         let asr = spawn_before_document_switch(
@@ -3464,6 +3708,323 @@ mod live_model_start_tests {
         );
         assert!(ModelKind::Streaming.ready(&fixture.0));
         assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[test]
+    fn optional_publication_links_directly_without_renaming_open_directory() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert!(snapshot.plan.context_revision);
+        let stages: Vec<_> = fs::read_dir(&snapshot.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".optional-")
+            })
+            .collect();
+        assert!(stages.is_empty());
+        for name in ModelKind::Offline.files() {
+            let published =
+                same_file::Handle::from_path(ModelKind::Offline.path(&snapshot.root).join(name))
+                    .unwrap();
+            let original =
+                same_file::Handle::from_path(ModelKind::Offline.path(&fixture.0).join(name))
+                    .unwrap();
+            assert_eq!(published, original);
+        }
+        snapshot.cleanup(false);
+        assert!(!snapshot.root.exists());
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[test]
+    fn optional_destination_collision_preserves_unowned_files() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let destination = ModelKind::Offline.path(&snapshot.root);
+        fs::create_dir(&destination).unwrap();
+        let unowned = destination.join("do-not-touch");
+        fs::write(&unowned, b"preserve").unwrap();
+        assert!(
+            snapshot
+                .link_optional(
+                    &ModelKind::Offline.path(&fixture.0),
+                    ModelKind::Offline.directory(),
+                    ModelKind::Offline.files(),
+                    false,
+                )
+                .is_err()
+        );
+        snapshot.cleanup(false);
+        assert_eq!(fs::read(unowned).unwrap(), b"preserve");
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[test]
+    fn partial_optional_failure_rolls_back_runtime_links_before_worker_start() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let source = ModelKind::Offline.path(&fixture.0);
+        fs::remove_file(source.join("silero_vad.onnx")).unwrap();
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let files_before = snapshot.files.len();
+        let directories_before = snapshot.directories.len();
+        assert!(
+            !snapshot
+                .link_optional(&source, "punctuation", ModelKind::Offline.files(), true)
+                .unwrap()
+        );
+        assert!(!snapshot.root.join("punctuation").exists());
+        assert_eq!(snapshot.files.len(), files_before);
+        assert_eq!(snapshot.directories.len(), directories_before);
+        assert_eq!(
+            fs::read(source.join("model.int8.onnx")).unwrap(),
+            b"revision"
+        );
+        snapshot.cleanup(true);
+        assert!(!snapshot.root.join("punctuation").exists());
+        assert!(snapshot.root.join(".opencap-model-install.lock").exists());
+    }
+
+    #[test]
+    fn optional_rollback_refuses_to_delete_a_replaced_file() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let first_file = snapshot.files.len();
+        let first_directory = snapshot.directories.len();
+        snapshot
+            .link_files(
+                &ModelKind::Offline.path(&fixture.0),
+                "optional-test",
+                ModelKind::Offline.files(),
+                true,
+            )
+            .unwrap();
+        let replaced = snapshot.root.join("optional-test/model.int8.onnx");
+        fs::remove_file(&replaced).unwrap();
+        fs::write(&replaced, b"other person's file").unwrap();
+        assert!(
+            snapshot
+                .rollback_optional(first_file, first_directory)
+                .is_err()
+        );
+        snapshot.cleanup(false);
+        assert_eq!(fs::read(replaced).unwrap(), b"other person's file");
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_snapshot_directory_symlink_to_installed_model() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let directory = ModelKind::Streaming.path(&snapshot.root);
+        let displaced = snapshot.root.join("displaced-model");
+        fs::rename(&directory, &displaced).unwrap();
+        symlink(ModelKind::Streaming.path(&fixture.0), &directory).unwrap();
+
+        snapshot.cleanup(false);
+        for name in ModelKind::Streaming.files() {
+            assert_eq!(
+                fs::read(ModelKind::Streaming.path(&fixture.0).join(name)).unwrap(),
+                b"installed"
+            );
+            assert_eq!(fs::read(displaced.join(name)).unwrap(), b"installed");
+        }
+        assert!(snapshot.root.join(".opencap-model-install.lock").exists());
+        assert!(
+            fs::symlink_metadata(directory)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_replaced_snapshot_root() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let displaced = fixture.0.join("displaced-snapshot");
+        fs::rename(&snapshot.root, &displaced).unwrap();
+        symlink(&fixture.0, &snapshot.root).unwrap();
+
+        snapshot.cleanup(false);
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+        assert!(displaced.join(".opencap-model-install.lock").exists());
+        assert!(ModelKind::Streaming.ready(&displaced));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_identity_check_rejects_directory_junction() {
+        use std::os::windows::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let target = fixture.0.join("junction-target");
+        let junction = fixture.0.join("junction");
+        fs::create_dir(&target).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata = fs::symlink_metadata(&junction).unwrap();
+        assert_ne!(metadata.file_attributes() & 0x400, 0);
+        let identity = same_file::Handle::from_path(&target).unwrap();
+        assert!(super::snapshot_path_is_owned(&junction, &identity, true).is_err());
+        fs::remove_dir(&junction).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_rollback_refuses_replaced_parent_directory() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let first_file = snapshot.files.len();
+        let first_directory = snapshot.directories.len();
+        snapshot
+            .link_files(
+                &ModelKind::Offline.path(&fixture.0),
+                "optional-test",
+                ModelKind::Offline.files(),
+                true,
+            )
+            .unwrap();
+        let directory = snapshot.root.join("optional-test");
+        let displaced = snapshot.root.join("displaced-optional");
+        fs::rename(&directory, &displaced).unwrap();
+        symlink(ModelKind::Offline.path(&fixture.0), &directory).unwrap();
+
+        assert!(
+            snapshot
+                .rollback_optional(first_file, first_directory)
+                .is_err()
+        );
+        snapshot.cleanup(false);
+        for name in ModelKind::Offline.files() {
+            assert_eq!(
+                fs::read(ModelKind::Offline.path(&fixture.0).join(name)).unwrap(),
+                b"revision"
+            );
+            assert_eq!(fs::read(displaced.join(name)).unwrap(), b"revision");
+        }
+        assert!(snapshot.root.join(".opencap-model-install.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_file_removal_stays_anchored_when_parent_is_replaced_after_check() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        snapshot.verify_directories().unwrap();
+        let directory = ModelKind::Streaming.path(&snapshot.root);
+        let displaced = snapshot.root.join("displaced-model");
+        fs::rename(&directory, &displaced).unwrap();
+        symlink(ModelKind::Streaming.path(&fixture.0), &directory).unwrap();
+        let file = ModelKind::Streaming.files()[0];
+        let identity = &snapshot
+            .directories
+            .iter()
+            .find(|(path, _)| path == &directory)
+            .unwrap()
+            .1;
+
+        super::remove_snapshot_file(identity, &directory.join(file)).unwrap();
+        assert!(!displaced.join(file).exists());
+        assert_eq!(
+            fs::read(ModelKind::Streaming.path(&fixture.0).join(file)).unwrap(),
+            b"installed"
+        );
+        snapshot.cleanup(false);
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+    }
+
+    #[test]
+    fn target_replacement_is_rejected_before_start() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let source = ModelKind::Streaming.path(&fixture.0);
+        let source_identity = same_file::Handle::from_path(&source).unwrap();
+        let target = ModelKind::Streaming
+            .path(&snapshot.root)
+            .join(ModelKind::Streaming.files()[0]);
+        let original = fixture.0.join("preserved-snapshot-link");
+        fs::rename(&target, &original).unwrap();
+        fs::write(&target, b"replacement").unwrap();
+
+        assert!(
+            verify_model_links(
+                &source,
+                &source_identity,
+                ModelKind::Streaming.files(),
+                &snapshot.files[1..]
+            )
+            .is_err()
+        );
+        assert!(snapshot.verify_for_start().is_err());
+        snapshot.cleanup(false);
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        assert_eq!(fs::read(&original).unwrap(), b"installed");
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_symlink_to_same_model_is_rejected_before_start() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let source = ModelKind::Streaming.path(&fixture.0);
+        let source_identity = same_file::Handle::from_path(&source).unwrap();
+        let name = ModelKind::Streaming.files()[0];
+        let target = ModelKind::Streaming.path(&snapshot.root).join(name);
+        fs::remove_file(&target).unwrap();
+        symlink(source.join(name), &target).unwrap();
+        assert_eq!(
+            same_file::Handle::from_path(&target).unwrap(),
+            snapshot.files[1].1
+        );
+        assert!(
+            verify_model_links(
+                &source,
+                &source_identity,
+                ModelKind::Streaming.files(),
+                &snapshot.files[1..]
+            )
+            .is_err()
+        );
+        assert!(snapshot.verify_for_start().is_err());
+        snapshot.cleanup(false);
+        assert!(ModelKind::Streaming.ready(&fixture.0));
     }
 
     #[test]
