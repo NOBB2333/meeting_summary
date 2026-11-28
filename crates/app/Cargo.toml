@@ -6,8 +6,9 @@ license.workspace = true
 build = "build.rs"
 [features]
 default = ["internal-player", "online-speaker"]
-ui-smoke = []
+ui-smoke = ["internal-player"]
 dev-profile = ["opencap-core/dev-profile"]
+review-profile = ["dev-profile", "opencap-core/review-profile"]
 internal-player = ["opencap-media/internal-player"]
 online-speaker = ["opencap-asr/nemo-poc"]
 [dependencies]

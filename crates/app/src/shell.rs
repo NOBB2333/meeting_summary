@@ -577,7 +577,14 @@ impl Render for Recorder {
                 &self.transcript,
                 self.transcript_new_document,
                 self.transcript_dirty,
-                self.active() || self.transcript_write_busy(),
+                self.active()
+                    || self.transcript_write_busy()
+                    || self.historical_checking
+                    || self
+                        .transcript
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.state == "running"),
                 online_editable,
                 split_position,
                 window,

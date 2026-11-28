@@ -43,6 +43,13 @@ pub fn speaker_interaction_check(
     cx.spawn(async move |cx| {
         let result: Result<()> = async {
             std::fs::create_dir_all(&path)?;
+            for name in ["speaker-check.json", "speaker-check-error.txt"] {
+                match std::fs::remove_file(path.join(name)) {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
             macro_rules! redraw {
                 () => {{
                     cx.update_window(main.into(), |_, window, cx| window.draw(cx).clear(cx))?;
@@ -106,7 +113,25 @@ pub fn speaker_interaction_check(
                     r.speaker_panel_open && r.speaker_panel_bounds.get().is_some()
                         && r.text_document.is_none()
                 }), "speaker panel did not replace the text preview at width {width}");
-                if width > 1000. {
+                {
+                    // At narrow widths the action can start below the fold.
+                    // Exercise the panel's own wheel scrolling before clicking.
+                    for _ in 0..10 {
+                        if entity.read_with(cx, |r, _| r.speaker_analyze_bounds.get()
+                            .is_some_and(|bounds| bounds.top() >= px(0.) && bounds.bottom() <= px(height))) {
+                            break;
+                        }
+                        let panel = entity.read_with(cx, |r, _| r.speaker_panel_bounds.get())
+                            .ok_or_else(|| anyhow::anyhow!("speaker panel was not painted"))?;
+                        let position = point(panel.center().x, px(height - 80.));
+                        cx.update_window(main.into(), |_, window, cx| {
+                            window.dispatch_event(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                position, delta: ScrollDelta::Pixels(point(px(0.), px(-180.))), ..Default::default()
+                            }), cx);
+                        })?;
+                        redraw!();
+                        futures_timer::Delay::new(Duration::from_millis(50)).await;
+                    }
                     let analyze = entity.read_with(cx, |r, _| r.speaker_analyze_bounds.get())
                         .ok_or_else(|| anyhow::anyhow!("speaker analyze button was not painted"))?;
                     anyhow::ensure!(analyze.bottom() <= px(height), "speaker analyze button is outside viewport: {analyze:?}");
@@ -186,12 +211,14 @@ pub fn speaker_interaction_check(
             anyhow::ensure!(entity.read_with(cx, |r, _| !r.speaker_panel_open),
                 "review action did not return to the transcript");
             std::fs::write(path.join("speaker-check.json"), serde_json::to_vec_pretty(
-                &serde_json::json!({"passed":true,"widths":[1400,620],"returns_to_current_transcript":true,"blocked_analysis_explained":true,"partial_analysis_allowed":true,"review_action_clickable":true,"retranscribe_action_visible":true})
+                &serde_json::json!({"passed":true,"widths":[1400,620],"returns_to_current_transcript":true,"blocked_analysis_explained":true,"narrow_analysis_clickable":true,"partial_analysis_allowed":true,"review_action_clickable":true,"retranscribe_action_visible":true})
             )?)?;
             Ok(())
         }.await;
         if let Err(error) = result {
             let _ = std::fs::write(path.join("speaker-check-error.txt"), format!("{error:#}"));
+            eprintln!("Speaker interaction check failed: {error:#}");
+            std::process::exit(1);
         }
         cx.update(|cx| cx.quit());
     }).detach();

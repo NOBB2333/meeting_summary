@@ -14,7 +14,12 @@ impl Recorder {
     }
     pub(crate) fn minutes_view(&self, width: f32, height: f32, cx: &Context<Self>) -> Div {
         let busy = self.active() || self.minutes_task_busy();
-        let ready = self.transcript.is_complete() && !self.transcript.text().is_empty();
+        let has_text = self
+            .transcript
+            .segments
+            .iter()
+            .any(|segment| segment.is_confirmed() && !segment.text.trim().is_empty());
+        let ready = self.transcript.is_complete() && has_text;
         let wide = width >= 860.;
         let short = height < 620.;
         let showing_document = self.ai.artifact_open && (wide || !self.ai.conversation_tab);
@@ -96,6 +101,16 @@ impl Recorder {
             .pt_2()
             .border_t_1()
             .border_color(rgb(BORDER))
+            .when(!ready, |d| {
+                d.child(
+                    label(if !has_text {
+                        "尚无可用的完整逐字稿；已有纪要可查看，转录完成后才能发送。"
+                    } else {
+                        "逐字稿尚未完整；已有纪要可查看，补全转录后才能生成或对话。"
+                    })
+                    .text_xs(),
+                )
+            })
             .child(
                 Textarea::new(&self.ai.instruction)
                     .disabled(busy)

@@ -126,6 +126,181 @@ fn read_transcript_file(
     })
 }
 
+/// Recover only a managed, unchanged checkpoint after excluding cooperating
+/// writers. Keep the original bytes before changing the run state; unfinished
+/// hypotheses remain explicitly unconfirmed.
+fn recover_interrupted_checkpoint(
+    base: &std::path::Path,
+    expected_meeting_id: &str,
+    expected_run_id: &str,
+    expected_sha256: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<(LoadedTranscript, PathBuf, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+
+    let primary = base.with_extension("transcript.json");
+    // Some editors check their disk baseline under this lock before acquiring
+    // a shared activity lease. Match their lock order so an already-checked
+    // edit cannot overwrite the recovered checkpoint after our lease ends.
+    let metadata_guard = opencap_core::try_meeting_metadata_guard(base)?;
+    let activity = opencap_core::managed_meeting_exclusive_activity(base, expected_meeting_id)?;
+    anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "恢复已取消");
+    let original = search::source_bytes_cancellable(&primary, Some(cancelled))?
+        .ok_or_else(|| anyhow::anyhow!("检查点文件不存在"))?;
+    let digest = format!("{:x}", Sha256::digest(&original));
+    anyhow::ensure!(digest == expected_sha256, "检查点已变化，请重新打开后再试");
+    let mut recovered: Transcript = serde_json::from_slice(&original)?;
+    let run = recovered
+        .run
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("检查点缺少识别运行记录"))?;
+    anyhow::ensure!(
+        run.state == "running"
+            && run.run_id == expected_run_id
+            && run.meeting_id.as_deref() == Some(expected_meeting_id),
+        "识别运行或会议身份已变化，未修改检查点"
+    );
+    let backup = base.with_extension(format!(
+        "transcript.run-recovery-{}.json",
+        opencap_core::new_stable_id()
+    ));
+    opencap_core::atomic_create_bytes(&backup, &original)?;
+    // Register the immutable backup before changing the primary. Registration
+    // takes its own activity lease, so release both guards first, then reacquire
+    // them in the same order and recheck the original bytes before publication.
+    drop(activity);
+    drop(metadata_guard);
+    let name = backup
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("备份文件名无效"))?;
+    let backup_asset = opencap_core::register_meeting_asset_checked(
+        base,
+        "transcript_history",
+        opencap_core::AssetOwnership::Managed,
+        std::path::Path::new(name),
+        Some(expected_meeting_id),
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "原始备份已保存但无法登记，主稿未修改；备份位于 {}：{error:#}",
+            backup.display()
+        )
+    })?
+    .ok_or_else(|| anyhow::anyhow!("备份未登记，主稿未修改；备份位于 {}", backup.display()))?;
+    anyhow::ensure!(
+        !cancelled.load(Ordering::Relaxed),
+        "恢复已取消，原始检查点未修改；备份位于 {}",
+        backup.display()
+    );
+    let metadata_guard = opencap_core::try_meeting_metadata_guard(base).map_err(|error| {
+        anyhow::anyhow!(
+            "恢复前无法重新锁定会议，主稿未修改；备份位于 {}：{error:#}",
+            backup.display()
+        )
+    })?;
+    let activity = opencap_core::managed_meeting_exclusive_activity(base, expected_meeting_id)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "会议当前正被使用，主稿未修改；备份位于 {}：{error:#}",
+                backup.display()
+            )
+        })?;
+    let manifest = opencap_core::meeting_manifest(base)?.ok_or_else(|| {
+        anyhow::anyhow!("会议清单不可用，主稿未修改；备份位于 {}", backup.display())
+    })?;
+    anyhow::ensure!(
+        manifest.meeting_id == expected_meeting_id
+            && manifest
+                .assets
+                .iter()
+                .filter(|asset| asset.asset_id == backup_asset)
+                .count()
+                == 1
+            && manifest
+                .assets
+                .iter()
+                .filter(|asset| asset.path == std::path::Path::new(name))
+                .count()
+                == 1
+            && manifest
+                .assets
+                .iter()
+                .any(|asset| asset.asset_id == backup_asset
+                    && asset.path == std::path::Path::new(name)
+                    && asset.role == "transcript_history"
+                    && asset.ownership == opencap_core::AssetOwnership::Managed),
+        "备份登记已变化，主稿未修改；备份位于 {}",
+        backup.display()
+    );
+    anyhow::ensure!(
+        search::source_bytes_cancellable(&backup, Some(cancelled))
+            .map_err(|error| anyhow::anyhow!(
+                "无法核对原始备份，主稿未修改；备份位于 {}：{error:#}",
+                backup.display()
+            ))?
+            .as_deref()
+            == Some(original.as_slice()),
+        "原始备份缺失或已变化，主稿未修改：{}",
+        backup.display()
+    );
+    anyhow::ensure!(
+        search::source_bytes_cancellable(&primary, Some(cancelled))
+            .map_err(|error| anyhow::anyhow!(
+                "无法重新核对检查点，主稿未修改；备份位于 {}：{error:#}",
+                backup.display()
+            ))?
+            .as_deref()
+            == Some(original.as_slice()),
+        "检查点在备份期间发生变化，未修改主稿；备份位于 {}",
+        backup.display()
+    );
+    recovered.complete = false;
+    recovered.mark_terminal_unconfirmed();
+    if let Some(run) = &mut recovered.run {
+        run.state = "partial".into();
+        run.extra.insert("checkpoint_recovered".into(), true.into());
+        run.extra
+            .insert("recovered_outputs_outdated".into(), true.into());
+    }
+    let bytes = serde_json::to_vec_pretty(&recovered).map_err(|error| {
+        anyhow::anyhow!(
+            "无法准备恢复内容，主稿未修改；备份位于 {}：{error:#}",
+            backup.display()
+        )
+    })?;
+    anyhow::ensure!(
+        bytes.len() <= 64 * 1024 * 1024,
+        "恢复内容超过 64 MiB，未修改主稿；备份位于 {}",
+        backup.display()
+    );
+    anyhow::ensure!(
+        !cancelled.load(Ordering::Relaxed),
+        "恢复已取消，原始检查点未修改；备份位于 {}",
+        backup.display()
+    );
+    opencap_asr::atomic_write(&primary, &bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "写入恢复状态时出错，主稿可能已改变，请重新打开；原始备份位于 {}：{error:#}",
+            backup.display()
+        )
+    })?;
+    let loaded = read_transcript_file(&primary, None).map_err(|error| {
+        anyhow::anyhow!(
+            "恢复状态已写入但无法复核，请重新打开；原始备份位于 {}：{error:#}",
+            backup.display()
+        )
+    })?;
+    anyhow::ensure!(
+        loaded.sha256 == format!("{:x}", Sha256::digest(&bytes)) && loaded.still_current(&primary),
+        "恢复后的检查点发生变化，请重新打开；原始备份位于 {}",
+        backup.display()
+    );
+    drop(activity);
+    drop(metadata_guard);
+    Ok((loaded, backup, None))
+}
+
 /// Load a separate, immutable document without touching the active ASR session.
 pub(super) fn read_transcript_snapshot(
     source: &std::path::Path,
@@ -338,7 +513,14 @@ pub(super) fn final_recording_path(path: &std::path::Path) -> PathBuf {
 }
 
 fn incomplete_transcript_notice(transcript: &Transcript) -> Option<String> {
-    if transcript.is_complete() || transcript.segments.is_empty() {
+    let running = transcript
+        .run
+        .as_ref()
+        .is_some_and(|run| run.state == "running");
+    if !running
+        && (transcript.is_complete()
+            || (transcript.segments.is_empty() && transcript.run.is_none()))
+    {
         return None;
     }
     let mut reasons = Vec::new();
@@ -364,7 +546,9 @@ fn incomplete_transcript_notice(transcript: &Transcript) -> Option<String> {
     if transcript.cancelled {
         reasons.push("转录已取消".into());
     }
-    if reasons.is_empty() {
+    if transcript.segments.is_empty() {
+        reasons.push("没有识别文字".into());
+    } else if reasons.is_empty() {
         reasons.push("识别运行未标记为完整完成".into());
     }
     let action = if transcript
@@ -372,11 +556,35 @@ fn incomplete_transcript_notice(transcript: &Transcript) -> Option<String> {
         .as_ref()
         .is_some_and(|run| run.state == "running")
     {
-        "该检查点仍标记为运行中，请先确认原识别任务已结束。"
+        "该检查点仍标记为运行中；可尝试恢复，系统会先检查是否仍有任务使用此会议。"
+    } else if transcript.segments.is_empty() {
+        "可从原录音另存重转。"
     } else {
         "可以先分析原音频中的说话人；未定稿内容仍会标记，AI 纪要需要完整稿。"
     };
     Some(format!("逐字稿部分完成：{}。{action}", reasons.join("、")))
+}
+
+/// Describe the plan that can actually run, rather than the selected options.
+/// In particular, a missing model is not a working sentence recognizer.
+fn live_recognition_notice(
+    enabled: bool,
+    plan: Option<opencap_asr::LiveModelPlan>,
+    revision_requested: bool,
+) -> Option<&'static str> {
+    if !enabled {
+        Some("实时转写已关闭；开启后才会识别本场录音。")
+    } else if let Some(plan) = plan {
+        if !plan.kind.is_streaming() {
+            Some("当前为逐句识别，停顿后才显示文字。")
+        } else if revision_requested && !plan.context_revision {
+            Some("文件模型尚未安装；当前可实时出字，暂不能逐句复核。")
+        } else {
+            None
+        }
+    } else {
+        Some("所选识别模型未就绪，录制不会产生实时文字；请下载或切换模型。")
+    }
 }
 
 fn independent_transcription_output(
@@ -1052,11 +1260,11 @@ impl Recorder {
             .select_sentence_review(selection.id, selection.original)
         {
             self.transcript_dirty = true;
+            self.transcript.primary_save_pending = true;
             if self.transcript_output.is_some() {
-                self.transcript.primary_save_pending = true;
                 self.retry_transcript_sync();
             } else {
-                self.transcription_status = "句子版本已切换".into();
+                self.transcription_status = "句子版本已切换，修改尚未保存；请另存恢复副本。".into();
             }
         }
         cx.notify();
@@ -1933,15 +2141,26 @@ impl Recorder {
                     self.preparing_model = None;
                     self.transcription_clock.finish();
                     self.transcription_progress = if result.is_ok() { 1. } else { 0. };
-                    if std::mem::take(&mut self.enable_streaming_after_prepare)
+                    let enable_streaming = std::mem::take(&mut self.enable_streaming_after_prepare)
                         && result.is_ok()
-                        && kind == ModelKind::Streaming
-                    {
+                        && kind == ModelKind::Streaming;
+                    if enable_streaming {
                         self.config.live_asr_model = LiveAsrModel::Compact;
                         self.config.transcription_context_revision = true;
+                        self.config.realtime_transcription = true;
                         self.save();
                     }
                     self.transcription_status = match result {
+                        Ok(_) if enable_streaming => {
+                            let revision_ready = self
+                                .asr_models
+                                .ready(ModelKind::from_offline(self.config.offline_asr_model));
+                            if revision_ready {
+                                "轻量实时模型已就绪；下次录制将边说边出字并逐句复核。".into()
+                            } else {
+                                "轻量实时模型已就绪；下次录制可边说边出字，需安装文件模型才能逐句复核。".into()
+                            }
+                        }
                         Ok(_) => format!("{}已就绪", kind.label()),
                         Err(e)
                             if self
@@ -2228,6 +2447,18 @@ impl Recorder {
                         } else {
                             format!("转录结果尚无保存位置；{deferred} 段未完成复核")
                         };
+                    }
+                    let untimed = t
+                        .segments
+                        .iter()
+                        .filter(|segment| {
+                            segment.is_confirmed() && segment.end_ms <= segment.start_ms
+                        })
+                        .count();
+                    if untimed > 0 {
+                        self.transcription_status.push_str(&format!(
+                            "；{untimed} 段缺少有效时间，文字已保留但未写入字幕"
+                        ));
                     }
                     if let Some(errors) = t
                         .run
@@ -2939,6 +3170,110 @@ impl Recorder {
             })
     }
 
+    fn start_checkpoint_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.active() || self.transcription_busy() || self.transcript.primary_save_pending {
+            return;
+        }
+        if self.online_speaker_settling() {
+            self.transcription_status = "在线说话人结果仍在收尾或保存，请完成后重试。".into();
+            return;
+        }
+        let Some(base) = self.transcript_output.clone() else {
+            return;
+        };
+        let Some(expected_digest) = self
+            .transcript_disk_baseline
+            .as_ref()
+            .filter(|(saved, _)| saved == &base)
+            .map(|(_, digest)| digest.clone())
+        else {
+            self.transcription_status = "缺少磁盘基线，请重新打开逐字稿后再试。".into();
+            return;
+        };
+        let Some(run) = self
+            .transcript
+            .run
+            .as_ref()
+            .filter(|run| run.state == "running")
+        else {
+            return;
+        };
+        let Some(meeting_id) = run.meeting_id.clone() else {
+            self.transcription_status =
+                "旧版检查点缺少会议身份，无法安全自动恢复；可从原录音另存重转。".into();
+            return;
+        };
+        let run_id = run.run_id.clone();
+        let snapshot = match serde_json::to_vec(&self.transcript) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.transcription_status = format!("无法准备检查点恢复：{error}");
+                return;
+            }
+        };
+        self.historical_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = self.historical_cancelled.clone();
+        self.historical_checking = true;
+        self.transcription_status = "正在检查运行状态并备份原始检查点…".into();
+        cx.notify();
+        cx.spawn(async move |entity, cx| {
+            let task_base = base.clone();
+            let task_digest = expected_digest.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    recover_interrupted_checkpoint(
+                        &task_base,
+                        &meeting_id,
+                        &run_id,
+                        &task_digest,
+                        &cancelled,
+                    )
+                })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                this.historical_checking = false;
+                match result {
+                    Ok((mut loaded, backup, warning)) => {
+                        if this.transcript_output.as_ref() == Some(&base)
+                            && this.transcript_disk_baseline.as_ref()
+                                == Some(&(base.clone(), expected_digest))
+                            && !this.transcript.primary_save_pending
+                            && loaded.still_current(&base.with_extension("transcript.json"))
+                            && transcript_matches_snapshot(&this.transcript, &snapshot)
+                        {
+                            let unverified = resolve_loaded_source(
+                                &base.with_extension("transcript.json"),
+                                &mut loaded.transcript,
+                            );
+                            this.transcript = loaded.transcript;
+                            this.transcript_disk_baseline = Some((base.clone(), loaded.sha256));
+                            this.transcript_dirty = true;
+                            this.invalidate_transcript_history();
+                            this.transcription_status = warning.unwrap_or_else(|| {
+                                if unverified {
+                                    "已恢复为部分稿；原媒体身份未核实，分析前请重新定位。".into()
+                                } else {
+                                    "已恢复为部分稿，未定稿仍需核对；原始检查点已备份。".into()
+                                }
+                            });
+                        } else {
+                            this.transcription_status = format!(
+                                "检查点已恢复并备份至 {}；当前页面已变化，请重新打开该会议。",
+                                backup.display()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        this.transcription_status = format!("检查点恢复未完成：{error:#}")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn incomplete_transcript_help(&self, panel: bool, cx: &Context<Self>) -> Option<Div> {
         if self.active()
             || self
@@ -2949,6 +3284,25 @@ impl Recorder {
             return None;
         }
         let notice = incomplete_transcript_notice(&self.transcript)?;
+        if !panel {
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(label("逐字稿未完整"))
+                    .child(
+                        button("partial-help-open", "处理办法", false)
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.text_document = None;
+                                this.speaker_panel_open = true;
+                                this.transcript_media_tab = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         let mut help = div()
             .w_full()
             .p_3()
@@ -2958,6 +3312,30 @@ impl Recorder {
             .flex_col()
             .gap_2()
             .child(label(notice));
+        if self
+            .transcript
+            .run
+            .as_ref()
+            .is_some_and(|run| run.state == "running")
+        {
+            help = help.child(
+                button(
+                    if panel {
+                        "recover-checkpoint-panel"
+                    } else {
+                        "recover-checkpoint-toolbar"
+                    },
+                    "恢复已中断的检查点",
+                    false,
+                )
+                .disabled(
+                    self.active()
+                        || self.transcription_busy()
+                        || self.transcript.primary_save_pending,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.start_checkpoint_recovery(cx))),
+            );
+        }
         if let Some(id) = self
             .transcript
             .segments
@@ -3051,7 +3429,7 @@ impl Recorder {
             .as_ref()
             .is_some_and(|run| run.state == "running")
         {
-            Some("该识别检查点仍标记为运行中；请确认任务已结束并重新打开逐字稿。")
+            Some("该识别检查点仍标记为运行中；请使用“恢复已中断的检查点”。")
         } else if self
             .transcript
             .segments
@@ -3166,8 +3544,17 @@ impl Recorder {
         if self.asr_models.streaming {
             self.config.live_asr_model = LiveAsrModel::Compact;
             self.config.transcription_context_revision = true;
+            self.config.realtime_transcription = true;
             self.save();
-            self.transcription_status = "已启用边说边出字；停顿后使用所选文件模型复核。".into();
+            self.transcription_status = if self
+                .asr_models
+                .ready(ModelKind::from_offline(self.config.offline_asr_model))
+            {
+                "已启用边说边出字；停顿后使用所选文件模型复核。"
+            } else {
+                "已启用边说边出字；需安装所选文件模型才能逐句复核。"
+            }
+            .into();
         } else {
             self.enable_streaming_after_prepare = true;
             self.prepare_asr_model(ModelKind::Streaming);
@@ -3224,24 +3611,31 @@ impl Recorder {
                 }),
         );
         ui::card()
+            .when_some(
+                live_recognition_notice(
+                    self.config.realtime_transcription,
+                    plan,
+                    self.config.transcription_context_revision,
+                ),
+                |d, notice| d.child(label(notice)),
+            )
             .when(plan.is_none_or(|plan| !plan.kind.is_streaming()), |d| {
-                d.child(label("当前不会逐字出字：使用逐句模式，停顿后才显示文字。"))
-                    .child(
-                        button(
-                            "enable-live-streaming",
-                            if self.asr_models.streaming {
-                                "启用边说边出字＋整句复核"
-                            } else {
-                                "下载轻量实时模型并启用出字"
-                            },
-                            false,
-                        )
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.enable_live_streaming();
-                            cx.notify();
-                        })),
+                d.child(
+                    button(
+                        "enable-live-streaming",
+                        if self.asr_models.streaming {
+                            "启用边说边出字"
+                        } else {
+                            "下载轻量实时模型并启用出字"
+                        },
+                        false,
                     )
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.enable_live_streaming();
+                        cx.notify();
+                    })),
+                )
             })
             .child(
                 div()
@@ -3310,10 +3704,10 @@ impl Recorder {
                     .items_center()
                     .gap_2()
                     .child(
-                        label(if plan.is_some() {
-                            "实时模型 · 就绪"
-                        } else {
-                            "实时模型 · 未就绪"
+                        label(match plan {
+                            Some(plan) if plan.kind.is_streaming() => "实时模型 · 就绪",
+                            Some(_) => "逐句模型 · 就绪",
+                            None => "识别模型 · 未就绪",
                         })
                         .w(px(100.))
                         .flex_shrink_0(),
@@ -3676,7 +4070,7 @@ impl Recorder {
             .gap_1()
             .child(
                 primary_button("to-minutes", "AI 对话与纪要")
-                    .disabled(!ready || self.active() || busy)
+                    .disabled(self.active() || busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.meeting_page = workspace::MeetingPage::Minutes;
                         cx.notify();
@@ -4412,11 +4806,20 @@ impl Recorder {
             let plain = base.with_extension("transcript.txt");
             let srt = base.with_extension("srt");
             let old_word = !ready && word.is_file();
+            let recovered = self.transcript.run.as_ref().is_some_and(|run| {
+                run.extra
+                    .get("recovered_outputs_outdated")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+            });
             toolbar = toolbar.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .when(recovered && (plain.is_file() || srt.is_file()), |d| {
+                        d.child(label("恢复检查点后，已有 TXT 和 SRT 可能来自旧版本。"))
+                    })
                     .when(old_word, |d| {
                         d.child(label("逐字稿尚未完整，已有 Word 可能是旧版本。"))
                     })
@@ -4457,20 +4860,38 @@ impl Recorder {
                         }),
                     )
                     .child(
-                        button("open-transcript", "查看纯文本 TXT", false)
-                            .disabled(!plain.exists())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        button(
+                            "open-transcript",
+                            if recovered {
+                                "查看旧版 TXT"
+                            } else {
+                                "查看纯文本 TXT"
+                            },
+                            false,
+                        )
+                        .disabled(!plain.exists())
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.open_text_document(plain.clone(), window, cx);
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        button("open-subtitles", "打开字幕 SRT", false)
-                            .ghost()
-                            .disabled(!srt.exists())
-                            .on_click(move |_, _, _| {
-                                let _ = opencap_platform::open_path(&srt);
-                            }),
+                        button(
+                            "open-subtitles",
+                            if recovered {
+                                "打开旧版 SRT"
+                            } else {
+                                "打开字幕 SRT"
+                            },
+                            false,
+                        )
+                        .ghost()
+                        .disabled(!srt.exists())
+                        .on_click(move |_, _, _| {
+                            let _ = opencap_platform::open_path(&srt);
+                        }),
                     ),
             );
         }
@@ -4718,9 +5139,11 @@ impl Recorder {
                         })),
                 )
             })
-            .child(label(
-                "分析结果会用于逐字稿和复制全文。已有 AI 纪要不会自动更新；可重新生成或在对话中要求更新。重新分析可能改变分组，请核对姓名。",
-            ))
+            .child(label(if ready {
+                "分析结果会用于逐字稿和复制全文。已有 AI 纪要不会自动更新，可重新生成或在对话中要求更新；重新分析可能改变分组，请核对姓名。"
+            } else {
+                "分析结果会用于逐字稿和复制全文。已有 AI 纪要不会自动更新；请先补全逐字稿，再生成或更新纪要。重新分析可能改变分组，请核对姓名。"
+            }))
             .child(label(self.transcript.speaker_memory_status.clone()))
             .child(self.speakers_view.clone())
             .child(self.speaker_history_comparison(cx));
@@ -4959,7 +5382,13 @@ impl Recorder {
                     .children(items),
             );
         }
-        if self.asr.as_ref().is_some_and(|asr| !asr.finished()) || self.live_notes.is_some() {
+        if self.asr.as_ref().is_some_and(|asr| !asr.finished())
+            || self.live_notes.is_some()
+            || self
+                .transcript_output
+                .as_ref()
+                .is_some_and(|base| base.with_extension("summary.live.json").is_file())
+        {
             if self.active() && !self.live_notes_management_open {
                 media_content = media_content.child(self.live_minutes_overview(cx));
             } else {
@@ -5443,10 +5872,171 @@ impl Recorder {
 #[cfg(test)]
 mod model_output_tests {
     use super::{
-        incomplete_transcript_notice, independent_transcription_output, read_transcript_snapshot,
-        transcription_output,
+        incomplete_transcript_notice, independent_transcription_output, live_recognition_notice,
+        read_transcript_snapshot, recover_interrupted_checkpoint, transcription_output,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn live_status_distinguishes_disabled_missing_and_unavailable_review() {
+        use opencap_asr::{LiveModelPlan, ModelKind};
+        let sentence = LiveModelPlan {
+            kind: ModelKind::Offline,
+            context_revision: false,
+            revision_model: ModelKind::Offline,
+        };
+        let streaming = LiveModelPlan {
+            kind: ModelKind::Streaming,
+            context_revision: false,
+            revision_model: ModelKind::Offline,
+        };
+        assert!(
+            live_recognition_notice(false, None, true)
+                .unwrap()
+                .contains("已关闭")
+        );
+        assert!(
+            live_recognition_notice(true, None, true)
+                .unwrap()
+                .contains("未就绪")
+        );
+        assert!(
+            live_recognition_notice(true, Some(sentence), true)
+                .unwrap()
+                .contains("逐句识别")
+        );
+        assert!(
+            live_recognition_notice(true, Some(streaming), true)
+                .unwrap()
+                .contains("暂不能逐句复核")
+        );
+        assert!(live_recognition_notice(true, Some(streaming), false).is_none());
+    }
+
+    #[test]
+    fn interrupted_checkpoint_recovery_excludes_writers_and_preserves_original_bytes() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicBool;
+        let root = std::env::temp_dir().join(format!(
+            "opencap-recovery-{}",
+            opencap_core::new_stable_id()
+        ));
+        let base = opencap_core::create_meeting_base(&root, "checkpoint").unwrap();
+        let meeting_id = opencap_core::meeting_manifest(&base)
+            .unwrap()
+            .unwrap()
+            .meeting_id;
+        let mut transcript = opencap_asr::Transcript {
+            run: Some(
+                serde_json::from_value(serde_json::json!({
+                    "run_id":"run-1", "started_unix_ms":1, "application_version":"test",
+                    "backend":"test", "runtime_version":"test", "model_id":"test",
+                    "provider":"cpu", "threads":1, "requested_language":"zh",
+                    "requested_hotwords":"", "punctuation_requested":false,
+                    "punctuation_effective":"none", "revision_scheduled":false,
+                    "input_kind":"recording", "state":"running", "meeting_id":meeting_id,
+                    "unknown_run_data":"preserved"
+                }))
+                .unwrap(),
+            ),
+            segments: vec![opencap_asr::Segment {
+                id: 1,
+                revision: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                text: "未定稿".into(),
+                finalized: false,
+                correcting: true,
+                review: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+        transcript
+            .extra
+            .insert("unknown_document_data".into(), "preserved".into());
+        let mut empty = transcript.clone();
+        empty.segments.clear();
+        empty.run.as_mut().unwrap().state = "partial".into();
+        let empty_notice = incomplete_transcript_notice(&empty).unwrap();
+        assert!(empty_notice.contains("没有识别文字") && empty_notice.contains("另存重转"));
+        let mut contradictory = transcript.clone();
+        contradictory.complete = true;
+        contradictory.segments[0].finalized = true;
+        contradictory.segments[0].correcting = false;
+        assert!(
+            !contradictory.is_complete(),
+            "running must override a stale complete flag"
+        );
+        contradictory.run = None;
+        assert!(
+            contradictory.is_complete(),
+            "legacy completed documents remain usable"
+        );
+        let original = serde_json::to_vec_pretty(&transcript).unwrap();
+        let primary = base.with_extension("transcript.json");
+        opencap_core::atomic_create_bytes(&primary, &original).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&original));
+        let cancelled = AtomicBool::new(false);
+        let activity = opencap_core::managed_meeting_activity(&base).unwrap();
+        assert!(
+            recover_interrupted_checkpoint(&base, &meeting_id, "run-1", &digest, &cancelled)
+                .is_err()
+        );
+        drop(activity);
+        assert!(
+            recover_interrupted_checkpoint(&base, &meeting_id, "other-run", &digest, &cancelled)
+                .is_err()
+        );
+        assert!(
+            recover_interrupted_checkpoint(&base, &meeting_id, "run-1", "stale-digest", &cancelled)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), original);
+        let (mut loaded, backup, warning) =
+            recover_interrupted_checkpoint(&base, &meeting_id, "run-1", &digest, &cancelled)
+                .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert_eq!(loaded.transcript.run.as_ref().unwrap().state, "partial");
+        assert!(!loaded.transcript.is_complete());
+        assert!(!loaded.transcript.segments[0].finalized);
+        assert_eq!(loaded.transcript.segments[0].text, "未定稿");
+        assert_eq!(
+            loaded.transcript.segments[0].extra["terminal_unconfirmed"],
+            true
+        );
+        assert_eq!(
+            loaded.transcript.extra["unknown_document_data"],
+            "preserved"
+        );
+        assert_eq!(
+            loaded.transcript.run.as_ref().unwrap().extra["unknown_run_data"],
+            "preserved"
+        );
+        assert_eq!(
+            loaded.transcript.run.as_ref().unwrap().extra["recovered_outputs_outdated"],
+            true
+        );
+        loaded
+            .transcript
+            .sync_outputs_guarded(&base, &loaded.sha256)
+            .unwrap();
+        assert!(
+            !loaded
+                .transcript
+                .run
+                .as_ref()
+                .unwrap()
+                .extra
+                .contains_key("recovered_outputs_outdated")
+        );
+        assert_eq!(
+            loaded.transcript.run.as_ref().unwrap().extra["checkpoint_recovered"],
+            true
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn retranscription_of_recording_gets_a_separate_output_but_backfill_keeps_identity() {

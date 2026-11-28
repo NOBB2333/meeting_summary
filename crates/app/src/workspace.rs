@@ -338,7 +338,7 @@ struct PlayerResume {
     snapshot: opencap_media::PlaybackSnapshot,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MeetingPage {
     Library,
     ReadOnly,
@@ -351,6 +351,107 @@ pub(super) struct ReadOnlyMeeting {
     title: String,
     pub(super) loading: bool,
     pub(super) error: Option<String>,
+    content: ReadOnlyContent,
+    return_to: ReadOnlyReturn,
+}
+enum ReadOnlyReturn {
+    Library,
+    Recording,
+    CurrentMeeting {
+        page: MeetingPage,
+        run: Option<(String, Option<String>)>,
+    },
+}
+impl ReadOnlyReturn {
+    fn show_recording_shortcut(&self) -> bool {
+        matches!(self, Self::Library)
+    }
+}
+enum ReadOnlyContent {
+    Transcript,
+    LiveNotes {
+        notes: Option<opencap_asr::LiveNotes>,
+        page: usize,
+    },
+}
+
+fn current_live_notes_return(
+    transcription_tab: bool,
+    page: MeetingPage,
+    transcript: &opencap_asr::Transcript,
+) -> ReadOnlyReturn {
+    if !transcription_tab {
+        ReadOnlyReturn::Recording
+    } else if matches!(
+        page,
+        MeetingPage::Transcript | MeetingPage::Minutes | MeetingPage::Notes
+    ) {
+        ReadOnlyReturn::CurrentMeeting {
+            page,
+            run: transcript
+                .run
+                .as_ref()
+                .map(|run| (run.run_id.clone(), run.meeting_id.clone())),
+        }
+    } else {
+        ReadOnlyReturn::Library
+    }
+}
+
+/// Return without reloading or modifying the current transcript or its drafts.
+/// If another task replaced the meeting or run, do not navigate into it as if
+/// it were the workspace from which the user opened the snapshot.
+fn return_from_readonly(
+    meeting: &ReadOnlyMeeting,
+    current_base: Option<&Path>,
+    transcript: &opencap_asr::Transcript,
+    transcription_tab: &mut bool,
+    page: &mut MeetingPage,
+) -> bool {
+    match &meeting.return_to {
+        ReadOnlyReturn::Recording => {
+            *transcription_tab = false;
+            *page = MeetingPage::Library;
+        }
+        ReadOnlyReturn::CurrentMeeting {
+            page: previous,
+            run,
+        } => {
+            let same_run = run.as_ref().is_none_or(|(id, meeting_id)| {
+                transcript.run.as_ref().is_some_and(|current| {
+                    current.run_id == *id
+                        && meeting_id
+                            .as_ref()
+                            .is_none_or(|id| current.meeting_id.as_ref() == Some(id))
+                })
+            });
+            *transcription_tab = true;
+            if current_base == Some(meeting.base.as_path()) && same_run {
+                *page = *previous;
+            } else {
+                *page = MeetingPage::Library;
+                return false;
+            }
+        }
+        ReadOnlyReturn::Library => {
+            *transcription_tab = true;
+            *page = MeetingPage::Library;
+        }
+    }
+    true
+}
+
+fn saved_live_search_page(notes: &opencap_asr::LiveNotes, query: Option<&str>) -> usize {
+    query
+        .filter(|query| !query.is_empty())
+        .and_then(|query| {
+            let query = query.to_lowercase();
+            notes
+                .items
+                .iter()
+                .position(|item| item.text.to_lowercase().contains(&query))
+        })
+        .map_or(0, |index| index / 20)
 }
 #[derive(Clone)]
 pub(super) struct MeetingFile {
@@ -367,6 +468,7 @@ pub(super) struct MeetingFile {
     pub recording_started_ms: Option<u64>,
     available: bool,
     summary_available: bool,
+    live_notes_available: bool,
     media_available: Option<bool>,
     media_size: Option<u64>,
     manifest_available: bool,
@@ -379,7 +481,7 @@ pub(super) struct MeetingFile {
     title: String,
     preview: String,
     details: String,
-    display_stamp: String,
+    cache_stamp: String,
 }
 #[derive(Clone)]
 pub(super) struct MeetingMedia {
@@ -456,6 +558,33 @@ impl MeetingFile {
     fn title(&self) -> String {
         self.title.clone()
     }
+    fn display_date(&self) -> String {
+        let (time, prefix) = if let Some(ms) = self.recording_started_ms {
+            (
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms)),
+                "录制于",
+            )
+        } else if self.modified != std::time::UNIX_EPOCH {
+            (Some(self.modified), "更新于")
+        } else {
+            (None, "")
+        };
+        time.map(|time| {
+            format!(
+                "{prefix} {}",
+                chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M")
+            )
+        })
+        .unwrap_or_else(|| "时间未知".into())
+    }
+    fn minutes_status(&self) -> &'static str {
+        match (self.summary_available, self.live_notes_available) {
+            (true, true) => "正式纪要及实时纪要已保存",
+            (true, false) => "正式纪要已保存",
+            (false, true) => "实时纪要已保存",
+            (false, false) => "AI 纪要未生成",
+        }
+    }
     fn status(&self) -> String {
         if !self.available {
             return "文件缺失 · 可重新定位".into();
@@ -471,11 +600,7 @@ impl MeetingFile {
                 None if self.transcript_available => "逐字稿状态未记录",
                 None => "待转录",
             },
-            if self.summary_available {
-                "AI 纪要已生成"
-            } else {
-                "AI 纪要未生成"
-            },
+            self.minutes_status(),
         ]
         .join("  ·  ");
         let parts = if self.media_available == Some(false) {
@@ -837,7 +962,7 @@ fn finish_index_move(moved: &opencap_core::RenamedMeeting) -> anyhow::Result<()>
     opencap_core::acknowledge_meeting_rename(moved)
 }
 /// Scan only application artifacts, plus explicitly remembered imports. No media decoding.
-fn display_stamp(base: &Path) -> (String, std::time::SystemTime) {
+fn cache_stamp(base: &Path) -> (String, std::time::SystemTime) {
     let mut stamp = String::new();
     let mut latest = std::time::UNIX_EPOCH;
     for extension in [
@@ -993,7 +1118,7 @@ fn discover_paths_cached(
                     .into_owned(),
                 preview: "连接原文件所在磁盘后刷新，会议入口会继续保留。".into(),
                 details: base.display().to_string(),
-                display_stamp: String::new(),
+                cache_stamp: String::new(),
                 base,
                 media: None,
                 media_items: Vec::new(),
@@ -1006,6 +1131,7 @@ fn discover_paths_cached(
                 recording_started_ms: None,
                 available: false,
                 summary_available: false,
+                live_notes_available: false,
                 media_available: None,
                 media_size: None,
                 manifest_available: false,
@@ -1018,7 +1144,17 @@ fn discover_paths_cached(
             });
             continue;
         };
-        let (stamp, modified) = display_stamp(&base);
+        let (mut stamp, modified) = cache_stamp(&base);
+        // Metadata alone cannot detect a same-size, same-timestamp file
+        // replacement. Reuse cached previews only when source identities can
+        // also be checked; an unreadable or non-regular source forces a scan.
+        let cache_identity_verified = match search::fingerprint(&base, "") {
+            Ok((identity, _)) => {
+                stamp.push_str(&identity);
+                true
+            }
+            Err(_) => false,
+        };
         let manifest_result = opencap_core::read_manifest_snapshot(&base);
         let manifest_fingerprint = manifest_result.as_ref().ok().and_then(|snapshot| {
             snapshot
@@ -1055,10 +1191,11 @@ fn discover_paths_cached(
             });
         if let Some(cached) = previous.get(&base).filter(|cached| {
             cached.available
+                && cache_identity_verified
                 && manifest_result.is_ok()
                 && !cached.manifest_read_error
                 && !cached.transcript_read_error
-                && cached.display_stamp == stamp
+                && cached.cache_stamp == stamp
                 && cached.manifest_fingerprint == manifest_fingerprint
                 && cached_managed_path_valid
                 && cached.media_available
@@ -1079,7 +1216,8 @@ fn discover_paths_cached(
         }) {
             let mut cached = cached.clone();
             cached.available = true;
-            cached.summary_available = base.with_extension("summary.md").exists();
+            cached.summary_available = formal_minutes_present(&base, Some(cancelled));
+            cached.live_notes_available = base.with_extension("summary.live.json").exists();
             cached.transcript_available = transcript.exists();
             if cached.manifest_present {
                 for item in &mut cached.media_items {
@@ -1273,7 +1411,26 @@ fn discover_paths_cached(
                 details.push_str(&format!("\n改名后请核对正文标题：{}", names.join("、")));
             }
         }
-        let summary_available = base.with_extension("summary.md").exists();
+        let summary_available = formal_minutes_present(&base, Some(cancelled));
+        let live_notes_available = base.with_extension("summary.live.json").exists();
+        if !summary_available
+            && live_notes_available
+            && let Ok(notes) = crate::live_notes::load_saved_notes(&base)
+        {
+            let plain = notes
+                .items
+                .iter()
+                .map(|item| item.text.trim())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !plain.is_empty() {
+                preview = plain.chars().take(140).collect();
+                if plain.chars().count() > 140 {
+                    preview.push('…');
+                }
+            }
+        }
         let media_metadata = media.as_ref().and_then(|path| std::fs::metadata(path).ok());
         let media_available = media.as_ref().map(|_| {
             media_metadata
@@ -1305,6 +1462,7 @@ fn discover_paths_cached(
             recording_started_ms,
             available: true,
             summary_available,
+            live_notes_available,
             media_available,
             media_size,
             manifest_available,
@@ -1317,7 +1475,7 @@ fn discover_paths_cached(
             title,
             preview,
             details,
-            display_stamp: stamp,
+            cache_stamp: stamp,
         });
     }
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1329,6 +1487,27 @@ fn discover_paths_cached(
     }
     Some((files, warnings))
 }
+fn formal_minutes_present(base: &Path, cancelled: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    let history = base.with_extension("summary.history.json");
+    match std::fs::symlink_metadata(&history) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            base.with_extension("summary.md").exists()
+        }
+        _ => {
+            // The history is authoritative when present, even if an old
+            // Markdown export still exists. A conversation-only history does
+            // not mean that a formal minutes document was generated.
+            search::source_bytes_cancellable(&history, cancelled)
+                .ok()
+                .flatten()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<opencap_asr::MinutesHistory>(&bytes).ok()
+                })
+                .is_none_or(|history| !history.latest().trim().is_empty())
+        }
+    }
+}
+
 fn meeting_details(
     base: &Path,
     media: Option<&Path>,
@@ -1336,16 +1515,31 @@ fn meeting_details(
     report_meeting_id: Option<&str>,
     allow_legacy_report: bool,
 ) -> (String, String, String) {
-    let summary = std::fs::metadata(base.with_extension("summary.md"))
-        .ok()
-        .filter(|m| m.len() <= 2_000_000)
-        .and_then(|_| {
-            search::source_bytes_cancellable(&base.with_extension("summary.md"), None)
-                .ok()
-                .flatten()
-        })
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default();
+    let history_path = base.with_extension("summary.history.json");
+    let summary = if history_path.exists() {
+        std::fs::metadata(&history_path)
+            .ok()
+            .filter(|m| m.len() <= 2_000_000)
+            .and_then(|_| {
+                search::source_bytes_cancellable(&history_path, None)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|bytes| serde_json::from_slice::<opencap_asr::MinutesHistory>(&bytes).ok())
+            .map(|history| history.latest().to_owned())
+            .unwrap_or_default()
+    } else {
+        std::fs::metadata(base.with_extension("summary.md"))
+            .ok()
+            .filter(|m| m.len() <= 2_000_000)
+            .and_then(|_| {
+                search::source_bytes_cancellable(&base.with_extension("summary.md"), None)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    };
     let fallback = media
         .unwrap_or(base)
         .file_stem()
@@ -4089,6 +4283,23 @@ impl Recorder {
                     .gap_2()
                     .child(back)
                     .child(title)
+                    .when(
+                        self.transcript_output
+                            .as_ref()
+                            .is_some_and(|base| base.with_extension("summary.live.json").exists()),
+                        |d| {
+                            d.child(
+                                ui::icon_button(
+                                    "open-current-saved-live-notes",
+                                    gpui::component::IconName::FileText,
+                                    "查看已保存的实时纪要",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.open_current_saved_live_notes(cx),
+                                )),
+                            )
+                        },
+                    )
                     .child(self.meeting_locations(cx)),
             )
             .child(
@@ -4170,15 +4381,32 @@ impl Recorder {
                     .items_center()
                     .gap_2()
                     .child(
-                        button("readonly-back-library", "返回会议文件", false)
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.readonly_load_generation =
-                                    this.readonly_load_generation.wrapping_add(1);
-                                this.readonly_meeting = None;
-                                this.meeting_page = MeetingPage::Library;
-                                cx.notify();
-                            })),
+                        button(
+                            "readonly-back-library",
+                            match meeting.return_to {
+                                ReadOnlyReturn::Library => "返回会议文件",
+                                ReadOnlyReturn::Recording => "返回录制",
+                                ReadOnlyReturn::CurrentMeeting { .. } => "返回当前会议",
+                            },
+                            false,
+                        )
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.readonly_load_generation =
+                                this.readonly_load_generation.wrapping_add(1);
+                            if let Some(meeting) = this.readonly_meeting.take()
+                                && !return_from_readonly(
+                                    &meeting,
+                                    this.transcript_output.as_deref(),
+                                    &this.transcript,
+                                    &mut this.transcription_tab,
+                                    &mut this.meeting_page,
+                                )
+                            {
+                                this.message = "当前会议或运行已变化，请在会议库重新选择。".into();
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
                         div()
@@ -4189,21 +4417,201 @@ impl Recorder {
                             .child(meeting.title.clone()),
                     )
                     .child(ui::badge("只读", ACCENT, SOFT))
-                    .child(
-                        button("readonly-return-recording", "返回录制", false)
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.transcription_tab = false;
-                                this.settings = false;
-                                this.page_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            })),
-                    ),
+                    .when(meeting.return_to.show_recording_shortcut(), |d| {
+                        d.child(
+                            button("readonly-return-recording", "返回录制", false)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.transcription_tab = false;
+                                    this.settings = false;
+                                    this.page_scroll.set_offset(point(px(0.), px(0.)));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
+        let live = matches!(meeting.content, ReadOnlyContent::LiveNotes { .. });
         if meeting.loading {
-            content = content.child(label("正在读取逐字稿…"));
+            content = content.child(label(if live {
+                "正在核对并读取实时纪要…"
+            } else {
+                "正在读取逐字稿…"
+            }));
         } else if let Some(error) = meeting.error.as_ref() {
-            content = content.child(label(format!("无法读取逐字稿：{error}")));
+            content = content.child(label(format!(
+                "无法读取{}：{error}",
+                if live { "实时纪要" } else { "逐字稿" }
+            )));
+        } else if let ReadOnlyContent::LiveNotes {
+            notes: Some(notes),
+            page,
+        } = &meeting.content
+        {
+            let count = notes.items.len();
+            let pages = count.max(1).div_ceil(20);
+            let page = (*page).min(pages - 1);
+            let mut body = div()
+                .id("saved-live-notes-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            label(format!(
+                                "已保存的实时纪要 · 运行 {} · {} 条",
+                                notes.run_id, count
+                            ))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate(),
+                        )
+                        .child(
+                            button("copy-saved-live-notes", "复制纪要", false)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ReadOnlyMeeting {
+                                        content:
+                                            ReadOnlyContent::LiveNotes {
+                                                notes: Some(notes), ..
+                                            },
+                                        ..
+                                    }) = &this.readonly_meeting
+                                    {
+                                        let text = notes
+                                            .items
+                                            .iter()
+                                            .map(|item| {
+                                                let kind = match item.kind {
+                                                    opencap_asr::LiveNoteKind::Topic => "议题",
+                                                    opencap_asr::LiveNoteKind::Point => "要点",
+                                                    opencap_asr::LiveNoteKind::Decision => "决定",
+                                                    opencap_asr::LiveNoteKind::Action => "待办",
+                                                    opencap_asr::LiveNoteKind::Risk => "风险",
+                                                    opencap_asr::LiveNoteKind::Unresolved => {
+                                                        "待解决"
+                                                    }
+                                                };
+                                                let mut text = format!(
+                                                    "[{kind}{}] {}",
+                                                    if item.needs_review {
+                                                        " · 来源待核对"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    item.text
+                                                );
+                                                if !item.status.trim().is_empty() {
+                                                    text.push_str(&format!(
+                                                        "\n状态：{}",
+                                                        item.status
+                                                    ));
+                                                }
+                                                if let Some(owner) = &item.owner {
+                                                    text.push_str(&format!("\n负责人：{owner}"));
+                                                }
+                                                if let Some(due) = &item.due {
+                                                    text.push_str(&format!("\n截止：{due}"));
+                                                }
+                                                text
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n\n");
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        this.message = "实时纪要已复制。".into();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(label(
+                    "打开时的只读快照；标记为待核对的条目需要检查来源，更新后请重新打开。",
+                ));
+            if count == 0 {
+                body = body.child(label("此运行尚未保存纪要条目。"));
+            }
+            for item in notes.items.iter().skip(page * 20).take(20) {
+                let kind = match item.kind {
+                    opencap_asr::LiveNoteKind::Topic => "议题",
+                    opencap_asr::LiveNoteKind::Point => "要点",
+                    opencap_asr::LiveNoteKind::Decision => "决定",
+                    opencap_asr::LiveNoteKind::Action => "待办",
+                    opencap_asr::LiveNoteKind::Risk => "风险",
+                    opencap_asr::LiveNoteKind::Unresolved => "待解决",
+                };
+                let details = [
+                    item.owner.as_ref().map(|owner| format!("负责人：{owner}")),
+                    item.due.as_ref().map(|due| format!("截止：{due}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                body = body.child(
+                    ui::card()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(ui::badge(kind, ACCENT, SOFT))
+                                .when(item.needs_review, |d| d.child(label("来源待核对")))
+                                .when(item.user_locked, |d| d.child(label("已手动锁定"))),
+                        )
+                        .child(div().text_sm().child(item.text.clone()))
+                        .when(!item.status.trim().is_empty(), |d| {
+                            d.child(label(format!("状态：{}", item.status)))
+                        })
+                        .when(!details.is_empty(), |d| d.child(label(details)))
+                        .when(!item.evidence.is_empty(), |d| {
+                            d.child(label(format!("来源：{} 个句段", item.evidence.len())))
+                        }),
+                );
+            }
+            if pages > 1 {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("saved-live-prev", "上一页", false)
+                                .ghost()
+                                .disabled(page == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ReadOnlyMeeting {
+                                        content: ReadOnlyContent::LiveNotes { page: current, .. },
+                                        ..
+                                    }) = &mut this.readonly_meeting
+                                    {
+                                        *current = page.saturating_sub(1);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(label(format!("{} / {}", page + 1, pages)))
+                        .child(
+                            button("saved-live-next", "下一页", false)
+                                .ghost()
+                                .disabled(page + 1 >= pages)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ReadOnlyMeeting {
+                                        content: ReadOnlyContent::LiveNotes { page: current, .. },
+                                        ..
+                                    }) = &mut this.readonly_meeting
+                                    {
+                                        *current = (page + 1).min(pages - 1);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            content = content.child(body);
         } else {
             content = content.child(
                 ui::card()
@@ -4237,6 +4645,8 @@ impl Recorder {
             title: meeting.title(),
             loading: true,
             error: None,
+            content: ReadOnlyContent::Transcript,
+            return_to: ReadOnlyReturn::Library,
         });
         self.settings = false;
         self.transcription_tab = true;
@@ -4272,6 +4682,107 @@ impl Recorder {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Open the persisted live document without replacing a running controller
+    /// or loading/generating formal minutes. All file work is read-only.
+    pub(super) fn open_saved_live_notes(
+        &mut self,
+        base: PathBuf,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_saved_live_notes_at(base, title, None, None, ReadOnlyReturn::Library, cx);
+    }
+
+    fn open_saved_live_notes_at(
+        &mut self,
+        base: PathBuf,
+        title: String,
+        query: Option<String>,
+        stamp: Option<(String, String)>,
+        return_to: ReadOnlyReturn,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quit_pending {
+            self.message = "退出期间不能打开会议。".into();
+            cx.notify();
+            return;
+        }
+        self.readonly_load_generation = self.readonly_load_generation.wrapping_add(1);
+        let generation = self.readonly_load_generation;
+        self.readonly_meeting = Some(ReadOnlyMeeting {
+            base: base.clone(),
+            title,
+            loading: true,
+            error: None,
+            content: ReadOnlyContent::LiveNotes {
+                notes: None,
+                page: 0,
+            },
+            return_to,
+        });
+        self.settings = false;
+        self.transcription_tab = true;
+        self.meeting_page = MeetingPage::ReadOnly;
+        cx.spawn(async move |entity, cx| {
+            let task_base = base.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if stamp.is_some() && !search::source_is_current(&task_base, &stamp) {
+                        anyhow::bail!("搜索索引来源已变化，请刷新后重新选择");
+                    }
+                    let notes = crate::live_notes::load_saved_notes(&task_base)?;
+                    if stamp.is_some() && !search::source_is_current(&task_base, &stamp) {
+                        anyhow::bail!("读取期间搜索索引来源已变化，请刷新后重新选择");
+                    }
+                    let page = saved_live_search_page(&notes, query.as_deref());
+                    Ok::<_, anyhow::Error>((notes, page))
+                })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.readonly_load_generation != generation
+                    || this.meeting_page != MeetingPage::ReadOnly
+                    || this
+                        .readonly_meeting
+                        .as_ref()
+                        .is_none_or(|meeting| meeting.base != base)
+                {
+                    return;
+                }
+                if let Some(meeting) = this.readonly_meeting.as_mut() {
+                    meeting.loading = false;
+                    match result {
+                        Ok((notes, page)) => {
+                            meeting.content = ReadOnlyContent::LiveNotes {
+                                notes: Some(notes),
+                                page,
+                            }
+                        }
+                        Err(error) => meeting.error = Some(format!("{error:#}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Entry point for the transcript UI when its own live panel is closed.
+    pub(super) fn open_current_saved_live_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.transcript_output.clone() else {
+            return;
+        };
+        let title = if self.meeting_title.is_empty() {
+            self.transcript.title()
+        } else {
+            self.meeting_title.clone()
+        };
+        let return_to =
+            current_live_notes_return(self.transcription_tab, self.meeting_page, &self.transcript);
+        self.open_saved_live_notes_at(base, title, None, None, return_to, cx);
     }
     fn select_library_meeting(&mut self, base: PathBuf) {
         if self.meeting_selected_base.as_ref() != Some(&base)
@@ -5070,6 +5581,12 @@ impl Recorder {
                 }
             }
             let row_base = meeting.base.clone();
+            let row_title = meeting.title();
+            let row_live_hit = hit
+                .filter(|hit| hit.field == "实时纪要")
+                .map(|hit| hit.source_stamp.clone());
+            let row_legacy_hit = hit.is_some_and(|hit| hit.field == "旧版纪要（待刷新）");
+            let row_query = self.meeting_search_query.clone();
             let selected_row = selected_base.as_ref() == Some(&meeting.base);
             let subtitle = hit
                 .map(|hit| {
@@ -5084,7 +5601,7 @@ impl Recorder {
                         hit.excerpt.replace('\n', " ")
                     )
                 })
-                .unwrap_or_else(|| format!("{} · {}", meeting.display_stamp, meeting.status()));
+                .unwrap_or_else(|| format!("{} · {}", meeting.display_date(), meeting.status()));
             let accessible_row = format!("{}，{}，{}", meeting.title(), subtitle, meeting.age());
             if is_visible(meeting) {
                 visible_row_positions.push(row_position);
@@ -5137,19 +5654,19 @@ impl Recorder {
                                 "文件缺失"
                             } else if meeting.transcript_read_error {
                                 "转写数据未能读取"
-                            } else if meeting.summary_available {
-                                "已生成纪要"
+                            } else if meeting.summary_available || meeting.live_notes_available {
+                                meeting.minutes_status()
                             } else if meeting.transcript_available {
                                 "仅逐字稿"
                             } else {
                                 "待转录"
                             },
-                            if meeting.summary_available {
+                            if meeting.summary_available || meeting.live_notes_available {
                                 ui::SUCCESS
                             } else {
                                 ACCENT
                             },
-                            if meeting.summary_available {
+                            if meeting.summary_available || meeting.live_notes_available {
                                 0xe6f4ef
                             } else {
                                 SOFT
@@ -5160,7 +5677,21 @@ impl Recorder {
                                 this.meeting_list_focus.focus(window, cx);
                                 this.select_library_meeting(row_base.clone());
                                 if event.click_count() == 2 {
-                                    this.open_library_meeting_for_review(&row_base, cx);
+                                    if row_legacy_hit {
+                                        this.message =
+                                            "旧索引混合了不同纪要，请刷新会议库后重新搜索。".into();
+                                    } else if let Some(stamp) = &row_live_hit {
+                                        this.open_saved_live_notes_at(
+                                            row_base.clone(),
+                                            row_title.clone(),
+                                            row_query.clone(),
+                                            stamp.clone(),
+                                            ReadOnlyReturn::Library,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.open_library_meeting_for_review(&row_base, cx);
+                                    }
                                 }
                                 cx.notify();
                             },
@@ -5219,6 +5750,12 @@ impl Recorder {
             let hit_end = hit.and_then(|hit| hit.end_ms);
             let hit_semantic_source = hit.and_then(|hit| hit.semantic_source.clone());
             let hit_source_stamp = hit.and_then(|hit| hit.source_stamp.clone());
+            let live_hit = hit_field.as_deref() == Some("实时纪要");
+            let legacy_hit = hit_field.as_deref() == Some("旧版纪要（待刷新）");
+            let live_view_base = meeting.base.clone();
+            let live_view_title = meeting.title();
+            let search_live_base = meeting.base.clone();
+            let search_live_title = meeting.title();
             #[cfg(feature = "internal-player")]
             let hit_play_action = if (hit_field.as_deref() == Some("逐字稿")
                 && !hit_query.is_empty()
@@ -5425,9 +5962,9 @@ impl Recorder {
                                     .child(meeting.title()),
                             )
                             .child(ui::badge(
-                                if !meeting.available { "文件缺失" } else if meeting.transcript_read_error { "转写数据未能读取" } else if meeting.summary_available { "已生成纪要" } else if meeting.transcript_available { "仅逐字稿" } else { "待转录" },
-                                if meeting.summary_available { ui::SUCCESS } else { ACCENT },
-                                if meeting.summary_available { 0xe6f4ef } else { SOFT },
+                                if !meeting.available { "文件缺失" } else if meeting.transcript_read_error { "转写数据未能读取" } else if meeting.summary_available || meeting.live_notes_available { meeting.minutes_status() } else if meeting.transcript_available { "仅逐字稿" } else { "待转录" },
+                                if meeting.summary_available || meeting.live_notes_available { ui::SUCCESS } else { ACCENT },
+                                if meeting.summary_available || meeting.live_notes_available { 0xe6f4ef } else { SOFT },
                             ))
                             .child(
                                 button(("recycle-meeting", i), "删除会议", false)
@@ -5438,7 +5975,7 @@ impl Recorder {
                                     })),
                             ),
                     )
-                    .child(label(format!("{} · {}", meeting.display_stamp, meeting.details)))
+                    .child(label(format!("{} · {}", meeting.display_date(), meeting.details)))
                     .child(
                         div()
                             .p_3()
@@ -5449,7 +5986,7 @@ impl Recorder {
                             .flex().flex_col().gap_2()
                             .text_sm()
                             .text_color(rgb(TEXT))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(if meeting.summary_available { "纪要摘要" } else { "会议内容" }))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(if meeting.summary_available { "正式纪要摘要" } else if meeting.live_notes_available { "实时纪要或逐字稿预览" } else { "会议内容" }))
                             .child(meeting.preview.clone()),
                     )
                     .when(hit.is_some(), |d| {
@@ -5497,16 +6034,30 @@ impl Recorder {
                             .child(
                                 primary_button(
                                     ("open-meeting", i),
-                                    if exists {
+                                    if live_hit { "查看实时纪要命中" } else if exists {
                                         if self.active() { "查看逐字稿（只读）" } else { "查看逐字稿 / 纪要" }
                                     } else {
                                         "转录并查看"
                                     },
                                 )
                                 .icon(gpui::component::IconName::FileText)
-                                .disabled(self.quit_pending || (!exists && (busy || !playable || meeting.media_is_candidate)) || (exists && busy && !self.active()))
+                                .disabled(self.quit_pending || (!live_hit && ((!exists && (busy || !playable || meeting.media_is_candidate)) || (exists && busy && !self.active()))))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        if legacy_hit {
+                                            this.message = "旧索引混合了不同纪要，请刷新会议库后重新搜索。".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if live_hit {
+                                            if this.meeting_search_query.as_deref() != Some(hit_query.as_str()) {
+                                                this.message = "搜索条件已变化，请重新选择结果。".into();
+                                            } else {
+                                                this.open_saved_live_notes_at(search_live_base.clone(), search_live_title.clone(), Some(hit_query.clone()), hit_source_stamp.clone(), ReadOnlyReturn::Library, cx);
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
                                         if exists {
                                             if this.active() {
                                                 let base = opencap_core::meeting_base(&selected);
@@ -5568,6 +6119,13 @@ impl Recorder {
                                     },
                                 )),
                             )
+                            .when(meeting.available && meeting.live_notes_available && !live_hit, |d| d.child(
+                                button(("open-saved-live-notes", i), "查看实时纪要", false)
+                                    .ghost().disabled(self.quit_pending)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_saved_live_notes(live_view_base.clone(), live_view_title.clone(), cx);
+                                    })),
+                            ))
                             .when(!has_internal_action, |d| d.child(
                                 button(("play-meeting", i), if meeting.media_is_candidate { "播放候选媒体" } else { "播放原音 / 视频" }, false)
                                     .icon(gpui::component::IconName::Play)
@@ -6109,6 +6667,282 @@ mod export_tests {
     use super::{copy_export, meeting_details};
 
     #[test]
+    fn saved_live_notes_return_to_current_page_without_reloading_unsaved_transcript() {
+        use super::{
+            MeetingPage, ReadOnlyContent, ReadOnlyMeeting, current_live_notes_return,
+            return_from_readonly,
+        };
+        let root = crate::live_notes::saved_notes_tests::temp_root("return-current");
+        let base = crate::live_notes::saved_notes_tests::write_meeting(&root, "saved minutes");
+        let mut transcript: opencap_asr::Transcript =
+            serde_json::from_slice(&std::fs::read(base.with_extension("transcript.json")).unwrap())
+                .unwrap();
+        transcript.segments[0].text = "尚未保存的内存稿".into();
+        transcript.primary_save_pending = true;
+        for original in [
+            MeetingPage::Transcript,
+            MeetingPage::Minutes,
+            MeetingPage::Notes,
+        ] {
+            let meeting = ReadOnlyMeeting {
+                base: base.clone(),
+                title: "meeting".into(),
+                loading: true,
+                error: None,
+                content: ReadOnlyContent::LiveNotes {
+                    notes: None,
+                    page: 0,
+                },
+                return_to: current_live_notes_return(true, original, &transcript),
+            };
+            let mut tab = true;
+            let mut page = MeetingPage::ReadOnly;
+            assert!(!meeting.return_to.show_recording_shortcut());
+            assert!(return_from_readonly(
+                &meeting,
+                Some(&base),
+                &transcript,
+                &mut tab,
+                &mut page
+            ));
+            assert!(tab);
+            assert_eq!(page, original);
+            assert!(transcript.primary_save_pending);
+            assert_eq!(transcript.segments[0].text, "尚未保存的内存稿");
+            assert!(
+                !std::fs::read_to_string(base.with_extension("transcript.json"))
+                    .unwrap()
+                    .contains("尚未保存的内存稿")
+            );
+        }
+        let meeting = ReadOnlyMeeting {
+            base: base.clone(),
+            title: "meeting".into(),
+            loading: false,
+            error: None,
+            content: ReadOnlyContent::LiveNotes {
+                notes: None,
+                page: 0,
+            },
+            return_to: current_live_notes_return(true, MeetingPage::Transcript, &transcript),
+        };
+        let mut tab = true;
+        let mut page = MeetingPage::ReadOnly;
+        let mut attaching = transcript.clone();
+        attaching.run.as_mut().unwrap().meeting_id = None;
+        let while_attaching = ReadOnlyMeeting {
+            base: base.clone(),
+            title: "meeting".into(),
+            loading: true,
+            error: None,
+            content: ReadOnlyContent::LiveNotes {
+                notes: None,
+                page: 0,
+            },
+            return_to: current_live_notes_return(true, MeetingPage::Transcript, &attaching),
+        };
+        attaching.run.as_mut().unwrap().meeting_id = Some("meeting-1".into());
+        assert!(return_from_readonly(
+            &while_attaching,
+            Some(&base),
+            &attaching,
+            &mut tab,
+            &mut page
+        ));
+        assert_eq!(page, MeetingPage::Transcript);
+        let other = root.join("other");
+        assert!(!return_from_readonly(
+            &meeting,
+            Some(&other),
+            &transcript,
+            &mut tab,
+            &mut page
+        ));
+        assert_eq!(page, MeetingPage::Library);
+        transcript.run.as_mut().unwrap().run_id = "other-run".into();
+        assert!(!return_from_readonly(
+            &meeting,
+            Some(&base),
+            &transcript,
+            &mut tab,
+            &mut page
+        ));
+        assert_eq!(page, MeetingPage::Library);
+        assert!(transcript.primary_save_pending);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_live_notes_keep_library_and_recording_return_paths_distinct() {
+        use super::{
+            MeetingPage, ReadOnlyContent, ReadOnlyMeeting, ReadOnlyReturn,
+            current_live_notes_return, return_from_readonly,
+        };
+        let base = std::path::PathBuf::from("meeting");
+        let transcript = opencap_asr::Transcript::default();
+        let mut tab = true;
+        let mut page = MeetingPage::ReadOnly;
+        let mut meeting = ReadOnlyMeeting {
+            base: base.clone(),
+            title: "meeting".into(),
+            loading: false,
+            error: None,
+            content: ReadOnlyContent::LiveNotes {
+                notes: None,
+                page: 0,
+            },
+            return_to: ReadOnlyReturn::Library,
+        };
+        // A library preview while recording must still return to the library,
+        // even if a different active transcript is in memory.
+        assert!(meeting.return_to.show_recording_shortcut());
+        assert!(return_from_readonly(
+            &meeting,
+            Some(std::path::Path::new("other")),
+            &transcript,
+            &mut tab,
+            &mut page
+        ));
+        assert!(tab);
+        assert_eq!(page, MeetingPage::Library);
+        meeting.content = ReadOnlyContent::Transcript;
+        page = MeetingPage::ReadOnly;
+        assert!(return_from_readonly(
+            &meeting,
+            Some(&base),
+            &transcript,
+            &mut tab,
+            &mut page
+        ));
+        assert_eq!(page, MeetingPage::Library);
+        meeting.content = ReadOnlyContent::LiveNotes {
+            notes: None,
+            page: 0,
+        };
+        meeting.return_to = current_live_notes_return(false, MeetingPage::Transcript, &transcript);
+        assert!(!meeting.return_to.show_recording_shortcut());
+        page = MeetingPage::ReadOnly;
+        assert!(return_from_readonly(
+            &meeting,
+            Some(&base),
+            &transcript,
+            &mut tab,
+            &mut page
+        ));
+        assert!(!tab);
+        assert_eq!(page, MeetingPage::Library);
+    }
+
+    #[test]
+    fn live_search_opens_the_page_containing_the_match() {
+        let root = crate::live_notes::saved_notes_tests::temp_root("search-page");
+        let base = crate::live_notes::saved_notes_tests::write_meeting(&root, "first");
+        let mut notes = opencap_asr::LiveNotes::load(&base).unwrap().unwrap();
+        let item = notes.items[0].clone();
+        notes.items = (0..45)
+            .map(|index| {
+                let mut entry = item.clone();
+                entry.text = format!("entry {index}");
+                entry
+            })
+            .collect();
+        assert_eq!(super::saved_live_search_page(&notes, Some("ENTRY 42")), 2);
+        assert_eq!(super::saved_live_search_page(&notes, Some("not found")), 0);
+        assert_eq!(super::saved_live_search_page(&notes, None), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn library_recovers_live_status_preview_and_dates_without_exposing_cache_stamp() {
+        let root = crate::live_notes::saved_notes_tests::temp_root("library");
+        let base = crate::live_notes::saved_notes_tests::write_meeting(&root, "实时纪要的独立内容");
+        let mut meetings = super::discover_paths(&root, vec![]);
+        assert_eq!(meetings.len(), 1);
+        let meeting = &meetings[0];
+        assert!(!meeting.summary_available);
+        assert!(meeting.live_notes_available);
+        assert_eq!(meeting.minutes_status(), "实时纪要已保存");
+        assert!(meeting.preview.contains("实时纪要的独立内容"));
+        assert!(meeting.display_date().starts_with("更新于 "));
+        assert!(!meeting.display_date().contains("transcript.json"));
+        assert!(meeting.cache_stamp.contains("transcript.json:"));
+        meetings[0].recording_started_ms = Some(1_700_000_000_000);
+        assert!(meetings[0].display_date().starts_with("录制于 "));
+
+        // Replacing a file while retaining its size and timestamp must not
+        // leave the old meeting preview in the scan cache.
+        let live_path = base.with_extension("summary.live.json");
+        let original_metadata = std::fs::metadata(&live_path).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&live_path).unwrap()).unwrap();
+        value["items"][0]["text"] = "实时纪要的其他内容".into();
+        let replacement = base.with_extension("replacement.json");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bytes.len() as u64, original_metadata.len());
+        std::fs::write(&replacement, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(original_metadata.modified().unwrap()),
+            )
+            .unwrap();
+        std::fs::rename(&replacement, &live_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&live_path).unwrap().modified().unwrap(),
+            original_metadata.modified().unwrap()
+        );
+        let (new_meetings, _) = super::discover_paths_cached(
+            &root,
+            vec![],
+            meetings,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(new_meetings[0].preview.contains("实时纪要的其他内容"));
+
+        let history_path = base.with_extension("summary.history.json");
+        std::fs::write(
+            &history_path,
+            serde_json::to_vec(&opencap_asr::MinutesHistory::default()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(base.with_extension("summary.md"), "旧的正式纪要导出").unwrap();
+        let (new_meetings, _) = super::discover_paths_cached(
+            &root,
+            vec![],
+            new_meetings,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(new_meetings[0].minutes_status(), "实时纪要已保存");
+        assert!(new_meetings[0].preview.contains("实时纪要的其他内容"));
+        std::fs::remove_file(history_path).unwrap();
+        std::fs::write(base.with_extension("summary.md"), "正式纪要另存").unwrap();
+        let (updated, _) = super::discover_paths_cached(
+            &root,
+            vec![],
+            new_meetings,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(updated[0].minutes_status(), "正式纪要及实时纪要已保存");
+        assert!(updated[0].preview.contains("正式纪要另存"));
+        std::fs::remove_file(base.with_extension("summary.md")).unwrap();
+        let (restored, _) = super::discover_paths_cached(
+            &root,
+            vec![],
+            updated,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(restored[0].minutes_status(), "实时纪要已保存");
+        assert!(restored[0].preview.contains("实时纪要的其他内容"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn media_inventory_lists_real_registered_files_and_rejects_unsafe_paths() {
         use opencap_core::{AssetOwnership, MeetingAsset, MeetingManifest};
         let root =
@@ -6263,6 +7097,25 @@ mod export_tests {
         assert_eq!(title, "产品评审");
         assert!(preview.contains("分批发布"));
         assert!(!preview.contains("客户反馈"));
+        let history = opencap_asr::MinutesHistory {
+            versions: vec![opencap_asr::MinutesVersion {
+                number: 1,
+                created_unix: 1,
+                instruction: String::new(),
+                markdown: "正式历史中的最新决定".into(),
+                elapsed_seconds: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            base.with_extension("summary.history.json"),
+            serde_json::to_vec(&history).unwrap(),
+        )
+        .unwrap();
+        let (_, preview, _) = meeting_details(&base, Some(&media), Some(&transcript), None, true);
+        assert!(preview.contains("正式历史中的最新决定"));
+        assert!(!preview.contains("分批发布"));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

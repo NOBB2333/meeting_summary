@@ -14,6 +14,8 @@ const MAX_LEGACY_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_LEGACY_WEIGHT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TOKENS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VAD_BYTES: u64 = 64 * 1024 * 1024;
+const MODEL_INSTALL_WAIT_LIMIT: Duration = Duration::from_secs(5);
+const MODEL_INSTALL_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) struct RemoteFile {
     pub name: &'static str,
@@ -174,9 +176,63 @@ pub(crate) fn model_install_guard(root: &Path) -> Result<fs::File> {
         .read(true)
         .write(true)
         .open(root.join(".opencap-model-install.lock"))?;
-    lock.try_lock()
-        .map_err(|error| anyhow::anyhow!("另一个模型安装正在提交，请稍后重试：{error}"))?;
+    lock.try_lock().map_err(|error| {
+        let message = if matches!(&error, std::fs::TryLockError::WouldBlock) {
+            "另一个模型安装正在提交，请稍后重试".to_owned()
+        } else if let std::fs::TryLockError::Error(cause) = &error {
+            format!("无法获取模型安装锁：{cause}")
+        } else {
+            "无法获取模型安装锁".to_owned()
+        };
+        anyhow::Error::new(error).context(message)
+    })?;
     Ok(lock)
+}
+
+// Only the pre-download check waits for a short publication by another process.
+// Publication itself still uses model_install_guard directly and never waits.
+fn wait_for_model_install_guard(
+    cancelled: &AtomicBool,
+    wait_limit: Duration,
+    mut acquire: impl FnMut() -> Result<fs::File>,
+) -> Result<fs::File> {
+    let started = Instant::now();
+    let mut previous_contention: Option<anyhow::Error> = None;
+    loop {
+        ensure_download_active(cancelled)?;
+        if let Some(error) = previous_contention.take()
+            && started.elapsed() >= wait_limit
+        {
+            return Err(error.context(format!(
+                "等待模型安装提交锁超时（{} 毫秒），请稍后重试",
+                wait_limit.as_millis()
+            )));
+        }
+        match acquire() {
+            Ok(guard) => {
+                ensure_download_active(cancelled)?;
+                return Ok(guard);
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) =>
+            {
+                ensure_download_active(cancelled)?;
+                let remaining = wait_limit.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(error.context(format!(
+                        "等待模型安装提交锁超时（{} 毫秒），请稍后重试",
+                        wait_limit.as_millis()
+                    )));
+                }
+                previous_contention = Some(error);
+                std::thread::sleep(remaining.min(MODEL_INSTALL_RETRY_INTERVAL));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -659,12 +715,8 @@ pub fn prepare_cancellable(
 ) -> Result<PathBuf> {
     ensure_download_active(cancelled)?;
     fs::create_dir_all(root)?;
-    {
-        let _guard = model_install_guard(root)?;
-        recover_model_install(root, kind.directory())?;
-        if kind.ready(root) {
-            return Ok(kind.path(root));
-        }
+    if let Some(path) = existing_model_after_recovery(kind, root, cancelled)? {
+        return Ok(path);
     }
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let staging = root.join(format!(".download-{}-{nonce}", std::process::id()));
@@ -886,6 +938,20 @@ pub fn prepare_cancellable(
         }
     }
 }
+
+fn existing_model_after_recovery(
+    kind: ModelKind,
+    root: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Option<PathBuf>> {
+    let _guard = wait_for_model_install_guard(cancelled, MODEL_INSTALL_WAIT_LIMIT, || {
+        model_install_guard(root)
+    })?;
+    recover_model_install(root, kind.directory())?;
+    ensure_download_active(cancelled)?;
+    Ok(kind.ready(root).then(|| kind.path(root)))
+}
+
 pub(crate) fn download(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -919,6 +985,272 @@ pub(crate) fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        process::{Child, Command, Stdio},
+        sync::{Arc, mpsc},
+        thread,
+    };
+
+    struct ModelTestRoot(PathBuf);
+
+    impl ModelTestRoot {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "opencap-model-lock-test-{}",
+                opencap_core::new_stable_id()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for ModelTestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct LockProcess(Child);
+
+    impl LockProcess {
+        fn start(root: &Path) -> Self {
+            let ready = root.join("child-ready");
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "models::tests::model_install_lock_child"])
+                .env("OPENCAP_TEST_MODEL_LOCK_ROOT", root)
+                .env("OPENCAP_TEST_MODEL_LOCK_READY", &ready)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut process = Self(child);
+            let started = Instant::now();
+            while !ready.exists() {
+                assert!(
+                    process.0.try_wait().unwrap().is_none(),
+                    "lock child exited early"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "lock child did not start"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            process
+        }
+
+        fn release(mut self) {
+            drop(self.0.stdin.take());
+            assert!(self.0.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for LockProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn install_fixture(directory: &Path, kind: ModelKind) {
+        fs::create_dir_all(directory).unwrap();
+        for name in kind.files() {
+            fs::write(directory.join(name), b"fixture").unwrap();
+        }
+    }
+
+    fn assert_publication_guard_is_nonblocking(root: &Path) {
+        let root = root.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = sender.send(model_install_guard(&root));
+        });
+        let error = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("publication guard blocked")
+            .unwrap_err();
+        worker.join().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    fn start_prepare_worker(
+        root: PathBuf,
+        cancelled: Arc<AtomicBool>,
+    ) -> (
+        mpsc::Receiver<Result<PathBuf, String>>,
+        thread::JoinHandle<()>,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = prepare_cancellable(ModelKind::Streaming, &root, &cancelled, |_, _| {
+                panic!("installed fixture must not be downloaded")
+            });
+            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+        });
+        (receiver, worker)
+    }
+
+    #[test]
+    fn model_install_lock_child() {
+        let (Some(root), Some(ready)) = (
+            std::env::var_os("OPENCAP_TEST_MODEL_LOCK_ROOT"),
+            std::env::var_os("OPENCAP_TEST_MODEL_LOCK_READY"),
+        ) else {
+            return;
+        };
+        let _guard = model_install_guard(Path::new(&root)).unwrap();
+        fs::write(ready, b"ready").unwrap();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+    }
+
+    #[test]
+    fn prepare_waits_for_another_process_then_recovers_journal() {
+        let root = ModelTestRoot::new();
+        let kind = ModelKind::Streaming;
+        install_fixture(&kind.path(&root.0), kind);
+        assert!(kind.ready(&root.0));
+        let backup = journal_model_replace(&root.0, kind.directory(), 123).unwrap();
+        install_fixture(&backup, kind);
+        let journal = install_journal_path(&root.0, kind.directory());
+        let process = LockProcess::start(&root.0);
+        let (receiver, worker) =
+            start_prepare_worker(root.0.clone(), Arc::new(AtomicBool::new(false)));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(journal.exists());
+        assert_publication_guard_is_nonblocking(&root.0);
+        process.release();
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            kind.path(&root.0)
+        );
+        worker.join().unwrap();
+        assert!(!journal.exists());
+        assert_eq!(
+            fs::read(kind.path(&root.0).join(kind.files()[0])).unwrap(),
+            b"fixture"
+        );
+        assert_eq!(fs::read(backup.join(kind.files()[0])).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn prepare_can_be_cancelled_while_another_process_holds_lock() {
+        let root = ModelTestRoot::new();
+        let kind = ModelKind::Streaming;
+        install_fixture(&kind.path(&root.0), kind);
+        let backup = journal_model_replace(&root.0, kind.directory(), 456).unwrap();
+        let journal = install_journal_path(&root.0, kind.directory());
+        let journal_before = fs::read(&journal).unwrap();
+        let process = LockProcess::start(&root.0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (receiver, worker) = start_prepare_worker(root.0.clone(), cancelled.clone());
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(
+            receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err()
+                .contains("已取消")
+        );
+        worker.join().unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), journal_before);
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read(kind.path(&root.0).join(kind.files()[0])).unwrap(),
+            b"fixture"
+        );
+        assert_publication_guard_is_nonblocking(&root.0);
+        process.release();
+    }
+
+    #[test]
+    fn model_install_wait_times_out_and_preserves_contention_cause() {
+        let root = ModelTestRoot::new();
+        let process = LockProcess::start(&root.0);
+        let started = Instant::now();
+        let error = wait_for_model_install_guard(
+            &AtomicBool::new(false),
+            Duration::from_millis(120),
+            || model_install_guard(&root.0),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("超时"));
+        assert!(matches!(
+            error.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        process.release();
+    }
+
+    #[test]
+    fn model_install_wait_does_not_retry_unrelated_errors() {
+        let mut attempts = 0;
+        let error =
+            wait_for_model_install_guard(&AtomicBool::new(false), Duration::from_secs(5), || {
+                attempts += 1;
+                Err(
+                    anyhow::Error::new(std::fs::TryLockError::Error(std::io::Error::other(
+                        "synthetic I/O failure",
+                    )))
+                    .context("另一个模型安装正在提交，请稍后重试"),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(attempts, 1);
+        match error.downcast_ref::<std::fs::TryLockError>() {
+            Some(std::fs::TryLockError::Error(inner)) => {
+                assert!(inner.to_string().contains("synthetic I/O failure"));
+            }
+            other => panic!("unexpected lock error: {other:?}"),
+        }
+        assert!(!error.to_string().contains("超时"));
+
+        let root = ModelTestRoot::new();
+        fs::create_dir(root.0.join(".opencap-model-install.lock")).unwrap();
+        let mut attempts = 0;
+        let error =
+            wait_for_model_install_guard(&AtomicBool::new(false), Duration::from_secs(5), || {
+                attempts += 1;
+                model_install_guard(&root.0)
+            })
+            .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        assert!(!error.to_string().contains("超时"));
+    }
+
+    #[test]
+    fn existing_model_check_restores_missing_destination_from_journal() {
+        let root = ModelTestRoot::new();
+        let kind = ModelKind::Streaming;
+        let backup = journal_model_replace(&root.0, kind.directory(), 789).unwrap();
+        install_fixture(&backup, kind);
+        let result = existing_model_after_recovery(kind, &root.0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result, Some(kind.path(&root.0)));
+        assert!(!backup.exists());
+        assert!(!install_journal_path(&root.0, kind.directory()).exists());
+        assert_eq!(
+            fs::read(kind.path(&root.0).join(kind.files()[0])).unwrap(),
+            b"fixture"
+        );
+    }
+
     #[test]
     fn model_download_rejects_corrupted_truncated_and_oversized_weights() {
         let item = RemoteFile {

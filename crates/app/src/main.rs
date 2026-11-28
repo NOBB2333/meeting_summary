@@ -26,6 +26,7 @@ mod transcription;
 mod ui;
 mod widgets;
 mod workspace;
+use anyhow::Context as _;
 use gpui::component::{
     Disableable, Selectable,
     button::{Button, ButtonVariants},
@@ -44,6 +45,680 @@ actions!(opencap, [QuitApp]);
 
 struct RecorderHandle(Option<WeakEntity<Recorder>>);
 impl Global for RecorderHandle {}
+
+// A live worker calls prepare_cancellable itself, after it has been spawned.
+// Give it a private install lock and hard-linked, complete model files. Verify
+// directory and file identities so publication cannot mix model generations. A
+// later directory replacement cannot change which files the worker opens.
+// Never copy audio or meeting documents here.
+struct LiveModelSnapshot {
+    root: PathBuf,
+    root_identity: Option<std::sync::Arc<same_file::Handle>>,
+    plan: opencap_asr::LiveModelPlan,
+    availability: opencap_asr::ModelAvailability,
+    files: Vec<(PathBuf, same_file::Handle, bool)>,
+    directories: Vec<PathBuf>,
+    punctuation_may_download: bool,
+    owner_events: Option<crossbeam_channel::Receiver<opencap_asr::AsrEvent>>,
+    revision_pending: bool,
+    punctuation_finished: bool,
+    origin_media: Option<PathBuf>,
+    origin_run_id: Option<String>,
+    origin_meeting_id: Option<String>,
+}
+
+struct RetiredLiveSnapshot {
+    snapshot: LiveModelSnapshot,
+    // At most one content event is taken from the original channel at a time.
+    other_events: Vec<std::sync::Arc<opencap_asr::AsrEvent>>,
+    recovery: Option<crossbeam_channel::Receiver<Result<PathBuf, String>>>,
+    recovery_error: Option<String>,
+    retry_at: Option<std::time::Instant>,
+    saved: Vec<PathBuf>,
+}
+
+impl RetiredLiveSnapshot {
+    fn new(snapshot: LiveModelSnapshot) -> Self {
+        Self {
+            snapshot,
+            other_events: Vec::new(),
+            recovery: None,
+            recovery_error: None,
+            retry_at: None,
+            saved: Vec::new(),
+        }
+    }
+
+    fn try_cleanup(&mut self) -> bool {
+        if let Some(rx) = &self.recovery {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.recovery = None;
+                    self.recovery_error = None;
+                    self.other_events.clear();
+                    self.saved.push(path);
+                }
+                Ok(Err(error)) => {
+                    self.recovery = None;
+                    self.recovery_error = Some(error);
+                    self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+                    return false;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return false,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.recovery = None;
+                    self.recovery_error = Some("恢复线程意外退出".into());
+                    self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+                    return false;
+                }
+            }
+        }
+        if let Some(event) = self.other_events.first() {
+            if self
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
+                return false;
+            }
+            let Some(identity) = self.snapshot.root_identity.clone() else {
+                self.recovery_error = Some("恢复目录身份不可用".into());
+                return false;
+            };
+            let event = event.clone();
+            let root = self.snapshot.root.clone();
+            let media = self.snapshot.origin_media.clone();
+            let run_id = self.snapshot.origin_run_id.clone();
+            let meeting_id = self.snapshot.origin_meeting_id.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            match std::thread::Builder::new()
+                .name("opencap-late-asr-recovery".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(|| {
+                        write_late_asr_recovery(
+                            &root,
+                            &identity,
+                            media.as_deref(),
+                            run_id.as_deref(),
+                            meeting_id.as_deref(),
+                            &event,
+                        )
+                    })
+                    .map_err(|_| "恢复线程异常".to_owned())
+                    .and_then(|result| result.map_err(|error| format!("{error:#}")));
+                    let _ = tx.send(result);
+                }) {
+                Ok(_) => {
+                    self.recovery = Some(rx);
+                    self.recovery_error = None;
+                }
+                Err(error) => {
+                    self.recovery_error = Some(format!("无法启动恢复线程：{error}"));
+                    self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+                }
+            }
+            return false;
+        }
+        let Some(events) = &self.snapshot.owner_events else {
+            return false;
+        };
+        loop {
+            match events.try_recv() {
+                Ok(
+                    event @ (opencap_asr::AsrEvent::Segment(_)
+                    | opencap_asr::AsrEvent::Finished(_)
+                    | opencap_asr::AsrEvent::Started(_)),
+                ) => {
+                    self.other_events.push(std::sync::Arc::new(event));
+                    return false;
+                }
+                Ok(event) => log::warn!("late ASR event (no transcript): {event:?}"),
+                Err(crossbeam_channel::TryRecvError::Empty) => return false,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.snapshot
+            .cleanup(self.snapshot.punctuation_may_download && !self.snapshot.punctuation_finished);
+        true
+    }
+}
+
+fn write_late_asr_recovery(
+    root: &std::path::Path,
+    identity: &same_file::Handle,
+    media: Option<&std::path::Path>,
+    run_id: Option<&str>,
+    meeting_id: Option<&str>,
+    event: &opencap_asr::AsrEvent,
+) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    let metadata = std::fs::symlink_metadata(root)?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "恢复目录不是普通目录"
+    );
+    anyhow::ensure!(
+        same_file::Handle::from_path(root)? == *identity,
+        "恢复目录身份已变化"
+    );
+
+    #[derive(serde::Serialize)]
+    struct Record<'a, T: serde::Serialize> {
+        format: &'static str,
+        original_media: Option<&'a std::path::Path>,
+        original_run_id: Option<&'a str>,
+        original_meeting_id: Option<&'a str>,
+        event_type: &'static str,
+        event: &'a T,
+    }
+    fn encode<T: serde::Serialize>(
+        output: &mut impl Write,
+        media: Option<&std::path::Path>,
+        run_id: Option<&str>,
+        meeting_id: Option<&str>,
+        kind: &'static str,
+        event: &T,
+    ) -> anyhow::Result<()> {
+        serde_json::to_writer(
+            output,
+            &Record {
+                format: "opencap_late_asr_recovery_v1",
+                original_media: media,
+                original_run_id: run_id,
+                original_meeting_id: meeting_id,
+                event_type: kind,
+                event,
+            },
+        )?;
+        Ok(())
+    }
+    let path = root.join(format!("opencap-late-asr-{}.json", new_stable_id()));
+    let temporary = root.join(format!(".opencap-late-asr-{}.tmp", new_stable_id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let mut temporary_identity = Some(same_file::Handle::from_file(file.try_clone()?)?);
+    let result = (|| -> anyhow::Result<()> {
+        let mut output = std::io::BufWriter::with_capacity(128 * 1024, file);
+        match event {
+            opencap_asr::AsrEvent::Segment(value) => {
+                encode(&mut output, media, run_id, meeting_id, "segment", value)?
+            }
+            opencap_asr::AsrEvent::Finished(value) => encode(
+                &mut output,
+                media,
+                run_id,
+                meeting_id,
+                "finished",
+                value.as_ref(),
+            )?,
+            opencap_asr::AsrEvent::Started(value) => {
+                encode(&mut output, media, run_id, meeting_id, "started", value)?
+            }
+            _ => anyhow::bail!("不是需要恢复的转写事件"),
+        }
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        drop(output);
+        // Close the identity handle before rename, especially on Windows.
+        drop(temporary_identity.take());
+        opencap_core::rename_no_replace(&temporary, &path)?;
+        opencap_core::sync_parent_directory(&path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let still_owned = temporary_identity.as_ref().is_some_and(|expected| {
+            same_file::Handle::from_path(&temporary).is_ok_and(|current| current == *expected)
+        });
+        drop(temporary_identity);
+        if still_owned {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+    result?;
+    anyhow::ensure!(
+        same_file::Handle::from_path(root)? == *identity,
+        "写入后恢复目录身份已变化"
+    );
+    Ok(path)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetiredAsrQuitState {
+    Safe,
+    Waiting,
+    NeedsAttention,
+}
+
+fn retired_asr_quit_state(retired: &[RetiredLiveSnapshot]) -> RetiredAsrQuitState {
+    if retired.iter().any(|item| !item.other_events.is_empty()) {
+        RetiredAsrQuitState::NeedsAttention
+    } else if retired.is_empty() {
+        RetiredAsrQuitState::Safe
+    } else {
+        RetiredAsrQuitState::Waiting
+    }
+}
+
+fn retired_asr_attention(retired: &[RetiredLiveSnapshot]) -> Option<String> {
+    let item = retired.iter().find(|item| !item.other_events.is_empty())?;
+    let source = item.snapshot.origin_media.as_ref().map_or_else(
+        || "原会议身份尚未确定".to_owned(),
+        |path| format!("原录制：{}", path.display()),
+    );
+    let state = item.recovery_error.as_ref().map_or_else(
+        || "正在另存恢复副本，请稍候".to_owned(),
+        |error| format!("另存失败：{error}；请检查恢复目录权限，程序会自动重试"),
+    );
+    Some(format!(
+        "上一场转写收到迟到内容（{source}）；{state}。原内容仍在内存，请保持程序开启。"
+    ))
+}
+
+impl LiveModelSnapshot {
+    #[cfg(test)]
+    fn new(root: &std::path::Path, config: &RecordingConfig) -> anyhow::Result<Self> {
+        Self::with_cached_punctuation(root, config, None)
+    }
+
+    fn with_cached_punctuation(
+        root: &std::path::Path,
+        config: &RecordingConfig,
+        cached_punctuation: Option<&std::path::Path>,
+    ) -> anyhow::Result<Self> {
+        use opencap_asr::{ModelAvailability, ModelKind};
+        use std::fs;
+
+        // Auto prefers the compact model. Do not interpret its temporary
+        // absence during a replacement as permission to select another model.
+        if config.live_asr_model == LiveAsrModel::Auto
+            && model_install_journal_exists(root, ModelKind::Streaming.directory())?
+        {
+            anyhow::bail!("自动选择的实时模型正在替换");
+        }
+        let availability = ModelAvailability::inspect(root);
+        let mut plan = availability
+            .live_plan_for(
+                config.live_asr_model,
+                config.offline_asr_model,
+                config.transcription_context_revision,
+            )
+            .context("所选实时模型尚未安装")?;
+        anyhow::ensure!(
+            !model_install_journal_exists(root, plan.kind.directory())?,
+            "所选实时模型正在替换"
+        );
+        if plan.context_revision
+            && !matches!(
+                model_install_journal_exists(root, plan.revision_model.directory()),
+                Ok(false)
+            )
+        {
+            // Revision is optional; never load a model being replaced.
+            plan.context_revision = false;
+        }
+
+        let snapshot_root = root.join(format!(".opencap-live-{}", new_stable_id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&snapshot_root)
+            .context("无法建立实时模型快照")?;
+        let root_identity = std::sync::Arc::new(same_file::Handle::from_path(&snapshot_root)?);
+        let mut snapshot = Self {
+            root: snapshot_root,
+            root_identity: Some(root_identity),
+            plan,
+            availability,
+            files: Vec::new(),
+            directories: Vec::new(),
+            punctuation_may_download: config.transcription_punctuation
+                && plan.kind != ModelKind::Offline,
+            owner_events: None,
+            revision_pending: plan.context_revision,
+            punctuation_finished: false,
+            origin_media: None,
+            origin_run_id: None,
+            origin_meeting_id: None,
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let private_lock = snapshot.root.join(".opencap-model-install.lock");
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&private_lock)?;
+            snapshot
+                .files
+                .push((private_lock, same_file::Handle::from_file(file)?, true));
+            snapshot.link_model(root, plan.kind)?;
+            if plan.context_revision
+                && plan.revision_model != plan.kind
+                && (!snapshot.link_optional(
+                    &plan.revision_model.path(root),
+                    plan.revision_model.directory(),
+                    plan.revision_model.files(),
+                    false,
+                ) || !matches!(
+                    model_install_journal_exists(root, plan.revision_model.directory()),
+                    Ok(false)
+                ))
+            {
+                // A changing optional reviewer must not stop the main model.
+                plan.context_revision = false;
+            }
+            // Reuse punctuation from the installed model or an earlier live
+            // worker in this process. The ASR worker still verifies its hash.
+            if snapshot.punctuation_may_download {
+                for candidate in [Some(root), cached_punctuation].into_iter().flatten() {
+                    if matches!(
+                        model_install_journal_exists(candidate, "punctuation"),
+                        Ok(false)
+                    ) && opencap_asr::punctuation_ready(candidate)
+                    {
+                        let source = opencap_asr::punctuation_model_path(candidate);
+                        if snapshot.link_optional(
+                            source.parent().context("标点模型路径无效")?,
+                            "punctuation",
+                            &["model.int8.onnx"],
+                            true,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            anyhow::ensure!(
+                !model_install_journal_exists(root, plan.kind.directory())?,
+                "所选实时模型正在替换"
+            );
+            anyhow::ensure!(
+                config.live_asr_model != LiveAsrModel::Auto
+                    || !model_install_journal_exists(root, ModelKind::Streaming.directory())?,
+                "自动选择的实时模型正在替换"
+            );
+            anyhow::ensure!(plan.kind.ready(&snapshot.root), "实时模型快照不完整");
+            if plan.context_revision && !plan.revision_model.ready(&snapshot.root) {
+                plan.context_revision = false;
+            }
+            snapshot.plan = plan;
+            snapshot.revision_pending = plan.context_revision;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            snapshot.cleanup(false);
+            return Err(error);
+        }
+        Ok(snapshot)
+    }
+
+    fn link_model(
+        &mut self,
+        root: &std::path::Path,
+        kind: opencap_asr::ModelKind,
+    ) -> anyhow::Result<()> {
+        self.link_files(&kind.path(root), kind.directory(), kind.files(), false)
+    }
+
+    // Build optional resources under a name the worker never uses. A failed
+    // link or validation cannot leave a partial optional model at its path.
+    fn link_optional(
+        &mut self,
+        source: &std::path::Path,
+        name: &str,
+        files: &[&str],
+        runtime: bool,
+    ) -> bool {
+        let staging_name = format!(".optional-{}", new_stable_id());
+        let first_file = self.files.len();
+        let first_directory = self.directories.len();
+        if self
+            .link_files(source, &staging_name, files, runtime)
+            .is_err()
+        {
+            return false;
+        }
+        let staging = self.root.join(staging_name);
+        let destination = self.root.join(name);
+        if opencap_core::rename_no_replace(&staging, &destination).is_err() {
+            return false;
+        }
+        for (path, _, _) in &mut self.files[first_file..] {
+            if let Some(filename) = path.file_name() {
+                *path = destination.join(filename);
+            }
+        }
+        self.directories[first_directory] = destination;
+        true
+    }
+
+    fn link_files(
+        &mut self,
+        source: &std::path::Path,
+        name: &str,
+        files: &[&str],
+        runtime: bool,
+    ) -> anyhow::Result<()> {
+        use std::fs;
+        let metadata = fs::symlink_metadata(source)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "模型目录不是普通目录"
+        );
+        let source_identity = same_file::Handle::from_path(source)?;
+        let destination = self.root.join(name);
+        fs::create_dir(&destination)?;
+        self.directories.push(destination.clone());
+        let first_file = self.files.len();
+        for name in files {
+            let original = source.join(name);
+            let metadata = fs::symlink_metadata(&original)?;
+            anyhow::ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "模型文件不是普通文件"
+            );
+            let link = destination.join(name);
+            fs::hard_link(&original, &link).context("无法固定已安装的模型文件")?;
+            let metadata = fs::symlink_metadata(&link)?;
+            anyhow::ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "模型文件在读取期间发生变化"
+            );
+            let identity = same_file::Handle::from_path(&link)?;
+            self.files.push((link, identity, runtime));
+        }
+        verify_model_links(source, &source_identity, files, &self.files[first_file..])
+    }
+
+    // Only unlink files we created and whose identity still matches. A
+    // detached punctuation download may still be writing; keep its lock and
+    // directory until it is known to have finished, including on failure.
+    fn cleanup(&mut self, keep_runtime: bool) {
+        let mut remove = Vec::new();
+        for (path, identity, runtime) in std::mem::take(&mut self.files) {
+            if keep_runtime && runtime {
+                continue;
+            }
+            let matches =
+                same_file::Handle::from_path(&path).is_ok_and(|current| current == identity);
+            // On Windows an open identity handle can prevent unlinking.
+            drop(identity);
+            if matches {
+                remove.push(path);
+            }
+        }
+        for path in remove {
+            let _ = std::fs::remove_file(path);
+        }
+        for directory in self.directories.iter().rev() {
+            let _ = std::fs::remove_dir(directory);
+        }
+        self.root_identity.take();
+        let _ = std::fs::remove_dir(&self.root);
+    }
+
+    fn owner_finished(
+        &mut self,
+        events: &crossbeam_channel::Receiver<opencap_asr::AsrEvent>,
+        revision: Option<opencap_asr::RevisionRuntimeState>,
+        punctuation_finished: bool,
+        worker_finished: bool,
+    ) -> bool {
+        if !self
+            .owner_events
+            .as_ref()
+            .is_some_and(|owner| owner.same_channel(events))
+        {
+            return false;
+        }
+        if matches!(
+            revision,
+            Some(
+                opencap_asr::RevisionRuntimeState::Ready
+                    | opencap_asr::RevisionRuntimeState::Failed
+            )
+        ) {
+            self.revision_pending = false;
+        }
+        self.punctuation_finished |= punctuation_finished;
+        worker_finished && !self.revision_pending
+    }
+}
+
+fn verify_model_links(
+    source: &std::path::Path,
+    source_identity: &same_file::Handle,
+    names: &[&str],
+    files: &[(PathBuf, same_file::Handle, bool)],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(names.len() == files.len(), "模型文件列表不完整");
+    let metadata = std::fs::symlink_metadata(source)?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "模型目录在读取期间发生变化"
+    );
+    anyhow::ensure!(
+        same_file::Handle::from_path(source)? == *source_identity,
+        "模型目录在读取期间发生变化"
+    );
+    for (name, (_, identity, _)) in names.iter().zip(files) {
+        let original = source.join(name);
+        let metadata = std::fs::symlink_metadata(&original)?;
+        anyhow::ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "模型文件在读取期间发生变化"
+        );
+        anyhow::ensure!(
+            same_file::Handle::from_path(original)? == *identity,
+            "模型文件在读取期间发生变化"
+        );
+    }
+    Ok(())
+}
+
+fn model_install_journal_exists(root: &std::path::Path, name: &str) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(root.join(format!(".opencap-install-{name}.json"))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveStartMode {
+    PreservePrevious,
+    Normal,
+    Snapshot,
+}
+
+fn live_start_mode(document_busy: bool, preparing: bool, enabled: bool) -> LiveStartMode {
+    if document_busy {
+        LiveStartMode::PreservePrevious
+    } else if preparing && enabled {
+        LiveStartMode::Snapshot
+    } else {
+        LiveStartMode::Normal
+    }
+}
+
+// An interrupted replacement can temporarily leave the selected directory
+// absent. Give that selection to the ordinary worker so it can acquire the
+// installer lock and recover the journal. A missing model without a journal
+// is not downloaded automatically from the recording preflight.
+fn normal_live_plan(
+    root: &std::path::Path,
+    config: &RecordingConfig,
+) -> anyhow::Result<(
+    opencap_asr::ModelAvailability,
+    Option<opencap_asr::LiveModelPlan>,
+)> {
+    use opencap_asr::{LiveModelPlan, ModelAvailability, ModelKind};
+    let available = ModelAvailability::inspect(root);
+    let compact = ModelKind::Streaming;
+    let offline = ModelKind::from_offline(config.offline_asr_model);
+    let selected = if config.live_asr_model == LiveAsrModel::Auto {
+        if available.streaming {
+            compact
+        } else if available.ready(offline) {
+            offline
+        } else if model_install_journal_exists(root, compact.directory())? {
+            compact
+        } else {
+            offline
+        }
+    } else {
+        ModelKind::from_live(config.live_asr_model).unwrap_or(offline)
+    };
+    let ready_or_recoverable =
+        available.ready(selected) || model_install_journal_exists(root, selected.directory())?;
+    let plan = ready_or_recoverable.then_some(LiveModelPlan {
+        kind: selected,
+        context_revision: selected.is_streaming()
+            && config.transcription_context_revision
+            && available.ready(offline),
+        revision_model: offline,
+    });
+    Ok((available, plan))
+}
+
+// Do not switch away from the previous document when thread creation fails.
+fn spawn_before_document_switch<T, E>(
+    spawn: impl FnOnce() -> Result<T, E>,
+    switch_document: impl FnOnce(&mut T) -> Result<(), E>,
+) -> Result<T, E> {
+    let mut session = spawn()?;
+    switch_document(&mut session)?;
+    Ok(session)
+}
+
+fn start_pinned_or_normal<S, T>(
+    state: &mut S,
+    pinned: impl FnOnce(&mut S) -> anyhow::Result<T>,
+    normal: impl FnOnce(&mut S) -> anyhow::Result<Option<T>>,
+) -> (anyhow::Result<Option<T>>, bool) {
+    match pinned(state) {
+        Ok(session) => (Ok(Some(session)), false),
+        Err(error) => {
+            log::warn!("实时模型快照未启动，尝试常规 worker：{error:#}");
+            (normal(state), true)
+        }
+    }
+}
+
+fn live_worker_stopped(active: bool, live: bool, finished: bool, events_pending: bool) -> bool {
+    active && live && finished && !events_pending
+}
+
+#[cfg(any(feature = "ui-smoke", test))]
+fn isolated_recording_preview_enabled(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    !args
+        .into_iter()
+        .any(|arg| matches!(arg.as_ref(), "--ui-no-targets" | "--ui-design-check"))
+}
 
 fn quit_app(_: &QuitApp, cx: &mut App) {
     if let Some(entity) = cx
@@ -120,6 +795,9 @@ struct Recorder {
     transcription_tab: bool,
     asr: Option<opencap_asr::AsrSession>,
     asr_live: bool,
+    live_model_snapshot: Option<LiveModelSnapshot>,
+    retired_live_snapshots: Vec<RetiredLiveSnapshot>,
+    cached_live_punctuation: Option<PathBuf>,
     asr_recording_media: Option<PathBuf>,
     revision_runtime: Option<opencap_asr::RevisionRuntimeState>,
     revision_failure: Option<String>,
@@ -390,7 +1068,7 @@ impl Recorder {
                 exclude_app: false,
                 realtime_transcription: false,
                 // Rendering-only checks must not request screen capture.
-                show_recording_preview: !std::env::args().any(|arg| arg == "--ui-design-check"),
+                show_recording_preview: isolated_recording_preview_enabled(std::env::args()),
                 ..Default::default()
             };
         }
@@ -588,6 +1266,9 @@ impl Recorder {
             transcription_tab: false,
             asr: None,
             asr_live: false,
+            live_model_snapshot: None,
+            retired_live_snapshots: Vec::new(),
+            cached_live_punctuation: None,
             asr_recording_media: None,
             revision_runtime: None,
             revision_failure: None,
@@ -1008,6 +1689,222 @@ impl Recorder {
             self.message = format!("无法保存设置：{e}");
         }
     }
+    fn start_live_asr_pinned(&mut self) -> anyhow::Result<crossbeam_channel::Sender<PcmAudio>> {
+        self.cleanup_finished_live_snapshot();
+        let snapshot = LiveModelSnapshot::with_cached_punctuation(
+            &opencap_asr::model_root(),
+            &self.config,
+            self.cached_live_punctuation.as_deref(),
+        )?;
+        let plan = snapshot.plan;
+        self.start_live_asr_with_plan(
+            snapshot.root.clone(),
+            snapshot.availability,
+            plan,
+            Some(snapshot),
+        )
+    }
+
+    fn live_asr_document_conflict(&self) -> bool {
+        self.asr_live
+            || self.transcript_write_busy()
+            || self.transcript.primary_save_pending
+            || retired_asr_attention(&self.retired_live_snapshots).is_some()
+    }
+
+    fn start_live_asr_normal(
+        &mut self,
+    ) -> anyhow::Result<Option<crossbeam_channel::Sender<PcmAudio>>> {
+        self.cleanup_finished_live_snapshot();
+        anyhow::ensure!(
+            !self.live_asr_document_conflict(),
+            "上一场逐字稿或任务仍需保留"
+        );
+        let root = opencap_asr::model_root();
+        let (available, plan) = normal_live_plan(&root, &self.config)?;
+        let Some(plan) = plan else {
+            self.transcription_status =
+                "所选实时模型未安装；录制文件会正常保存，可在会后补转。".into();
+            return Ok(None);
+        };
+        self.start_live_asr_with_plan(root, available, plan, None)
+            .map(Some)
+    }
+
+    fn start_live_asr_with_plan(
+        &mut self,
+        root: PathBuf,
+        available: opencap_asr::ModelAvailability,
+        plan: opencap_asr::LiveModelPlan,
+        mut snapshot: Option<LiveModelSnapshot>,
+    ) -> anyhow::Result<crossbeam_channel::Sender<PcmAudio>> {
+        self.cleanup_finished_live_snapshot();
+        if self.live_asr_document_conflict() {
+            if let Some(snapshot) = &mut snapshot {
+                snapshot.cleanup(false);
+            }
+            anyhow::bail!("上一场逐字稿或任务仍需保留");
+        }
+        let config = self.config.clone();
+        let asr = spawn_before_document_switch(
+            move || {
+                opencap_asr::AsrSession::live_with_plan_request(
+                    root,
+                    config.transcription_hotwords,
+                    plan,
+                    config.transcription_language,
+                    config.transcription_punctuation,
+                    config.transcription_context_revision,
+                )
+            },
+            |asr| {
+                // A previous worker can enqueue an event while the new thread
+                // is being created. Retain both sessions if that happens.
+                if self.live_asr_document_conflict() {
+                    asr.cancel();
+                    if let Some(mut snapshot) = snapshot.take() {
+                        snapshot.owner_events = Some(asr.events.clone());
+                        self.retired_live_snapshots
+                            .push(RetiredLiveSnapshot::new(snapshot));
+                    }
+                    anyhow::bail!("上一场逐字稿或任务仍需保留");
+                }
+                if let Some(previous) = self.live_model_snapshot.take() {
+                    self.retired_live_snapshots
+                        .push(RetiredLiveSnapshot::new(previous));
+                }
+                // Reuse the normal document-switch preparation, but do not
+                // spawn another worker or reset the document a second time.
+                self.config.realtime_transcription = false;
+                let observer = self.start_live_asr();
+                self.config.realtime_transcription = true;
+                debug_assert!(observer.is_none());
+                Ok(())
+            },
+        );
+        let asr = match asr {
+            Ok(asr) => asr,
+            Err(error) => {
+                if let Some(snapshot) = &mut snapshot {
+                    snapshot.cleanup(false);
+                }
+                return Err(error);
+            }
+        };
+        let sender = asr.audio_sender();
+        if let Some(snapshot) = &mut snapshot {
+            snapshot.owner_events = Some(asr.events.clone());
+        }
+        self.transcription_clock.start();
+        self.asr_models = available;
+        self.asr = Some(asr);
+        self.asr_live = true;
+        self.transcription_status = format!("正在启动：{}", plan.description());
+        self.live_model_snapshot = snapshot;
+        Ok(sender)
+    }
+
+    fn cleanup_finished_live_snapshot(&mut self) {
+        let current_events = self.asr.as_ref().map(|asr| asr.events.clone());
+        let current_drained = self
+            .asr
+            .as_ref()
+            .is_some_and(|asr| asr.finished() && asr.events.is_empty());
+        let mut recovered = Vec::new();
+        self.retired_live_snapshots.retain_mut(|retired| {
+            let still_current = current_events.as_ref().is_some_and(|current| {
+                retired
+                    .snapshot
+                    .owner_events
+                    .as_ref()
+                    .is_some_and(|owner| owner.same_channel(current))
+            });
+            let keep = (still_current && !current_drained) || !retired.try_cleanup();
+            recovered.append(&mut retired.saved);
+            keep
+        });
+        if !recovered.is_empty() {
+            self.quit_pending = false;
+            self.message = format!(
+                "迟到转写已另存为恢复副本（未覆盖原稿），请打开核对：{}",
+                recovered
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            );
+            opencap_platform::show_native_window(self.hwnd, true);
+        }
+        if self.live_model_snapshot.as_ref().is_some_and(|snapshot| {
+            self.asr.as_ref().is_none_or(|asr| {
+                snapshot
+                    .owner_events
+                    .as_ref()
+                    .is_none_or(|owner| !owner.same_channel(&asr.events))
+            })
+        }) && let Some(snapshot) = self.live_model_snapshot.take()
+        {
+            self.retired_live_snapshots
+                .push(RetiredLiveSnapshot::new(snapshot));
+        }
+        let (Some(snapshot), Some(asr)) = (&mut self.live_model_snapshot, &self.asr) else {
+            return;
+        };
+        // Revision and punctuation state belongs only to the worker whose
+        // event channel was captured with this snapshot. A later task must
+        // never cause an older worker's files to be removed.
+        let punctuation_finished = self.transcript.run.as_ref().is_some_and(|run| {
+            matches!(
+                run.punctuation_effective.as_str(),
+                "ct_transformer" | "ct_transformer_partial"
+            )
+        });
+        if self.asr_live
+            && snapshot
+                .owner_events
+                .as_ref()
+                .is_some_and(|owner| owner.same_channel(&asr.events))
+            && let Some(run) = &self.transcript.run
+            && run.input_kind == "recording"
+        {
+            snapshot
+                .origin_run_id
+                .get_or_insert_with(|| run.run_id.clone());
+            if let Some(id) = &run.meeting_id {
+                snapshot.origin_meeting_id.get_or_insert_with(|| id.clone());
+            }
+        }
+        if snapshot
+            .owner_events
+            .as_ref()
+            .is_some_and(|owner| owner.same_channel(&asr.events))
+            && self
+                .transcript
+                .run
+                .as_ref()
+                .is_some_and(|run| run.punctuation_effective == "ct_transformer_partial")
+            && opencap_asr::punctuation_ready(&snapshot.root)
+        {
+            self.cached_live_punctuation = Some(snapshot.root.clone());
+        }
+        let worker_drained = !self.asr_live && asr.finished() && asr.events.is_empty();
+        snapshot.owner_finished(
+            &asr.events,
+            self.revision_runtime,
+            punctuation_finished,
+            worker_drained,
+        );
+        if !worker_drained {
+            return;
+        }
+        // Keep the exact event receiver until every sender has disconnected.
+        // A late unexpected event must remain with this original session.
+        if let Some(snapshot) = self.live_model_snapshot.take() {
+            self.retired_live_snapshots
+                .push(RetiredLiveSnapshot::new(snapshot));
+        }
+    }
+
     fn toggle_record(&mut self, cx: &mut Context<Self>) {
         if self.recovering.is_some() {
             return;
@@ -1165,20 +2062,30 @@ impl Recorder {
                 .is_some_and(|notes| notes.has_unsaved_work());
             let unsaved_tags = self.meeting_tags_base.is_some();
             let unsaved_rename = self.rename_base.is_some();
-            // Only another transcript writer (or an unfinished previous
-            // document) can conflict with the new live transcript. Model
-            // downloads, AI minutes requests, scans and previews for another
-            // meeting stay independent; recording never waits for them.
+            let unsaved_speaker_drafts = self.speakers_view.read(cx).has_unsaved_drafts(cx);
+            // reset_minutes clears the in-flight stream and its receiver. Keep
+            // an unfinished previous result attached to its original meeting.
+            let unfinished_minutes = self.summary_task.is_some() || !self.ai.stream.is_empty();
+            let late_asr_event = retired_asr_attention(&self.retired_live_snapshots);
+            // A writer or unfinished document must retain the shared workspace.
+            // Model preparation and unrelated scans never delay recording.
             let busy = self.transcript_write_busy()
-                || self.model_prepare_busy()
                 || unsaved_transcript
                 || unsaved_minutes_draft
                 || unsaved_notes
                 || unsaved_live_notes
                 || unsaved_tags
-                || unsaved_rename;
+                || unsaved_rename
+                || unsaved_speaker_drafts
+                || unfinished_minutes
+                || late_asr_event.is_some();
             self.recording_without_live_due_to_task = busy;
-            let observer = if busy {
+            let start_mode = live_start_mode(
+                busy,
+                self.model_prepare_busy(),
+                self.config.realtime_transcription,
+            );
+            let observer = if start_mode == LiveStartMode::PreservePrevious {
                 // Preserve the other meeting's in-flight state; recording has
                 // priority, but this version cannot share a single ASR slot.
                 if self.asr_live {
@@ -1187,7 +2094,10 @@ impl Recorder {
                     }
                     self.asr_live = false;
                 }
-                self.message = if unsaved_transcript {
+                self.message = if let Some(message) = late_asr_event {
+                    message
+                } else {
+                    (if unsaved_transcript {
                     "上一场逐字稿尚未保存；本次录制继续保存，实时转录暂不可用。"
                 } else if unsaved_minutes_draft {
                     "上一场纪要草稿尚未保存；本次录制继续保存，实时转录暂不可用。"
@@ -1199,13 +2109,65 @@ impl Recorder {
                     "上一场标签编辑尚未结束；本次录制继续保存，实时转录暂不可用。"
                 } else if unsaved_rename {
                     "上一场名称编辑尚未结束；本次录制继续保存，实时转录暂不可用。"
+                } else if unsaved_speaker_drafts {
+                    "上一场说话人名称草稿尚未保存；本次录制继续保存，实时转录暂不可用。"
+                } else if unfinished_minutes {
+                    "上一场纪要结果尚未结束或处理；本次录制继续保存，实时转录暂不可用。"
                 } else {
-                    "识别、模型准备或另一项逐字稿写入仍在运行；本次录制继续保存，实时转录暂不可用，可在结束后补转。"
-                }.into();
+                    "识别或另一项逐字稿写入仍在运行；本次录制继续保存，实时转录暂不可用，可在结束后补转。"
+                }).into()
+                };
                 None
+            } else if start_mode == LiveStartMode::Snapshot {
+                let (result, fallback) = start_pinned_or_normal(
+                    self,
+                    |this| this.start_live_asr_pinned(),
+                    |this| this.start_live_asr_normal(),
+                );
+                match result {
+                    Ok(Some(observer)) => {
+                        if fallback {
+                            self.message = "实时模型快照不可用；正在通过常规方式准备模型，识别状态请查看转录任务。".into();
+                        }
+                        Some(observer)
+                    }
+                    Ok(None) => {
+                        self.recording_without_live_due_to_task = true;
+                        self.message = format!("实时转录未启动；{}", self.transcription_status);
+                        None
+                    }
+                    Err(error) => {
+                        self.recording_without_live_due_to_task = true;
+                        self.transcription_status = format!("实时转录未启动：{error:#}");
+                        self.message = format!(
+                            "{}；录制继续保存，结束后可补转。",
+                            self.transcription_status
+                        );
+                        None
+                    }
+                }
+            } else if self.config.realtime_transcription {
+                match self.start_live_asr_normal() {
+                    Ok(Some(observer)) => Some(observer),
+                    Ok(None) => {
+                        self.recording_without_live_due_to_task = true;
+                        self.message = self.transcription_status.clone();
+                        None
+                    }
+                    Err(error) => {
+                        self.recording_without_live_due_to_task = true;
+                        self.transcription_status = format!("实时转录未启动：{error:#}");
+                        self.message = format!(
+                            "{}；录制继续保存，结束后可补转。",
+                            self.transcription_status
+                        );
+                        None
+                    }
+                }
             } else {
                 self.start_live_asr()
             };
+            let asr_started = observer.is_some();
             self.recording_token_usage = live_notes::RecordingTokenUsage::default();
             self.live_notes_management_open = false;
             if observer.is_some() {
@@ -1261,10 +2223,10 @@ impl Recorder {
                     if speaker_started && let Some(controller) = &mut self.online_speakers {
                         controller.cancel("录制未开始，在线说话人已停止。");
                     }
-                    if !busy && let Some(asr) = &mut self.asr {
+                    if asr_started && let Some(asr) = &mut self.asr {
                         asr.cancel();
                     }
-                    if !busy {
+                    if asr_started {
                         self.asr_live = false;
                     }
                 }
@@ -1321,6 +2283,29 @@ impl Recorder {
         }
         needs_render |= self.persist_minutes_draft(cx);
         needs_render |= self.poll_transcription(cx, true);
+        if self.asr.as_ref().is_some_and(|asr| {
+            live_worker_stopped(
+                self.active(),
+                self.asr_live,
+                asr.finished(),
+                !asr.events.is_empty(),
+            )
+        }) {
+            self.asr_live = false;
+            self.recording_without_live_due_to_task = true;
+            self.message =
+                "实时转录已停止，录制继续保存；请查看转录任务状态，结束后可补转。".into();
+            needs_render = true;
+        }
+        let previous_message = self.message.clone();
+        self.cleanup_finished_live_snapshot();
+        needs_render |= self.message != previous_message;
+        if let Some(message) = retired_asr_attention(&self.retired_live_snapshots)
+            && self.message != message
+        {
+            self.message = message;
+            needs_render = true;
+        }
         #[cfg(feature = "online-speaker")]
         {
             needs_render |= self.poll_online_speakers();
@@ -1418,6 +2403,14 @@ impl Recorder {
                     {
                         match asr.set_output(media.clone()) {
                             Ok(()) => {
+                                if let Some(snapshot) = &mut self.live_model_snapshot
+                                    && snapshot
+                                        .owner_events
+                                        .as_ref()
+                                        .is_some_and(|owner| owner.same_channel(&asr.events))
+                                {
+                                    snapshot.origin_media = Some(media.clone());
+                                }
                                 #[cfg(feature = "online-speaker")]
                                 if let Some(controller) = &mut self.online_speakers
                                     && controller.base.is_none()
@@ -1744,7 +2737,9 @@ impl Recorder {
                 || self.semantic_task.is_some()
                 || self.meeting_scan.is_some()
                 || self.recovering.is_some()
-                || self.audio_export_job.is_some();
+                || self.audio_export_job.is_some()
+                || retired_asr_quit_state(&self.retired_live_snapshots)
+                    == RetiredAsrQuitState::Waiting;
             let unsaved_transcript = self.transcript.primary_save_pending && !finishing_tasks;
             let unsaved_tags = self.meeting_tags_base.is_some();
             let unsaved_rename = self.rename_base.is_some();
@@ -1771,7 +2766,12 @@ impl Recorder {
             let speaker_awaiting_identity = false;
             #[cfg(not(feature = "online-speaker"))]
             let speaker_needs_attention = false;
-            if unsaved_notes
+            if let Some(message) = retired_asr_attention(&self.retired_live_snapshots) {
+                self.quit_pending = false;
+                self.message = message;
+                opencap_platform::show_native_window(self.hwnd, true);
+                needs_render = true;
+            } else if unsaved_notes
                 || speaker_needs_attention
                 || unsaved_regular_notes
                 || unsaved_minutes_draft
@@ -1825,6 +2825,8 @@ impl Recorder {
                     "正在等待录制文件恢复完成后退出。"
                 } else if self.audio_export_job.is_some() {
                     "正在等待独立音频导出完成后退出。"
+                } else if !self.retired_live_snapshots.is_empty() {
+                    "正在等待上一场转写的后台复核线程结束后退出。"
                 } else {
                     "正在等待转写、说话人和纪要任务收尾；完成后将退出。可在任务页面取消不需要的工作。"
                 };
@@ -2216,6 +3218,860 @@ fn selected_monitor_available(target: &CaptureTarget, targets: &[TargetInfo]) ->
             )
         }
         CaptureTarget::Window(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod live_model_start_tests {
+    use super::{
+        LiveModelSnapshot, LiveStartMode, RetiredAsrQuitState, RetiredLiveSnapshot,
+        isolated_recording_preview_enabled, live_start_mode, live_worker_stopped, normal_live_plan,
+        retired_asr_attention, retired_asr_quit_state, spawn_before_document_switch,
+        start_pinned_or_normal, verify_model_links,
+    };
+    use opencap_asr::{AsrEvent, ModelKind, RevisionRuntimeState, Segment};
+    use opencap_core::{LiveAsrModel, RecordingConfig, new_stable_id};
+    use std::{fs, path::PathBuf, time::Duration};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("opencap-live-start-test-{}", new_stable_id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn install(&self, kind: ModelKind, content: &[u8]) {
+            let directory = kind.path(&self.0);
+            fs::create_dir(&directory).unwrap();
+            for file in kind.files() {
+                fs::write(directory.join(file), content).unwrap();
+            }
+            assert!(kind.ready(&self.0));
+        }
+        fn config(&self) -> RecordingConfig {
+            RecordingConfig {
+                live_asr_model: LiveAsrModel::Compact,
+                transcription_context_revision: false,
+                transcription_punctuation: false,
+                ..RecordingConfig::default()
+            }
+        }
+        fn journal(&self, kind: ModelKind) -> PathBuf {
+            self.0
+                .join(format!(".opencap-install-{}.json", kind.directory()))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn recording_start_preserves_documents_but_does_not_block_on_downloads() {
+        assert_eq!(live_start_mode(false, true, true), LiveStartMode::Snapshot);
+        assert_eq!(live_start_mode(false, true, false), LiveStartMode::Normal);
+        assert_eq!(live_start_mode(false, false, true), LiveStartMode::Normal);
+        for preparing in [false, true] {
+            for enabled in [false, true] {
+                assert_eq!(
+                    live_start_mode(true, preparing, enabled),
+                    LiveStartMode::PreservePrevious
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_selection_without_journal_never_requests_worker_download() {
+        let fixture = Fixture::new();
+        assert!(
+            normal_live_plan(&fixture.0, &fixture.config())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(fs::read_dir(&fixture.0).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn failed_spawn_and_busy_recheck_never_reset_previous_document() {
+        use std::cell::{Cell, RefCell};
+        let fixture = Fixture::new();
+        let original = fixture.0.join("previous-draft.txt");
+        fs::write(&original, "previous draft").unwrap();
+        let visible = RefCell::new("previous draft".to_owned());
+        let switches = Cell::new(0);
+        for _ in 0..2 {
+            let result: Result<(), &str> = spawn_before_document_switch(
+                || Err("worker spawn failed"),
+                |_| {
+                    switches.set(switches.get() + 1);
+                    visible.borrow_mut().clear();
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+        }
+        let cancelled = Cell::new(false);
+        let result = spawn_before_document_switch(
+            || Ok::<_, &str>(()),
+            |_| {
+                cancelled.set(true);
+                Err("previous task became busy")
+            },
+        );
+        assert!(result.is_err());
+        assert!(cancelled.get());
+        assert_eq!(switches.get(), 0);
+        assert_eq!(*visible.borrow(), "previous draft");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "previous draft");
+
+        spawn_before_document_switch(
+            || Ok::<_, &str>(()),
+            |_| {
+                switches.set(switches.get() + 1);
+                visible.borrow_mut().clear();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(switches.get(), 1);
+        assert_eq!(fs::read_to_string(original).unwrap(), "previous draft");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_snapshot_uses_normal_plan_and_switches_only_after_worker_spawn() {
+        use std::os::unix::fs::symlink;
+        struct State {
+            root: PathBuf,
+            document: String,
+            live: bool,
+            switches: usize,
+        }
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let file = ModelKind::Streaming
+            .path(&fixture.0)
+            .join(ModelKind::Streaming.files()[0]);
+        let target = fixture.0.join("model-source");
+        fs::rename(&file, &target).unwrap();
+        symlink(&target, &file).unwrap();
+        let prior = fixture.0.join("previous-draft.txt");
+        fs::write(&prior, b"previous draft").unwrap();
+        let mut state = State {
+            root: fixture.0.clone(),
+            document: "previous draft".into(),
+            live: false,
+            switches: 0,
+        };
+        let config = fixture.config();
+        let (result, fallback) = start_pinned_or_normal(
+            &mut state,
+            |state| {
+                LiveModelSnapshot::new(&state.root, &config)?;
+                Ok("pinned")
+            },
+            |state| {
+                assert_eq!(
+                    normal_live_plan(&state.root, &config)?.1.unwrap().kind,
+                    ModelKind::Streaming
+                );
+                let session = spawn_before_document_switch(
+                    || Ok::<_, anyhow::Error>("normal"),
+                    |_| {
+                        state.document.clear();
+                        state.switches += 1;
+                        Ok(())
+                    },
+                )?;
+                state.live = true;
+                Ok(Some(session))
+            },
+        );
+        assert!(fallback);
+        assert_eq!(result.unwrap(), Some("normal"));
+        assert!(state.live);
+        assert_eq!(state.switches, 1);
+        assert_eq!(fs::read(prior).unwrap(), b"previous draft");
+    }
+
+    #[test]
+    fn finished_live_worker_is_not_presented_as_running() {
+        assert!(live_worker_stopped(true, true, true, false));
+        assert!(!live_worker_stopped(true, true, true, true));
+        assert!(!live_worker_stopped(true, true, false, false));
+        assert!(!live_worker_stopped(true, false, true, false));
+        assert!(!live_worker_stopped(false, true, true, false));
+    }
+
+    #[test]
+    fn isolated_preview_flags_do_not_change_the_default() {
+        assert!(isolated_recording_preview_enabled(["--ui-preview"]));
+        assert!(isolated_recording_preview_enabled([
+            "--ui-smoke",
+            "--other"
+        ]));
+        assert!(!isolated_recording_preview_enabled([
+            "--ui-preview",
+            "--ui-no-targets"
+        ]));
+        assert!(!isolated_recording_preview_enabled([
+            "--ui-smoke",
+            "--ui-design-check"
+        ]));
+        assert!(!isolated_recording_preview_enabled([
+            "--ui-no-targets",
+            "--ui-design-check"
+        ]));
+    }
+
+    #[test]
+    fn unrelated_publication_lock_and_staging_do_not_block_installed_models() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed compact model");
+        fixture.install(ModelKind::Offline, b"installed revision model");
+        let unrelated = fixture.0.join(".download-unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("partial"), b"download still in progress").unwrap();
+        let lock = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(fixture.0.join(".opencap-model-install.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert_eq!(snapshot.plan.kind, ModelKind::Streaming);
+        assert!(snapshot.plan.context_revision);
+        assert!(ModelKind::Streaming.ready(&snapshot.root));
+        assert!(ModelKind::Offline.ready(&snapshot.root));
+        assert_ne!(
+            same_file::Handle::from_path(fixture.0.join(".opencap-model-install.lock")).unwrap(),
+            same_file::Handle::from_path(snapshot.root.join(".opencap-model-install.lock"))
+                .unwrap(),
+        );
+        snapshot.cleanup(false);
+        assert!(!snapshot.root.exists());
+        assert_eq!(
+            fs::read(unrelated.join("partial")).unwrap(),
+            b"download still in progress"
+        );
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[test]
+    fn child_holds_installer_lock() {
+        let Some(root) = std::env::var_os("OPENCAP_TEST_MODEL_LOCK_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".opencap-model-install.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        fs::write(root.join("lock-ready"), b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !root.join("lock-release").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent did not release test lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn another_process_holding_the_install_lock_does_not_block_a_pinned_start() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("live_model_start_tests::child_holds_installer_lock")
+            .env("OPENCAP_TEST_MODEL_LOCK_ROOT", &fixture.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fixture.0.join("lock-ready").exists() {
+            if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not acquire the installer lock");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = LiveModelSnapshot::new(&fixture.0, &fixture.config());
+        fs::write(fixture.0.join("lock-release"), b"release").unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut snapshot = result.unwrap();
+        assert!(ModelKind::Streaming.ready(&snapshot.root));
+        assert_eq!(live_start_mode(false, false, true), LiveStartMode::Normal);
+        snapshot.cleanup(false);
+    }
+
+    #[test]
+    fn replacement_after_snapshot_cannot_change_the_running_models() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"old stable weights");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let old = fixture.0.join("preserved-old-model");
+        fs::rename(ModelKind::Streaming.path(&fixture.0), &old).unwrap();
+        fixture.install(ModelKind::Streaming, b"new installed weights");
+        for file in ModelKind::Streaming.files() {
+            assert_eq!(
+                fs::read(
+                    snapshot
+                        .root
+                        .join(ModelKind::Streaming.directory())
+                        .join(file)
+                )
+                .unwrap(),
+                b"old stable weights"
+            );
+            assert_eq!(fs::read(old.join(file)).unwrap(), b"old stable weights");
+            assert_eq!(
+                fs::read(ModelKind::Streaming.path(&fixture.0).join(file)).unwrap(),
+                b"new installed weights"
+            );
+        }
+        snapshot.cleanup(false);
+        assert!(!snapshot.root.exists());
+        assert!(old.exists());
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+    }
+
+    #[test]
+    fn identity_validation_rejects_replacement_during_snapshot() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"original");
+        let source = ModelKind::Streaming.path(&fixture.0);
+        let directory_identity = same_file::Handle::from_path(&source).unwrap();
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let files = &snapshot.files[1..];
+        assert!(
+            verify_model_links(
+                &source,
+                &directory_identity,
+                ModelKind::Streaming.files(),
+                files
+            )
+            .is_ok()
+        );
+
+        let changed = source.join(ModelKind::Streaming.files()[0]);
+        let original = fixture.0.join("preserved-file");
+        fs::rename(&changed, &original).unwrap();
+        fs::write(&changed, b"replacement").unwrap();
+        assert!(
+            verify_model_links(
+                &source,
+                &directory_identity,
+                ModelKind::Streaming.files(),
+                files
+            )
+            .is_err()
+        );
+        fs::remove_file(&changed).unwrap();
+        fs::rename(&original, &changed).unwrap();
+
+        fs::rename(&source, fixture.0.join("preserved-directory")).unwrap();
+        fixture.install(ModelKind::Streaming, b"new model");
+        assert!(
+            verify_model_links(
+                &source,
+                &directory_identity,
+                ModelKind::Streaming.files(),
+                files
+            )
+            .is_err()
+        );
+        snapshot.cleanup(false);
+    }
+
+    #[test]
+    fn missing_and_replacing_selected_models_are_not_started() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        assert!(LiveModelSnapshot::new(&fixture.0, &config).is_err());
+        fixture.install(ModelKind::Streaming, b"installed");
+        fs::write(
+            fixture.journal(ModelKind::Streaming),
+            b"replacement pending",
+        )
+        .unwrap();
+        assert!(LiveModelSnapshot::new(&fixture.0, &config).is_err());
+        let mut auto = config.clone();
+        auto.live_asr_model = LiveAsrModel::Auto;
+        fixture.install(ModelKind::Offline, b"offline installed");
+        fs::remove_file(ModelKind::Streaming.path(&fixture.0).join("tokens.txt")).unwrap();
+        assert!(LiveModelSnapshot::new(&fixture.0, &auto).is_err());
+        assert_eq!(
+            fs::read(fixture.journal(ModelKind::Streaming)).unwrap(),
+            b"replacement pending"
+        );
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[test]
+    fn unrelated_replacement_journal_does_not_block_the_selected_model() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fs::write(fixture.journal(ModelKind::Offline), b"other replacement").unwrap();
+        assert_eq!(
+            normal_live_plan(&fixture.0, &fixture.config())
+                .unwrap()
+                .1
+                .unwrap()
+                .kind,
+            ModelKind::Streaming
+        );
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        assert_eq!(snapshot.plan.kind, ModelKind::Streaming);
+        assert_eq!(
+            fs::read(fixture.journal(ModelKind::Offline)).unwrap(),
+            b"other replacement"
+        );
+        snapshot.cleanup(false);
+    }
+
+    #[test]
+    fn selected_journal_routes_to_ordinary_worker_for_recovery() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let config = fixture.config();
+        assert_eq!(
+            normal_live_plan(&fixture.0, &config)
+                .unwrap()
+                .1
+                .unwrap()
+                .kind,
+            ModelKind::Streaming
+        );
+        assert_eq!(live_start_mode(false, false, true), LiveStartMode::Normal);
+        let backup_name = format!(".incomplete-{}-123", ModelKind::Streaming.directory());
+        fs::rename(
+            ModelKind::Streaming.path(&fixture.0),
+            fixture.0.join(&backup_name),
+        )
+        .unwrap();
+        fs::write(
+            fixture.journal(ModelKind::Streaming),
+            serde_json::to_vec(&serde_json::json!({
+                "destination": ModelKind::Streaming.directory(), "backup": backup_name,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!ModelKind::Streaming.ready(&fixture.0));
+        assert_eq!(
+            normal_live_plan(&fixture.0, &config)
+                .unwrap()
+                .1
+                .unwrap()
+                .kind,
+            ModelKind::Streaming
+        );
+        let mut auto = config.clone();
+        auto.live_asr_model = LiveAsrModel::Auto;
+        assert_eq!(
+            normal_live_plan(&fixture.0, &auto).unwrap().1.unwrap().kind,
+            ModelKind::Streaming
+        );
+        fixture.install(ModelKind::Offline, b"other installed model");
+        assert_eq!(
+            normal_live_plan(&fixture.0, &auto).unwrap().1.unwrap().kind,
+            ModelKind::Offline
+        );
+        assert!(fixture.journal(ModelKind::Streaming).exists());
+        assert_eq!(
+            fs::read(fixture.0.join(&backup_name).join("tokens.txt")).unwrap(),
+            b"installed"
+        );
+        assert!(LiveModelSnapshot::new(&fixture.0, &config).is_err());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        opencap_asr::prepare_cancellable(ModelKind::Streaming, &fixture.0, &cancelled, |_, _| {})
+            .unwrap();
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+        assert_eq!(
+            fs::read(ModelKind::Streaming.path(&fixture.0).join("tokens.txt")).unwrap(),
+            b"installed"
+        );
+        assert!(!fixture.journal(ModelKind::Streaming).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_model_files_are_not_pinned_as_regular_files() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let file = ModelKind::Streaming
+            .path(&fixture.0)
+            .join(ModelKind::Streaming.files()[0]);
+        let target = fixture.0.join("external-model-file");
+        fs::rename(&file, &target).unwrap();
+        symlink(&target, &file).unwrap();
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+        // This installed model cannot be snapshotted, but ordinary recording
+        // still uses the original startup path when no install is active.
+        assert!(LiveModelSnapshot::new(&fixture.0, &fixture.config()).is_err());
+        assert_eq!(
+            normal_live_plan(&fixture.0, &fixture.config())
+                .unwrap()
+                .1
+                .unwrap()
+                .kind,
+            ModelKind::Streaming
+        );
+        assert_eq!(live_start_mode(false, false, true), LiveStartMode::Normal);
+        assert_eq!(fs::read(target).unwrap(), b"installed");
+    }
+
+    #[test]
+    fn replacing_optional_revision_is_omitted_without_switching_the_main_model() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        fs::write(fixture.journal(ModelKind::Offline), b"replacement pending").unwrap();
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert_eq!(snapshot.plan.kind, ModelKind::Streaming);
+        assert!(!snapshot.plan.context_revision);
+        assert!(!ModelKind::Offline.path(&snapshot.root).exists());
+        snapshot.cleanup(false);
+        assert!(ModelKind::Offline.ready(&fixture.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_revision_link_failure_keeps_the_main_recognizer_available() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let revision_file = ModelKind::Offline.path(&fixture.0).join("silero_vad.onnx");
+        let target = fixture.0.join("revision-vad");
+        fs::rename(&revision_file, &target).unwrap();
+        symlink(&target, &revision_file).unwrap();
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert_eq!(snapshot.plan.kind, ModelKind::Streaming);
+        assert!(!snapshot.plan.context_revision);
+        assert!(ModelKind::Streaming.ready(&snapshot.root));
+        assert!(!ModelKind::Offline.path(&snapshot.root).exists());
+        snapshot.cleanup(false);
+        assert_eq!(fs::read(target).unwrap(), b"revision");
+    }
+
+    #[test]
+    fn snapshot_cleanup_is_bound_to_its_own_asr_and_waits_for_revision() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fixture.install(ModelKind::Offline, b"revision");
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        let (_first_tx, first) = crossbeam_channel::unbounded::<AsrEvent>();
+        let (_second_tx, second) = crossbeam_channel::unbounded::<AsrEvent>();
+        snapshot.owner_events = Some(first.clone());
+        assert!(!snapshot.owner_finished(&second, Some(RevisionRuntimeState::Ready), true, true));
+        assert!(snapshot.revision_pending);
+        assert!(!snapshot.punctuation_finished);
+        assert!(!snapshot.owner_finished(&first, None, false, true));
+        assert!(!snapshot.owner_finished(&first, Some(RevisionRuntimeState::Ready), false, false));
+        assert!(snapshot.owner_finished(&first, None, false, true));
+        snapshot.cleanup(false);
+    }
+
+    #[test]
+    fn retired_snapshot_waits_for_its_own_late_sender_and_keeps_other_events() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded::<AsrEvent>();
+        snapshot.owner_events = Some(rx);
+        let root = snapshot.root.clone();
+        let mut retired = RetiredLiveSnapshot::new(snapshot);
+        tx.send(AsrEvent::RevisionStatus(RevisionRuntimeState::Ready, None))
+            .unwrap();
+        assert!(!retired.try_cleanup());
+        assert!(root.exists());
+        drop(tx);
+        assert!(retired.try_cleanup());
+        assert!(!root.exists());
+
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded::<AsrEvent>();
+        snapshot.owner_events = Some(rx);
+        let root = snapshot.root.clone();
+        let mut retired = RetiredLiveSnapshot::new(snapshot);
+        tx.send(AsrEvent::Status("late information".into()))
+            .unwrap();
+        drop(tx);
+        assert!(retired.try_cleanup());
+        assert!(!root.exists());
+        assert!(retired.other_events.is_empty());
+    }
+
+    #[test]
+    fn late_transcript_blocks_exit_and_stays_with_its_original_recording() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let recording = fixture.0.join("original-meeting.m4a");
+        fs::write(&recording, b"original audio").unwrap();
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        snapshot.origin_media = Some(recording.clone());
+        let (tx, rx) = crossbeam_channel::unbounded::<AsrEvent>();
+        snapshot.owner_events = Some(rx.clone());
+        let mut retired = vec![RetiredLiveSnapshot::new(snapshot)];
+        assert_eq!(
+            retired_asr_quit_state(&retired),
+            RetiredAsrQuitState::Waiting
+        );
+        tx.send(AsrEvent::Segment(Segment {
+            extra: Default::default(),
+            id: 7,
+            revision: 2,
+            start_ms: 10,
+            end_ms: 20,
+            text: "previous meeting words".into(),
+            finalized: true,
+            correcting: false,
+            review: None,
+        }))
+        .unwrap();
+        tx.send(AsrEvent::Finished(Box::default())).unwrap();
+        drop(tx);
+        assert!(!retired[0].try_cleanup());
+        assert_eq!(
+            retired_asr_quit_state(&retired),
+            RetiredAsrQuitState::NeedsAttention
+        );
+        assert_eq!(retired[0].other_events.len(), 1);
+        assert_eq!(rx.len(), 1, "later events stay in the original channel");
+        assert!(
+            matches!(retired[0].other_events[0].as_ref(), AsrEvent::Segment(s) if s.text == "previous meeting words")
+        );
+        assert!(
+            retired_asr_attention(&retired)
+                .unwrap()
+                .contains(&recording.display().to_string())
+        );
+        assert_eq!(fs::read(&recording).unwrap(), b"original audio");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saved = Vec::new();
+        loop {
+            let done = retired[0].try_cleanup();
+            saved.append(&mut retired[0].saved);
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recovery did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saved.len(), 2);
+        let records: Vec<serde_json::Value> = saved
+            .iter()
+            .map(|path| serde_json::from_slice(&fs::read(path).unwrap()).unwrap())
+            .collect();
+        let segment = records
+            .iter()
+            .find(|record| record["event_type"] == "segment")
+            .unwrap();
+        assert_eq!(segment["event"]["text"], "previous meeting words");
+        assert_eq!(
+            segment["original_media"],
+            recording.to_string_lossy().as_ref()
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["event_type"] == "finished")
+        );
+        assert_eq!(fs::read(&recording).unwrap(), b"original audio");
+    }
+
+    #[test]
+    fn failed_late_recovery_retains_event_and_retries_after_directory_returns() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let valid_root = snapshot.root.clone();
+        snapshot.root = fixture.0.join("temporarily-unavailable");
+        let (tx, rx) = crossbeam_channel::unbounded::<AsrEvent>();
+        snapshot.owner_events = Some(rx);
+        let mut retired = RetiredLiveSnapshot::new(snapshot);
+        tx.send(AsrEvent::Segment(Segment {
+            extra: Default::default(),
+            id: 1,
+            revision: 1,
+            start_ms: 0,
+            end_ms: 10,
+            text: "must survive failure".into(),
+            finalized: true,
+            correcting: false,
+            review: None,
+        }))
+        .unwrap();
+        drop(tx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while retired.recovery_error.is_none() {
+            assert!(!retired.try_cleanup());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(retired.other_events.len(), 1);
+        assert!(
+            retired_asr_attention(std::slice::from_ref(&retired))
+                .unwrap()
+                .contains("自动重试")
+        );
+        retired.snapshot.root = valid_root;
+        retired.retry_at = None;
+        let mut saved = Vec::new();
+        loop {
+            let done = retired.try_cleanup();
+            saved.append(&mut retired.saved);
+            if done {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saved.len(), 1);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&saved[0]).unwrap()).unwrap();
+        assert_eq!(value["event"]["text"], "must survive failure");
+    }
+
+    #[test]
+    fn punctuation_replacement_is_not_linked_and_pending_download_is_retained() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let punctuation = fixture.0.join("punctuation");
+        fs::create_dir(&punctuation).unwrap();
+        fs::File::create(punctuation.join("model.int8.onnx"))
+            .unwrap()
+            .set_len(75_519_198)
+            .unwrap();
+        let journal = fixture.0.join(".opencap-install-punctuation.json");
+        fs::write(&journal, b"replacement pending").unwrap();
+        let mut config = fixture.config();
+        config.transcription_punctuation = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert!(!snapshot.root.join("punctuation").exists());
+        let pending = snapshot.root.join(".punctuation-download-test");
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join("partial"), b"do not remove").unwrap();
+        snapshot.cleanup(true);
+        assert_eq!(fs::read(pending.join("partial")).unwrap(), b"do not remove");
+        assert!(snapshot.root.join(".opencap-model-install.lock").exists());
+        assert!(!ModelKind::Streaming.path(&snapshot.root).exists());
+        assert!(punctuation.join("model.int8.onnx").exists());
+        assert_eq!(fs::read(journal).unwrap(), b"replacement pending");
+    }
+
+    #[test]
+    fn completed_private_punctuation_is_reused_without_another_model_copy() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let cached = fixture.0.join("earlier-live-session");
+        fs::create_dir_all(cached.join("punctuation")).unwrap();
+        let model = cached.join("punctuation/model.int8.onnx");
+        fs::File::create(&model)
+            .unwrap()
+            .set_len(75_519_198)
+            .unwrap();
+        let mut config = fixture.config();
+        config.transcription_punctuation = true;
+        let mut snapshot =
+            LiveModelSnapshot::with_cached_punctuation(&fixture.0, &config, Some(&cached)).unwrap();
+        let linked = snapshot.root.join("punctuation/model.int8.onnx");
+        assert_eq!(
+            same_file::Handle::from_path(&model).unwrap(),
+            same_file::Handle::from_path(&linked).unwrap()
+        );
+        snapshot.cleanup(false);
+        assert!(!snapshot.root.exists());
+        assert!(model.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_punctuation_link_failure_keeps_main_recognition_available() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        fs::create_dir(fixture.0.join("punctuation")).unwrap();
+        let target = fixture.0.join("original-punctuation");
+        fs::File::create(&target)
+            .unwrap()
+            .set_len(75_519_198)
+            .unwrap();
+        symlink(&target, fixture.0.join("punctuation/model.int8.onnx")).unwrap();
+        let mut config = fixture.config();
+        config.transcription_punctuation = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert!(ModelKind::Streaming.ready(&snapshot.root));
+        assert!(!snapshot.root.join("punctuation").exists());
+        snapshot.cleanup(false);
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn cleanup_never_removes_files_replaced_or_added_by_someone_else() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"installed");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &fixture.config()).unwrap();
+        let path = ModelKind::Streaming
+            .path(&snapshot.root)
+            .join(ModelKind::Streaming.files()[0]);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"other data").unwrap();
+        let other = snapshot.root.join("unrelated");
+        fs::write(&other, b"keep me").unwrap();
+        snapshot.cleanup(false);
+        assert_eq!(fs::read(path).unwrap(), b"other data");
+        assert_eq!(fs::read(other).unwrap(), b"keep me");
+        assert!(ModelKind::Streaming.ready(&fixture.0));
+    }
+
+    #[test]
+    fn missing_revision_and_sentence_selection_keep_the_existing_plan_semantics() {
+        let fixture = Fixture::new();
+        fixture.install(ModelKind::Streaming, b"streaming");
+        let mut config = fixture.config();
+        config.transcription_context_revision = true;
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert!(!snapshot.plan.context_revision);
+        snapshot.cleanup(false);
+        config.live_asr_model = LiveAsrModel::Sentence;
+        assert!(LiveModelSnapshot::new(&fixture.0, &config).is_err());
+        fixture.install(ModelKind::Offline, b"offline");
+        let mut snapshot = LiveModelSnapshot::new(&fixture.0, &config).unwrap();
+        assert_eq!(snapshot.plan.kind, ModelKind::Offline);
+        assert!(!snapshot.plan.context_revision);
+        snapshot.cleanup(false);
     }
 }
 

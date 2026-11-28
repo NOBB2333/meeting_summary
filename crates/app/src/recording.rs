@@ -163,7 +163,7 @@ impl Recorder {
                         .gap_3()
                         .child(div().text_lg().child("只记录会议声音"))
                         .child(label(
-                            "不采集屏幕，可同时录制系统声音和麦克风；切换画面后保存为 MP4。",
+                            "可同时录制系统声音和麦克风。全程仅录音保存为 M4A；录制中切换过画面则保存为 MP4，纯音频时段显示黑屏。",
                         ))
                         .child(label("开启实时转录后，可在工作台查看文字。"))
                         .when(cfg!(target_os = "macos"), |d| {

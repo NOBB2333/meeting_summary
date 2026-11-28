@@ -6,10 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Compile-time identity: the development application never reads production
-/// settings merely because it was launched from Finder or a different shell.
+/// Compile-time identity keeps development and review settings separate from
+/// production, including when launched from Finder or a different shell.
 pub const fn app_name() -> &'static str {
-    if cfg!(feature = "dev-profile") {
+    if cfg!(feature = "review-profile") {
+        "OpenCap Review"
+    } else if cfg!(feature = "dev-profile") {
         "OpenCap Dev"
     } else {
         "OpenCap"
@@ -18,6 +20,26 @@ pub const fn app_name() -> &'static str {
 
 pub const fn is_dev_profile() -> bool {
     cfg!(feature = "dev-profile")
+}
+
+fn fallback_output_dir() -> &'static str {
+    if cfg!(feature = "review-profile") {
+        "recordings-review"
+    } else if is_dev_profile() {
+        "recordings-dev"
+    } else {
+        "recordings"
+    }
+}
+
+fn fallback_config_path() -> &'static str {
+    if cfg!(feature = "review-profile") {
+        "opencap-review/settings.json"
+    } else if is_dev_profile() {
+        "opencap-dev/settings.json"
+    } else {
+        "settings.json"
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -208,13 +230,7 @@ impl Default for RecordingConfig {
     fn default() -> Self {
         let output_dir = directories::UserDirs::new()
             .and_then(|d| d.video_dir().map(|p| p.join(app_name())))
-            .unwrap_or_else(|| {
-                PathBuf::from(if is_dev_profile() {
-                    "recordings-dev"
-                } else {
-                    "recordings"
-                })
-            });
+            .unwrap_or_else(|| PathBuf::from(fallback_output_dir()));
         Self {
             target: CaptureTarget::Monitor(0),
             audio_only: false,
@@ -391,18 +407,78 @@ impl RecordingConfig {
 pub fn config_path() -> PathBuf {
     directories::ProjectDirs::from("org", "OpenCap", app_name())
         .map(|d| d.config_local_dir().join("settings.json"))
-        .unwrap_or_else(|| {
-            PathBuf::from(if is_dev_profile() {
-                "opencap-dev/settings.json"
-            } else {
-                "settings.json"
-            })
-        })
+        .unwrap_or_else(|| PathBuf::from(fallback_config_path()))
 }
 
 #[cfg(test)]
 mod border_tests {
     use super::*;
+    #[test]
+    fn build_identity_and_default_paths_match_the_selected_profile() {
+        let (name, is_dev, fallback_config, fallback_output) = if cfg!(feature = "review-profile") {
+            (
+                "OpenCap Review",
+                true,
+                "opencap-review/settings.json",
+                "recordings-review",
+            )
+        } else if cfg!(feature = "dev-profile") {
+            (
+                "OpenCap Dev",
+                true,
+                "opencap-dev/settings.json",
+                "recordings-dev",
+            )
+        } else {
+            ("OpenCap", false, "settings.json", "recordings")
+        };
+        assert_eq!(app_name(), name);
+        assert_eq!(is_dev_profile(), is_dev);
+        assert_eq!(fallback_config_path(), fallback_config);
+        assert_eq!(fallback_output_dir(), fallback_output);
+        let project = directories::ProjectDirs::from("org", "OpenCap", name);
+        let expected_config = project
+            .map(|d| d.config_local_dir().join("settings.json"))
+            .unwrap_or_else(|| PathBuf::from(fallback_config));
+        assert_eq!(config_path(), expected_config);
+        let expected_output = directories::UserDirs::new()
+            .and_then(|d| d.video_dir().map(|p| p.join(name)))
+            .unwrap_or_else(|| PathBuf::from(fallback_output));
+        assert_eq!(RecordingConfig::default().output_dir, expected_output);
+        #[cfg(target_os = "macos")]
+        if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+            let folder = match name {
+                "OpenCap Review" => "org.OpenCap.OpenCap-Review",
+                "OpenCap Dev" => "org.OpenCap.OpenCap-Dev",
+                _ => "org.OpenCap.OpenCap",
+            };
+            assert_eq!(
+                config_path(),
+                home.join("Library/Application Support")
+                    .join(folder)
+                    .join("settings.json")
+            );
+            assert_eq!(
+                RecordingConfig::default().output_dir,
+                home.join("Movies").join(name)
+            );
+        }
+        for other in ["OpenCap", "OpenCap Dev", "OpenCap Review"] {
+            if other != name {
+                if let Some(project) = directories::ProjectDirs::from("org", "OpenCap", other) {
+                    assert_ne!(
+                        config_path(),
+                        project.config_local_dir().join("settings.json")
+                    );
+                }
+                if let Some(video) =
+                    directories::UserDirs::new().and_then(|d| d.video_dir().map(Path::to_path_buf))
+                {
+                    assert_ne!(RecordingConfig::default().output_dir, video.join(other));
+                }
+            }
+        }
+    }
     #[test]
     fn old_settings_keep_full_playback_volume_and_new_volume_round_trips() {
         let mut config: RecordingConfig = serde_json::from_str("{}").unwrap();

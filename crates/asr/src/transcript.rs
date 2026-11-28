@@ -527,6 +527,7 @@ impl Transcript {
     /// checkpoints that still contain gaps or unstable segments.
     pub fn is_complete(&self) -> bool {
         self.complete
+            && self.run.as_ref().is_none_or(|run| run.state != "running")
             && !self.cancelled
             && self.gaps.is_empty()
             && self
@@ -820,6 +821,13 @@ impl Transcript {
             .collect();
         self.primary_save_pending = false;
         self.output_warnings = self.write_outputs(base);
+        if self.output_warnings.is_empty()
+            && let Some(run) = &mut self.run
+        {
+            // The original recovery event remains provenance; only the
+            // derived-file staleness flag clears after a successful sync.
+            run.extra.remove("recovered_outputs_outdated");
+        }
         self.output_warnings.extend(persistent_warnings);
         // The final checkpoint below is authoritative for the primary JSON.
         // A failure of the preliminary checkpoint no longer describes the

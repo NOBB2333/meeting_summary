@@ -10,6 +10,13 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
             std::fs::create_dir_all(&path)?;
+            for name in ["ui-design-check.json", "ui-design-check-error.txt"] {
+                match std::fs::remove_file(path.join(name)) {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
             // Measure fresh synthetic frames even when the test window is occluded.
             macro_rules! redraw {
                 () => {{
@@ -448,6 +455,10 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
         .await;
         if let Err(error) = result {
             let _ = std::fs::write(path.join("ui-design-check-error.txt"), format!("{error:#}"));
+            eprintln!("UI design check failed: {error:#}");
+            // This opt-in, isolated harness has no recording in progress.
+            // Exit nonzero so CI cannot report a failed layout as successful.
+            std::process::exit(1);
         }
         cx.update(|cx| cx.quit());
     })

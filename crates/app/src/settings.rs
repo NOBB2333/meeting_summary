@@ -737,7 +737,7 @@ impl Recorder {
             ))
             .child(ui::setting_row(
                 "保存独立音频",
-                "视频录制结束后额外保存同名 M4A；仅录音本身即为 M4A",
+                "视频结束后额外保存混合音频 M4A（系统声音和麦克风）；仅录音本身即为 M4A",
                 button(
                     "separate-audio",
                     if self.config.separate_audio {
@@ -757,7 +757,7 @@ impl Recorder {
                 })),
             ))
             .child(label(
-                "字幕：录制中可查看实时文字；转录完成后自动保存同名 SRT 字幕，可在逐字稿中打开。",
+                "字幕：转录完成后另存同名 SRT，可在逐字稿中打开；没有有效时间的句段不会写入字幕。",
             ))
             .children(
                 [

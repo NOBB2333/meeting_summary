@@ -3,7 +3,7 @@
 **本地优先的会议录制、实时转写、说话人整理与 AI 纪要工作台。**<br>
 Rust + GPUI + FFmpeg，原生桌面应用；录制、识别、回放和文件索引都在本机完成。AI 纪要由你主动选择的服务生成，只发送文字。
 
-[![Release](https://img.shields.io/badge/release-v3.0--rc.1-2f6fed)](https://github.com/NOBB2333/meeting_summary/releases)
+[![Release](https://img.shields.io/github/v/release/NOBB2333/meeting_summary?include_prereleases)](https://github.com/NOBB2333/meeting_summary/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555)](docs/build-and-linux.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-b31b1b)](LICENSE)
 

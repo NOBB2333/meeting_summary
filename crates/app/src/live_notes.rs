@@ -11,6 +11,55 @@ const LIVE_INTERVAL: Duration = Duration::from_secs(120);
 const LIVE_MAX_WAIT: Duration = Duration::from_secs(180);
 const LIVE_PAUSE: Duration = Duration::from_secs(8);
 
+/// Validate a saved document without preparing a run, changing any file, or
+/// obtaining credentials. Staleness is marked only on this in-memory copy.
+pub(super) fn verify_saved_notes(
+    mut notes: opencap_asr::LiveNotes,
+    transcript: &opencap_asr::Transcript,
+    manifest: &opencap_core::MeetingManifest,
+) -> anyhow::Result<opencap_asr::LiveNotes> {
+    anyhow::ensure!(
+        notes.meeting_id == manifest.meeting_id,
+        "实时纪要与会议清单身份不一致"
+    );
+    anyhow::ensure!(
+        transcript
+            .extra
+            .get("history_snapshot_kind")
+            .and_then(|v| v.as_str())
+            != Some("manual_recovery_unbound"),
+        "逐字稿恢复副本未绑定会议"
+    );
+    // This checks the meeting, run, and uniqueness of segment IDs as well as
+    // marking evidence that no longer matches the saved transcript.
+    notes.refresh_staleness(transcript)?;
+    Ok(notes)
+}
+
+/// Read a coherent snapshot for the saved-notes viewer, independently of the
+/// currently running controller and the formal minutes document.
+pub(super) fn load_saved_notes(base: &std::path::Path) -> anyhow::Result<opencap_asr::LiveNotes> {
+    use anyhow::Context as _;
+    let (manifest, manifest_stamp) = opencap_core::read_manifest_snapshot(base)?
+        .context("会议身份清单不可用，无法核对实时纪要")?;
+    let notes = opencap_asr::LiveNotes::load(base)?.context("没有已保存的实时纪要")?;
+    let path = base.with_extension("transcript.json");
+    let transcript = transcription::read_transcript_snapshot(&path, Some(&manifest.meeting_id))?;
+    let checked = verify_saved_notes(notes.clone(), &transcript, &manifest)?;
+    let after_manifest =
+        opencap_core::read_manifest_snapshot(base)?.context("读取期间会议身份清单已丢失")?;
+    let after_notes = opencap_asr::LiveNotes::load(base)?.context("读取期间实时纪要已丢失")?;
+    let after_transcript =
+        transcription::read_transcript_snapshot(&path, Some(&manifest.meeting_id))?;
+    anyhow::ensure!(
+        after_manifest.1 == manifest_stamp
+            && serde_json::to_value(&after_notes)? == serde_json::to_value(&notes)?
+            && serde_json::to_value(&after_transcript)? == serde_json::to_value(&transcript)?,
+        "读取期间会议、逐字稿或实时纪要已变化，请重试"
+    );
+    Ok(checked)
+}
+
 fn live_request_due(
     input_done: bool,
     has_work: bool,
@@ -885,6 +934,18 @@ impl Recorder {
                     )
                 }),
         );
+        if current.is_none()
+            && self
+                .transcript_output
+                .as_ref()
+                .is_some_and(|base| base.with_extension("summary.live.json").exists())
+        {
+            card = card.child(
+                button("home-view-saved-live-notes", "查看已保存的实时纪要", false)
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_current_saved_live_notes(cx))),
+            );
+        }
         if let Some(controller) = current {
             card = card.child(label(controller.status.clone())).child(label(
                 "首次约 1–2 分钟；之后至少间隔 2 分钟，有新内容才更新。停止后会补齐。",
@@ -982,6 +1043,17 @@ impl Recorder {
             .child(label(
                 "首次约 1–2 分钟，之后至少间隔 2 分钟；优先等待停顿，停止后补齐。",
             ));
+        if self
+            .transcript_output
+            .as_ref()
+            .is_some_and(|base| base.with_extension("summary.live.json").exists())
+        {
+            view = view.child(
+                button("view-saved-live-notes", "查看已保存的实时纪要", false)
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_current_saved_live_notes(cx))),
+            );
+        }
         if let Some(base) = &self.transcript_output
             && let Some(folder) = base.parent().map(|path| path.to_path_buf())
         {
@@ -2251,6 +2323,177 @@ impl Recorder {
             );
         }
         view
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod saved_notes_tests {
+    use super::load_saved_notes;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "opencap-saved-live-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    pub(crate) fn write_meeting(root: &Path, live_text: &str) -> PathBuf {
+        let base = root.join("meeting");
+        let manifest = opencap_core::MeetingManifest {
+            schema_version: 2,
+            meeting_id: "meeting-1".into(),
+            title: "Meeting".into(),
+            managed_directory: root.to_path_buf(),
+            assets: Vec::new(),
+            transcription_runs: Vec::new(),
+            extra: Default::default(),
+        };
+        let transcript = opencap_asr::Transcript {
+            complete: true,
+            run: Some(opencap_asr::TranscriptionRun {
+                run_id: "run-1".into(),
+                started_unix_ms: 1,
+                finished_unix_ms: Some(2),
+                application_version: "test".into(),
+                backend: "test".into(),
+                runtime_version: "test".into(),
+                model_id: "test".into(),
+                model_sha256: None,
+                provider: "cpu".into(),
+                threads: 1,
+                requested_language: "zh".into(),
+                effective_language: None,
+                requested_hotwords: String::new(),
+                accepted_hotwords: None,
+                punctuation_requested: false,
+                punctuation_effective: "none".into(),
+                revision_scheduled: false,
+                revision_model: None,
+                input_kind: "recording".into(),
+                state: "completed".into(),
+                meeting_id: Some("meeting-1".into()),
+                input_asset_id: None,
+                extra: Default::default(),
+            }),
+            segments: vec![opencap_asr::Segment {
+                id: 1,
+                revision: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                text: "原始逐字稿".into(),
+                finalized: true,
+                correcting: false,
+                review: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut notes = opencap_asr::LiveNotes::new("meeting-1".into(), "run-1".into()).unwrap();
+        notes.items.push(opencap_asr::LiveNoteItem {
+            item_id: "item-1".into(),
+            kind: opencap_asr::LiveNoteKind::Decision,
+            text: live_text.into(),
+            status: String::new(),
+            owner: None,
+            due: None,
+            evidence: Vec::new(),
+            user_locked: false,
+            needs_review: false,
+            extra: Default::default(),
+        });
+        for (suffix, bytes) in [
+            ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+            ("transcript.json", serde_json::to_vec(&transcript).unwrap()),
+            ("summary.live.json", serde_json::to_vec(&notes).unwrap()),
+        ] {
+            std::fs::write(base.with_extension(suffix), bytes).unwrap();
+        }
+        base
+    }
+
+    #[test]
+    fn restored_notes_are_read_only_and_formal_minutes_remain_independent() {
+        let root = temp_root("restore");
+        let base = write_meeting(&root, "实时决定：下周发布");
+        std::fs::write(base.with_extension("summary.md"), "正式纪要：单独保留").unwrap();
+        let extensions = [
+            "manifest.json",
+            "transcript.json",
+            "summary.live.json",
+            "summary.md",
+        ];
+        let before: Vec<_> = extensions
+            .iter()
+            .map(|ext| std::fs::read(base.with_extension(ext)).unwrap())
+            .collect();
+        let loaded = load_saved_notes(&base).unwrap();
+        assert_eq!(loaded.items[0].text, "实时决定：下周发布");
+        assert!(
+            loaded.items[0].needs_review,
+            "missing evidence must be flagged in memory"
+        );
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(load_saved_notes(&base).unwrap()).unwrap()
+        );
+        let after: Vec<_> = extensions
+            .iter()
+            .map(|ext| std::fs::read(base.with_extension(ext)).unwrap())
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restored_notes_reject_wrong_run_meeting_missing_identity_and_duplicate_segments() {
+        let root = temp_root("identity");
+        let base = write_meeting(&root, "saved");
+        let path = base.with_extension("summary.live.json");
+        let original = std::fs::read(&path).unwrap();
+        #[cfg(unix)]
+        {
+            let backup = base.with_extension("live-backup.json");
+            std::fs::rename(&path, &backup).unwrap();
+            std::os::unix::fs::symlink(&backup, &path).unwrap();
+            assert!(load_saved_notes(&base).is_err());
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(backup, &path).unwrap();
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        value["run_id"] = "other-run".into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        value["run_id"] = "run-1".into();
+        value["meeting_id"] = "other-meeting".into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        value["meeting_id"] = "meeting-1".into();
+        value["schema_version"] = 999.into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        std::fs::write(&path, &original).unwrap();
+        let transcript_path = base.with_extension("transcript.json");
+        let mut transcript: opencap_asr::Transcript =
+            serde_json::from_slice(&std::fs::read(&transcript_path).unwrap()).unwrap();
+        transcript.segments.push(transcript.segments[0].clone());
+        std::fs::write(&transcript_path, serde_json::to_vec(&transcript).unwrap()).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        transcript.segments.pop();
+        transcript.run.as_mut().unwrap().meeting_id = None;
+        std::fs::write(&transcript_path, serde_json::to_vec(&transcript).unwrap()).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        std::fs::remove_file(base.with_extension("manifest.json")).unwrap();
+        assert!(load_saved_notes(&base).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

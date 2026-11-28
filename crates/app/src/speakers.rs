@@ -14,6 +14,14 @@ pub(super) enum SpeakerEvent {
     #[cfg(feature = "online-speaker")]
     Split(u32, u64, u64),
 }
+fn modifies_transcript(event: &SpeakerEvent) -> bool {
+    match event {
+        SpeakerEvent::Name(..) => true,
+        #[cfg(feature = "online-speaker")]
+        SpeakerEvent::Confirm(..) | SpeakerEvent::Merge(..) | SpeakerEvent::Split(..) => true,
+        _ => false,
+    }
+}
 #[derive(PartialEq)]
 struct SpeakerRow {
     id: u32,
@@ -765,7 +773,20 @@ impl Recorder {
             }
             return;
         }
+        if !self.active()
+            && self
+                .transcript
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state == "running")
+            && modifies_transcript(event)
+        {
+            self.transcription_status = "该检查点仍标记为运行中，请先在处理办法中恢复。".into();
+            cx.notify();
+            return;
+        }
         if self.transcript_sync.is_some()
+            || self.historical_checking
             || self.voice_busy
             || self.speaker_task.is_some()
             || self.ai.correction_task.is_some()

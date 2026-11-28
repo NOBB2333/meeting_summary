@@ -286,6 +286,100 @@ pub fn managed_meeting_activity(base: &Path) -> Result<Option<File>> {
     Ok(Some(lease))
 }
 
+/// Validate an existing independently managed meeting without creating or
+/// inferring an identity for a legacy file. Keep the directory handle so a
+/// replacement at the same path can be detected after acquiring the lock.
+fn checked_exclusive_meeting_identity(
+    input: &Path,
+    expected_meeting_id: &str,
+) -> Result<(PathBuf, same_file::Handle)> {
+    ensure!(
+        uuid::Uuid::parse_str(expected_meeting_id).is_ok(),
+        "会议身份无效，无法锁定"
+    );
+    let input_folder = input
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let checked_directory = |folder: &Path| -> Result<same_file::Handle> {
+        let metadata = fs::symlink_metadata(folder).context("会议目录不可访问或已移动")?;
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "会议目录不是普通目录，无法安全锁定"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            ensure!(
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "会议目录是重解析点，无法安全锁定"
+            );
+        }
+        same_file::Handle::from_path(folder).context("无法确认会议目录身份")
+    };
+    let input_identity = checked_directory(input_folder)?;
+    let base = meeting_base(input);
+    let folder = base.parent().context("会议目录无效")?;
+    let folder_name = folder.file_name().context("会议目录无效")?;
+    ensure!(
+        Some(folder_name) == base.file_name(),
+        "不是独立会议目录，无法安全锁定"
+    );
+    ensure!(
+        input_identity == checked_directory(folder)?,
+        "会议目录已变化，请刷新后重试"
+    );
+    let manifest = meeting_manifest(&base)?.context("缺少会议资产清单，无法安全锁定")?;
+    ensure!(
+        manifest.meeting_id == expected_meeting_id
+            && manifest.managed_directory == Path::new(folder_name),
+        "会议身份或目录已变化，请刷新后重试"
+    );
+    ensure!(
+        input_identity == checked_directory(input_folder)?
+            && input_identity == checked_directory(folder)?,
+        "会议目录已变化，请刷新后重试"
+    );
+    Ok((base, input_identity))
+}
+
+fn managed_meeting_exclusive_activity_with(
+    input: &Path,
+    expected_meeting_id: &str,
+    acquire: impl FnOnce(&Path, &str) -> Result<File>,
+) -> Result<File> {
+    let (base, identity) = checked_exclusive_meeting_identity(input, expected_meeting_id)?;
+    let root = base
+        .parent()
+        .and_then(Path::parent)
+        .context("会议根目录无效")?;
+    let lease = acquire(root, expected_meeting_id)?;
+    let (current_base, current_identity) =
+        checked_exclusive_meeting_identity(input, expected_meeting_id)?;
+    ensure!(
+        base == current_base && identity == current_identity,
+        "会议目录已变化，请刷新后重试"
+    );
+    Ok(lease)
+}
+
+/// Try to exclude cooperating activity for an existing, independently managed
+/// meeting. The caller supplies the expected manifest ID and must hold the
+/// returned file for the entire operation. Identity and directory are checked
+/// again after the lock is acquired; unknown and legacy meetings are rejected.
+///
+/// This is an advisory lock shared with `managed_meeting_activity`, not proof
+/// that a transcript is stale or that external writers are absent. The lock is
+/// not reentrant: do not call helpers that acquire a shared meeting activity
+/// while holding this lease. A lock file may be created in the meeting root;
+/// no meeting artifacts or manifest fields are changed.
+pub fn managed_meeting_exclusive_activity(base: &Path, expected_meeting_id: &str) -> Result<File> {
+    managed_meeting_exclusive_activity_with(base, expected_meeting_id, |root, id| {
+        acquire_meeting(root, id, true)
+    })
+}
+
 /// Recycle a complete, independently managed meeting while excluding writers
 /// and scans. The caller supplies the platform's recycle-bin operation.
 pub fn recycle_managed_meeting<T>(
@@ -368,9 +462,7 @@ pub(crate) fn manifest_write_guard(base: &Path) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-/// Serialize read-modify-write operations on the small meeting metadata file,
-/// including legacy flat meetings which do not yet have a UUID manifest.
-pub fn meeting_metadata_guard(base: &Path) -> Result<File> {
+fn meeting_metadata_lock_file(base: &Path) -> Result<File> {
     use sha2::{Digest, Sha256};
     let base = meeting_base(base);
     let folder = base.parent().context("会议目录无效")?;
@@ -390,13 +482,29 @@ pub fn meeting_metadata_guard(base: &Path) -> Result<File> {
             format!("{:x}", Sha256::digest(base.to_string_lossy().as_bytes())),
         )
     };
-    let file = OpenOptions::new()
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join(format!(".opencap-metadata-{key}.lock")))?;
+        .open(root.join(format!(".opencap-metadata-{key}.lock")))?)
+}
+
+/// Serialize read-modify-write operations on the small meeting metadata file,
+/// including legacy flat meetings which do not yet have a UUID manifest.
+pub fn meeting_metadata_guard(base: &Path) -> Result<File> {
+    let file = meeting_metadata_lock_file(base)?;
     file.lock().context("无法锁定会议元数据")?;
+    Ok(file)
+}
+
+/// Try to acquire the same metadata lock without waiting for another holder.
+/// The caller must hold the returned file until its operation has finished.
+/// Lock contention returns an error whose cause is `std::fs::TryLockError`;
+/// inspecting the manifest and opening the lock file may still perform I/O.
+pub fn try_meeting_metadata_guard(base: &Path) -> Result<File> {
+    let file = meeting_metadata_lock_file(base)?;
+    file.try_lock().context("无法立即锁定会议元数据")?;
     Ok(file)
 }
 
@@ -1613,6 +1721,388 @@ mod tests {
                     .is_some_and(|name| name.starts_with(JOURNAL_PREFIX))
             })
             .collect()
+    }
+
+    #[test]
+    fn metadata_try_guard_shares_the_blocking_lock_and_keeps_meetings_independent() {
+        let root = temp_root("metadata-try");
+        let base = fixture(&root, "会议");
+        let other = fixture(&root, "另一场");
+        let manifest = fs::read(base.with_extension("manifest.json")).unwrap();
+        let transcript = fs::read(base.with_extension("transcript.json")).unwrap();
+        let media = fs::read(base.with_extension("mp4")).unwrap();
+
+        let blocking = meeting_metadata_guard(&base).unwrap();
+        let error =
+            try_meeting_metadata_guard(&base.with_extension("transcript.json")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        let independent = try_meeting_metadata_guard(&other).unwrap();
+        drop(blocking);
+        let acquired = try_meeting_metadata_guard(&base).unwrap();
+        assert!(try_meeting_metadata_guard(&base).is_err());
+        drop(acquired);
+        drop(meeting_metadata_guard(&base).unwrap());
+        drop(independent);
+
+        assert_eq!(
+            fs::read(base.with_extension("manifest.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(
+            fs::read(base.with_extension("transcript.json")).unwrap(),
+            transcript
+        );
+        assert_eq!(fs::read(base.with_extension("mp4")).unwrap(), media);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_try_guard_uses_the_same_legacy_lock_and_rejects_invalid_identity() {
+        let root = temp_root("metadata-legacy");
+        let legacy = root.join("legacy");
+        fs::write(
+            legacy.with_extension("transcript.json"),
+            b"legacy transcript",
+        )
+        .unwrap();
+        let blocking = meeting_metadata_guard(&legacy).unwrap();
+        let error =
+            try_meeting_metadata_guard(&legacy.with_extension("transcript.json")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(blocking);
+        drop(try_meeting_metadata_guard(&legacy).unwrap());
+        assert!(!legacy.with_extension("manifest.json").exists());
+        assert_eq!(
+            fs::read(legacy.with_extension("transcript.json")).unwrap(),
+            b"legacy transcript"
+        );
+
+        let base = fixture(&root, "invalid");
+        let manifest_path = base.with_extension("manifest.json");
+        let mut manifest = meeting_manifest(&base).unwrap().unwrap();
+        manifest.meeting_id = "not-a-uuid".into();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        fs::write(&manifest_path, &bytes).unwrap();
+        assert!(try_meeting_metadata_guard(&base).is_err());
+        assert_eq!(fs::read(&manifest_path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_guard_child() {
+        let (Some(mode), Some(base), Some(ready)) = (
+            std::env::var_os("OPENCAP_CORE_TEST_METADATA_MODE"),
+            std::env::var_os("OPENCAP_CORE_TEST_METADATA_BASE"),
+            std::env::var_os("OPENCAP_CORE_TEST_METADATA_READY"),
+        ) else {
+            return;
+        };
+        let base = Path::new(&base);
+        if mode == "holding" {
+            let _guard = meeting_metadata_guard(base).unwrap();
+            fs::write(ready, b"holding").unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+        } else if mode == "blocking" {
+            let acquired = std::env::var_os("OPENCAP_CORE_TEST_METADATA_ACQUIRED").unwrap();
+            fs::write(ready, b"waiting").unwrap();
+            let _guard = meeting_metadata_guard(base).unwrap();
+            fs::write(acquired, b"acquired").unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+        } else {
+            panic!("unknown metadata lock test mode");
+        }
+    }
+
+    #[test]
+    fn metadata_try_and_blocking_guards_exclude_across_processes() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn wait_for(child: &mut Child, path: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !path.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "metadata lock child exited before signaling"
+                );
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("metadata lock child did not signal in time");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let root = temp_root("metadata-cross-process");
+        let base = fixture(&root, "会议");
+        let ready = root.join("holding-ready");
+        let mut holder = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "meeting_rename::tests::metadata_guard_child"])
+            .env("OPENCAP_CORE_TEST_METADATA_MODE", "holding")
+            .env("OPENCAP_CORE_TEST_METADATA_BASE", &base)
+            .env("OPENCAP_CORE_TEST_METADATA_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&mut holder, &ready);
+        let error = try_meeting_metadata_guard(&base).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+
+        let acquired = try_meeting_metadata_guard(&base).unwrap();
+        let waiting = root.join("blocking-ready");
+        let resumed = root.join("blocking-acquired");
+        let mut waiter = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "meeting_rename::tests::metadata_guard_child"])
+            .env("OPENCAP_CORE_TEST_METADATA_MODE", "blocking")
+            .env("OPENCAP_CORE_TEST_METADATA_BASE", &base)
+            .env("OPENCAP_CORE_TEST_METADATA_READY", &waiting)
+            .env("OPENCAP_CORE_TEST_METADATA_ACQUIRED", &resumed)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&mut waiter, &waiting);
+        assert!(
+            !resumed.exists(),
+            "blocking lock acquired while try guard is held"
+        );
+        assert!(waiter.try_wait().unwrap().is_none());
+        drop(acquired);
+        wait_for(&mut waiter, &resumed);
+        drop(waiter.stdin.take());
+        assert!(waiter.wait().unwrap().success());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_activity_blocks_writers_but_not_other_meetings() {
+        let root = temp_root("exclusive-activity");
+        let base = fixture(&root, "会议");
+        let other_base = fixture(&root, "另一场");
+        let id = meeting_manifest(&base).unwrap().unwrap().meeting_id;
+        let other_id = meeting_manifest(&other_base).unwrap().unwrap().meeting_id;
+        let before_manifest = fs::read(base.with_extension("manifest.json")).unwrap();
+        let before_transcript = fs::read(base.with_extension("transcript.json")).unwrap();
+        let before_media = fs::read(base.with_extension("mp4")).unwrap();
+
+        let shared = managed_meeting_activity(&base).unwrap().unwrap();
+        assert!(managed_meeting_exclusive_activity(&base, &id).is_err());
+        let other = managed_meeting_exclusive_activity(&other_base, &other_id).unwrap();
+        drop(shared);
+        let exclusive = managed_meeting_exclusive_activity(&base, &id).unwrap();
+        assert!(managed_meeting_activity(&base).is_err());
+        assert!(managed_meeting_exclusive_activity(&base, &id).is_err());
+        drop(exclusive);
+        assert!(managed_meeting_activity(&base).unwrap().is_some());
+        drop(
+            managed_meeting_exclusive_activity(&base.with_extension("transcript.json"), &id)
+                .unwrap(),
+        );
+        drop(other);
+
+        assert_eq!(
+            fs::read(base.with_extension("manifest.json")).unwrap(),
+            before_manifest
+        );
+        assert_eq!(
+            fs::read(base.with_extension("transcript.json")).unwrap(),
+            before_transcript
+        );
+        assert_eq!(fs::read(base.with_extension("mp4")).unwrap(), before_media);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_activity_rejects_legacy_and_mismatched_identities() {
+        let root = temp_root("exclusive-invalid");
+        let base = fixture(&root, "会议");
+        let manifest_path = base.with_extension("manifest.json");
+        let original = fs::read(&manifest_path).unwrap();
+        let mut manifest: MeetingManifest = serde_json::from_slice(&original).unwrap();
+        let id = manifest.meeting_id.clone();
+        let wrong_id = new_stable_id();
+        assert!(managed_meeting_exclusive_activity(&base, &wrong_id).is_err());
+        assert!(managed_meeting_exclusive_activity(&base, "invalid-id").is_err());
+        assert!(
+            !root
+                .join(format!(".opencap-meeting-{wrong_id}.lock"))
+                .exists()
+        );
+
+        for directory in ["其他会议", "../会议", "/会议"] {
+            manifest.managed_directory = PathBuf::from(directory);
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(managed_meeting_exclusive_activity(&base, &id).is_err());
+        }
+        fs::write(&manifest_path, b"not a manifest").unwrap();
+        assert!(managed_meeting_exclusive_activity(&base, &id).is_err());
+        fs::write(&manifest_path, &original).unwrap();
+
+        let legacy = root.join("legacy");
+        fs::write(
+            legacy.with_extension("transcript.json"),
+            b"legacy transcript",
+        )
+        .unwrap();
+        assert!(managed_meeting_exclusive_activity(&legacy, &id).is_err());
+        let unknown = root.join("unknown").join("unknown");
+        fs::create_dir(unknown.parent().unwrap()).unwrap();
+        assert!(managed_meeting_exclusive_activity(&unknown, &id).is_err());
+        assert!(!unknown.with_extension("manifest.json").exists());
+        assert_eq!(
+            fs::read(legacy.with_extension("transcript.json")).unwrap(),
+            b"legacy transcript"
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_activity_rejects_symlinked_meeting_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("exclusive-symlink");
+        let base = fixture(&root, "会议");
+        let id = meeting_manifest(&base).unwrap().unwrap().meeting_id;
+        let alias_root = root.join("aliases");
+        fs::create_dir(&alias_root).unwrap();
+        symlink(base.parent().unwrap(), alias_root.join("会议")).unwrap();
+        let alias_base = alias_root.join("会议").join("会议");
+        assert!(managed_meeting_exclusive_activity(&alias_base, &id).is_err());
+        assert!(!root.join(format!(".opencap-meeting-{id}.lock")).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_activity_rechecks_manifest_after_lock_and_releases_on_failure() {
+        let root = temp_root("exclusive-recheck");
+        let base = fixture(&root, "会议");
+        let manifest_path = base.with_extension("manifest.json");
+        let original = fs::read(&manifest_path).unwrap();
+        let manifest: MeetingManifest = serde_json::from_slice(&original).unwrap();
+        let id = manifest.meeting_id.clone();
+
+        for change_id in [true, false] {
+            let mut changed = manifest.clone();
+            if change_id {
+                changed.meeting_id = new_stable_id();
+            } else {
+                changed.managed_directory = PathBuf::from("其他会议");
+            }
+            let result = managed_meeting_exclusive_activity_with(&base, &id, |root, id| {
+                let lease = acquire_meeting(root, id, true)?;
+                fs::write(&manifest_path, serde_json::to_vec(&changed)?)?;
+                Ok(lease)
+            });
+            assert!(result.is_err());
+            fs::write(&manifest_path, &original).unwrap();
+            // The failed recheck must not leave an exclusive lock behind.
+            drop(managed_meeting_exclusive_activity(&base, &id).unwrap());
+        }
+        assert_eq!(fs::read(&manifest_path).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_activity_rejects_replaced_directory_with_same_manifest() {
+        let root = temp_root("exclusive-replaced-directory");
+        let base = fixture(&root, "会议");
+        let original_manifest = fs::read(base.with_extension("manifest.json")).unwrap();
+        let original_transcript = fs::read(base.with_extension("transcript.json")).unwrap();
+        let id = meeting_manifest(&base).unwrap().unwrap().meeting_id;
+        let old_folder = root.join("original-folder");
+
+        let result = managed_meeting_exclusive_activity_with(&base, &id, |root, id| {
+            let lease = acquire_meeting(root, id, true)?;
+            fs::rename(base.parent().unwrap(), &old_folder)?;
+            fs::create_dir(base.parent().unwrap())?;
+            fs::write(base.with_extension("manifest.json"), &original_manifest)?;
+            Ok(lease)
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(old_folder.join("会议.transcript.json")).unwrap(),
+            original_transcript
+        );
+        assert_eq!(
+            fs::read(old_folder.join("会议.manifest.json")).unwrap(),
+            original_manifest
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_activity_child_holds_shared() {
+        let (Some(base), Some(ready)) = (
+            std::env::var_os("OPENCAP_CORE_TEST_ACTIVITY_BASE"),
+            std::env::var_os("OPENCAP_CORE_TEST_ACTIVITY_READY"),
+        ) else {
+            return;
+        };
+        let lease = managed_meeting_activity(Path::new(&base)).unwrap().unwrap();
+        fs::write(ready, b"ready").unwrap();
+        let mut release = String::new();
+        std::io::stdin().read_line(&mut release).unwrap();
+        drop(lease);
+    }
+
+    #[test]
+    fn exclusive_activity_respects_a_writer_in_another_process() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let root = temp_root("exclusive-cross-process");
+        let base = fixture(&root, "会议");
+        let id = meeting_manifest(&base).unwrap().unwrap().meeting_id;
+        let ready = root.join("child-ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "meeting_rename::tests::exclusive_activity_child_holds_shared",
+            ])
+            .env("OPENCAP_CORE_TEST_ACTIVITY_BASE", &base)
+            .env("OPENCAP_CORE_TEST_ACTIVITY_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "writer process exited before acquiring its lease"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !ready.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("writer process did not acquire its lease");
+        }
+        assert!(managed_meeting_exclusive_activity(&base, &id).is_err());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        drop(managed_meeting_exclusive_activity(&base, &id).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

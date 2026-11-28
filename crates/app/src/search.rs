@@ -135,7 +135,7 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
-        version <= 4,
+        version <= 5,
         "会议搜索索引由更新版本创建；未修改，请升级应用后再使用"
     );
     connection.execute_batch("\
@@ -168,13 +168,13 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
         );\
         CREATE INDEX IF NOT EXISTS semantic_model_index ON semantic_chunks(model_digest,base);")?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    ensure!(version <= 4, "会议搜索索引已升级到更新版本；未继续修改");
+    ensure!(version <= 5, "会议搜索索引已升级到更新版本；未继续修改");
     if version < 2 {
         connection.execute_batch("BEGIN IMMEDIATE")?;
         let locked_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            locked_version <= 4,
+            locked_version <= 5,
             "会议搜索索引已升级到更新版本；未继续修改"
         );
         if locked_version < 2 {
@@ -210,7 +210,7 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
         let locked_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            locked_version <= 4,
+            locked_version <= 5,
             "会议搜索索引已升级到更新版本；未继续修改"
         );
         if locked_version < 3 {
@@ -234,7 +234,7 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
         let locked_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            locked_version <= 4,
+            locked_version <= 5,
             "会议搜索索引已升级到更新版本；未继续修改"
         );
         if locked_version < 4 {
@@ -257,6 +257,42 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
                 connection.execute("UPDATE documents SET stamp=''", [])?;
             }
             connection.execute_batch("PRAGMA user_version=4")?;
+        }
+        connection.execute_batch("COMMIT")?;
+    }
+    if version < 5 {
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let locked_version: i64 =
+            connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(
+            locked_version <= 5,
+            "会议搜索索引已升级到更新版本；未继续修改"
+        );
+        if locked_version < 5 {
+            connection.execute_batch("\
+                ALTER TABLE documents ADD COLUMN live_notes TEXT NOT NULL DEFAULT '';\
+                ALTER TABLE documents ADD COLUMN summary_separated INTEGER NOT NULL DEFAULT 0;\
+                DROP TRIGGER IF EXISTS documents_ai;\
+                DROP TRIGGER IF EXISTS documents_ad;\
+                DROP TRIGGER IF EXISTS documents_au;\
+                DROP TABLE IF EXISTS documents_fts;\
+                CREATE VIRTUAL TABLE documents_fts USING fts5(\
+                  title, transcript, summary, live_notes, notes, content='documents', content_rowid='id', tokenize='trigram'\
+                );\
+                CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN \
+                  INSERT INTO documents_fts(rowid,title,transcript,summary,live_notes,notes) VALUES(new.id,new.title,new.transcript,new.summary,new.live_notes,new.notes);\
+                END;\
+                CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN \
+                  INSERT INTO documents_fts(documents_fts,rowid,title,transcript,summary,live_notes,notes) VALUES('delete',old.id,old.title,old.transcript,old.summary,old.live_notes,old.notes);\
+                END;\
+                CREATE TRIGGER documents_au AFTER UPDATE OF title,transcript,summary,live_notes,notes ON documents BEGIN \
+                  INSERT INTO documents_fts(documents_fts,rowid,title,transcript,summary,live_notes,notes) VALUES('delete',old.id,old.title,old.transcript,old.summary,old.live_notes,old.notes);\
+                  INSERT INTO documents_fts(rowid,title,transcript,summary,live_notes,notes) VALUES(new.id,new.title,new.transcript,new.summary,new.live_notes,new.notes);\
+                END;\
+                INSERT INTO documents_fts(documents_fts) VALUES('rebuild');\
+                UPDATE documents SET stamp='';\
+                UPDATE semantic_chunks SET stamp='';\
+                PRAGMA user_version=5;")?;
         }
         connection.execute_batch("COMMIT")?;
     }
@@ -420,7 +456,7 @@ pub(super) fn fingerprint(base: &Path, title: &str) -> Result<(String, i64)> {
     // are rebuilt even when their source files have not changed.
     // v6 also invalidates cached matches when a path is replaced with a
     // different file having the same size and modification time.
-    let mut stamp = format!("index-v14|{title}");
+    let mut stamp = format!("index-v15|{title}");
     let mut latest = 0u64;
     for ext in [
         "meeting.json",
@@ -521,7 +557,8 @@ pub(super) fn update_index(
                 "索引更新已取消；已完成的批次已保留"
             );
             transaction.execute_batch("SAVEPOINT meeting_index_entry")?;
-            let update = || -> Result<()> {
+            let mut live_warning = None;
+            let mut update = || -> Result<()> {
                 let key = serde_json::to_string(&entry.base)?;
                 if !entry.available {
                     transaction.execute("INSERT INTO documents(base,stamp,title,transcript,summary,notes,speakers,source_kind,available,modified) VALUES(?1,'',?2,'','','','','unknown',0,0) ON CONFLICT(base) DO UPDATE SET available=0,media_available=NULL,stamp=''", params![key, entry.title])?;
@@ -576,7 +613,7 @@ pub(super) fn update_index(
                             .join(" ")
                     })
                     .unwrap_or_default();
-                let mut summary = if let Some(bytes) = source_bytes_cancellable(
+                let summary = if let Some(bytes) = source_bytes_cancellable(
                     &entry.base.with_extension("summary.history.json"),
                     Some(cancelled),
                 )? {
@@ -593,21 +630,6 @@ pub(super) fn update_index(
                     .transpose()?
                     .unwrap_or_default()
                 };
-                if let Some(bytes) = source_bytes_cancellable(
-                    &entry.base.with_extension("summary.live.json"),
-                    Some(cancelled),
-                )? {
-                    let live: opencap_asr::LiveNotes =
-                        serde_json::from_slice(&bytes).context("增量纪要格式错误；保留旧索引")?;
-                    for item in live.items {
-                        if !item.text.trim().is_empty() {
-                            if !summary.is_empty() {
-                                summary.push('\n');
-                            }
-                            summary.push_str(&item.text);
-                        }
-                    }
-                }
                 let notes = source_bytes_cancellable(
                     &entry.base.with_extension("notes.txt"),
                     Some(cancelled),
@@ -647,6 +669,37 @@ pub(super) fn update_index(
                         "逐字稿与会议清单身份不一致；保留旧索引"
                     );
                 }
+                let live_notes = match opencap_asr::LiveNotes::load(&entry.base) {
+                    Ok(Some(notes)) => match manifest.as_ref().zip(transcript.as_ref()) {
+                        Some((manifest, transcript)) => {
+                            match crate::live_notes::verify_saved_notes(notes, transcript, manifest)
+                            {
+                                Ok(notes) => notes
+                                    .items
+                                    .into_iter()
+                                    .map(|item| item.text)
+                                    .filter(|text| !text.trim().is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                Err(error) => {
+                                    live_warning = Some(format!(
+                                        "实时纪要未通过身份或来源校验，未索引：{error:#}"
+                                    ));
+                                    String::new()
+                                }
+                            }
+                        }
+                        None => {
+                            live_warning = Some("实时纪要缺少会议清单或逐字稿，未索引。".into());
+                            String::new()
+                        }
+                    },
+                    Ok(None) => String::new(),
+                    Err(error) => {
+                        live_warning = Some(format!("实时纪要无法读取，未索引：{error:#}"));
+                        String::new()
+                    }
+                };
                 let meeting_id = manifest.as_ref().map(|m| m.meeting_id.as_str());
                 let recording_report = source_bytes_cancellable(
                     &entry.base.with_extension("recording.json"),
@@ -755,7 +808,7 @@ pub(super) fn update_index(
                     fingerprint(&entry.base, &entry.title)?.0 == stamp,
                     "索引读取期间会议文件发生变化；保留旧索引并在下次刷新重试"
                 );
-                transaction.execute("INSERT INTO documents(base,meeting_id,stamp,title,transcript,summary,notes,speakers,source_kind,duration_ms,complete,available,modified,tags,media_available,recording_started_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15) ON CONFLICT(base) DO UPDATE SET meeting_id=excluded.meeting_id,stamp=excluded.stamp,title=excluded.title,transcript=excluded.transcript,summary=excluded.summary,notes=excluded.notes,speakers=excluded.speakers,source_kind=excluded.source_kind,duration_ms=excluded.duration_ms,complete=excluded.complete,available=1,modified=excluded.modified,tags=excluded.tags,media_available=excluded.media_available,recording_started_ms=excluded.recording_started_ms", params![key, meeting_id, stamp, entry.title, words, summary, notes, speakers, source_kind, duration, complete, modified, tags, entry.media_available.map(i64::from), recording_started_ms])?;
+                transaction.execute("INSERT INTO documents(base,meeting_id,stamp,title,transcript,summary,notes,speakers,source_kind,duration_ms,complete,available,modified,tags,media_available,recording_started_ms,live_notes,summary_separated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?16,1) ON CONFLICT(base) DO UPDATE SET meeting_id=excluded.meeting_id,stamp=excluded.stamp,title=excluded.title,transcript=excluded.transcript,summary=excluded.summary,notes=excluded.notes,speakers=excluded.speakers,source_kind=excluded.source_kind,duration_ms=excluded.duration_ms,complete=excluded.complete,available=1,modified=excluded.modified,tags=excluded.tags,media_available=excluded.media_available,recording_started_ms=excluded.recording_started_ms,live_notes=excluded.live_notes,summary_separated=1", params![key, meeting_id, stamp, entry.title, words, summary, notes, speakers, source_kind, duration, complete, modified, tags, entry.media_available.map(i64::from), recording_started_ms, live_notes])?;
                 Ok(())
             };
             if let Err(error) = update() {
@@ -768,6 +821,9 @@ pub(super) fn update_index(
                 warnings.push(format!("{}：{error:#}", entry.base.display()));
             } else {
                 transaction.execute_batch("RELEASE meeting_index_entry")?;
+                if let Some(warning) = live_warning {
+                    warnings.push(format!("{}：{warning}", entry.base.display()));
+                }
             }
         }
         ensure!(
@@ -824,7 +880,7 @@ pub(super) fn search(
     };
     let filter_sql = filter_sql(filters);
     let predicate = format!(
-        "(?1='' OR instr(lower(d.title),lower(?1))>0 OR instr(lower(d.transcript),lower(?1))>0 OR instr(lower(d.summary),lower(?1))>0 OR instr(lower(d.notes),lower(?1))>0) AND {filter_sql}"
+        "(?1='' OR instr(lower(d.title),lower(?1))>0 OR instr(lower(d.transcript),lower(?1))>0 OR instr(lower(d.summary),lower(?1))>0 OR instr(lower(d.live_notes),lower(?1))>0 OR instr(lower(d.notes),lower(?1))>0) AND {filter_sql}"
     );
     let count_sql = format!("SELECT count(*) FROM documents d WHERE {prefilter}{predicate}");
     let total: i64 = connection.query_row(
@@ -844,7 +900,7 @@ pub(super) fn search(
         |row| row.get(0),
     )?;
     let sql = format!(
-        "SELECT d.base, CASE WHEN ?1='' THEN '筛选' WHEN instr(lower(d.title),lower(?1))>0 THEN '标题' WHEN instr(lower(d.transcript),lower(?1))>0 THEN '逐字稿' WHEN instr(lower(d.summary),lower(?1))>0 THEN '纪要' ELSE '笔记' END, CASE WHEN ?1='' THEN d.title WHEN instr(lower(d.title),lower(?1))>0 THEN substr(d.title,max(1,instr(lower(d.title),lower(?1))-24),120) WHEN instr(lower(d.transcript),lower(?1))>0 THEN substr(d.transcript,max(1,instr(lower(d.transcript),lower(?1))-24),120) WHEN instr(lower(d.summary),lower(?1))>0 THEN substr(d.summary,max(1,instr(lower(d.summary),lower(?1))-24),120) ELSE substr(d.notes,max(1,instr(lower(d.notes),lower(?1))-24),120) END, d.stamp, d.title, d.available FROM documents d WHERE {prefilter}{predicate} ORDER BY d.modified DESC,d.id DESC LIMIT ?11 OFFSET ?12"
+        "SELECT d.base, CASE WHEN ?1='' THEN '筛选' WHEN instr(lower(d.title),lower(?1))>0 THEN '标题' WHEN instr(lower(d.transcript),lower(?1))>0 THEN '逐字稿' WHEN instr(lower(d.summary),lower(?1))>0 AND d.summary_separated=0 THEN '旧版纪要（待刷新）' WHEN instr(lower(d.summary),lower(?1))>0 THEN '纪要' WHEN instr(lower(d.live_notes),lower(?1))>0 THEN '实时纪要' ELSE '笔记' END, CASE WHEN ?1='' THEN d.title WHEN instr(lower(d.title),lower(?1))>0 THEN substr(d.title,max(1,instr(lower(d.title),lower(?1))-24),120) WHEN instr(lower(d.transcript),lower(?1))>0 THEN substr(d.transcript,max(1,instr(lower(d.transcript),lower(?1))-24),120) WHEN instr(lower(d.summary),lower(?1))>0 THEN substr(d.summary,max(1,instr(lower(d.summary),lower(?1))-24),120) WHEN instr(lower(d.live_notes),lower(?1))>0 THEN substr(d.live_notes,max(1,instr(lower(d.live_notes),lower(?1))-24),120) ELSE substr(d.notes,max(1,instr(lower(d.notes),lower(?1))-24),120) END, d.stamp, d.title, d.available FROM documents d WHERE {prefilter}{predicate} ORDER BY d.modified DESC,d.id DESC LIMIT ?11 OFFSET ?12"
     );
     let offset = page.saturating_mul(per_page).min(i64::MAX as usize) as i64;
     let mut statement = connection.prepare(&sql)?;
@@ -975,6 +1031,107 @@ mod tests {
         let warnings = update_index(&db, &entries, &cancelled).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         db
+    }
+
+    #[test]
+    fn live_minutes_have_their_own_search_target_and_mismatches_clear_only_live_text() {
+        let root = crate::live_notes::saved_notes_tests::temp_root("search");
+        let base = crate::live_notes::saved_notes_tests::write_meeting(&root, "实时发布独有内容");
+        std::fs::write(base.with_extension("summary.md"), "正式纪要独有议题").unwrap();
+        let entries = vec![IndexEntry {
+            base: base.clone(),
+            title: "Meeting".into(),
+            available: true,
+            media_available: None,
+        }];
+        let db = index_meetings(&root, entries.clone());
+        for query in ["发布", "实时发布独有"] {
+            let result = search(&db, query, &SearchFilters::default(), 0, 25).unwrap();
+            assert_eq!(result.total, 1);
+            assert_eq!(result.hits[0].field, "实时纪要");
+            assert!(result.hits[0].excerpt.contains(query));
+            assert!(!result.hits[0].stale);
+        }
+        let formal = search(&db, "正式纪要独有", &SearchFilters::default(), 0, 25).unwrap();
+        assert_eq!(formal.hits[0].field, "纪要");
+        let path = base.with_extension("summary.live.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["run_id"] = "other-run".into();
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let warnings = update_index(&db, &entries, &AtomicBool::new(false)).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("未索引"));
+        assert_eq!(
+            search(&db, "实时发布独有", &SearchFilters::default(), 0, 25)
+                .unwrap()
+                .total,
+            0
+        );
+        let formal = search(&db, "正式纪要独有", &SearchFilters::default(), 0, 25).unwrap();
+        assert_eq!(formal.hits[0].field, "纪要");
+        assert_eq!(
+            std::fs::read_to_string(base.with_extension("summary.md")).unwrap(),
+            "正式纪要独有议题"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn version_four_index_is_migrated_and_rebuilt_with_separate_live_text() {
+        let root = crate::live_notes::saved_notes_tests::temp_root("index-migration");
+        let base = crate::live_notes::saved_notes_tests::write_meeting(&root, "迁移后的实时内容");
+        std::fs::write(base.with_extension("summary.md"), "迁移后的正式正文").unwrap();
+        let db = root.join("old.sqlite3");
+        let connection = Connection::open(&db).unwrap();
+        connection.execute_batch("\
+            CREATE TABLE documents (id INTEGER PRIMARY KEY,base TEXT UNIQUE NOT NULL,meeting_id TEXT,stamp TEXT NOT NULL,title TEXT NOT NULL,transcript TEXT NOT NULL,summary TEXT NOT NULL,notes TEXT NOT NULL,speakers TEXT NOT NULL,source_kind TEXT NOT NULL,duration_ms INTEGER,complete INTEGER,available INTEGER NOT NULL,modified INTEGER NOT NULL,tags TEXT NOT NULL DEFAULT '[]',media_available INTEGER,recording_started_ms INTEGER);\
+            CREATE VIRTUAL TABLE documents_fts USING fts5(title,transcript,summary,notes,content='documents',content_rowid='id',tokenize='trigram');\
+            PRAGMA user_version=4;").unwrap();
+        let key = serde_json::to_string(&base).unwrap();
+        connection.execute("INSERT INTO documents(base,stamp,title,transcript,summary,notes,speakers,source_kind,available,modified) VALUES(?1,'old','Meeting','','原来混在一起的正文','','','legacy',1,1)", [&key]).unwrap();
+        drop(connection);
+        let upgraded = connect(&db).unwrap();
+        let version: i64 = upgraded
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let stamp: String = upgraded
+            .query_row("SELECT stamp FROM documents WHERE base=?1", [&key], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 5);
+        assert!(stamp.is_empty());
+        drop(upgraded);
+        let legacy = search(&db, "混在一起", &SearchFilters::default(), 0, 10).unwrap();
+        assert_eq!(legacy.hits[0].field, "旧版纪要（待刷新）");
+        assert!(legacy.hits[0].stale);
+        let entries = vec![IndexEntry {
+            base: base.clone(),
+            title: "Meeting".into(),
+            available: true,
+            media_available: None,
+        }];
+        assert!(
+            update_index(&db, &entries, &AtomicBool::new(false))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            search(&db, "实时内容", &SearchFilters::default(), 0, 10)
+                .unwrap()
+                .hits[0]
+                .field,
+            "实时纪要"
+        );
+        assert_eq!(
+            search(&db, "正式正文", &SearchFilters::default(), 0, 10)
+                .unwrap()
+                .hits[0]
+                .field,
+            "纪要"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
