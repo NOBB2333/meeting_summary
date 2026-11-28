@@ -9,6 +9,88 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(windows)]
+fn available_memory() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        values: [u64; 7],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: std::mem::size_of::<MemoryStatus>() as u32,
+        load: 0,
+        values: [0; 7],
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.values[1])
+}
+#[cfg(not(windows))]
+fn available_memory() -> Option<u64> {
+    // Linux reports memory available without swapping. Other platforms retain
+    // fallible allocation and the native sample-count bound.
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("MemAvailable:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+}
+
+fn sample_budget(available: Option<u64>) -> usize {
+    // Leave headroom for the model, clustering and other applications. The
+    // native API accepts an i32 sample count, regardless of host pointer size.
+    available
+        .map(|bytes| bytes.saturating_sub(512 * 1024 * 1024) / 3 / 4)
+        .unwrap_or(i32::MAX as u64)
+        .min(i32::MAX as u64) as usize
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn long_meetings_are_bounded_by_resources_instead_of_two_hours() {
+        let budget = sample_budget(Some(8 * 1024 * 1024 * 1024));
+        assert!(budget > 16000 * (2 * 3600 + 4 * 60));
+        assert!(budget <= i32::MAX as usize);
+        assert_eq!(sample_budget(None), i32::MAX as usize);
+        assert_eq!(sample_budget(Some(128 * 1024 * 1024)), 0);
+    }
+    #[test]
+    fn insufficient_memory_does_not_change_the_audio_buffer() {
+        let mut samples = vec![0.25; 10];
+        assert!(reserve_samples(&mut samples, 100, 20).is_err());
+        assert_eq!(samples, vec![0.25; 10]);
+        reserve_samples(&mut samples, 20, 40).unwrap();
+        assert!(samples.capacity() >= 20 && samples.capacity() <= 40);
+        assert_eq!(samples.len(), 10);
+    }
+}
+
+fn reserve_samples(samples: &mut Vec<f32>, end: usize, budget: usize) -> Result<()> {
+    anyhow::ensure!(
+        end <= budget,
+        "整场说话人分析内存不足或超过模型容量（需要至少 {:.0} MB 音频缓冲）；请释放内存后重试，已有稿件保留",
+        end as f64 * 4. / 1048576.
+    );
+    if end > samples.capacity() {
+        let capacity = end.max(samples.capacity().saturating_mul(2)).min(budget);
+        samples
+            .try_reserve_exact(capacity - samples.len())
+            .context("无法分配说话人分析音频内存；请释放内存后重试")?;
+    }
+    Ok(())
+}
 /// Optional, post-record CPU pass. Speaker labels are local to one meeting.
 pub fn distinguish_speakers(
     transcript: Transcript,
@@ -117,7 +199,18 @@ fn distinguish_speakers_inner(
 ) -> Result<Transcript> {
     let _meeting_activity = opencap_core::managed_meeting_activity(output)?;
     let began = Instant::now();
-    anyhow::ensure!(transcript.is_complete(), "请先完整完成转录");
+    // Speaker diarization runs on the original media, not on ASR text. A
+    // stopped partial transcript can therefore receive speaker labels without
+    // treating its gaps or tentative sentences as confirmed. A running
+    // checkpoint may still have another writer and must be reopened once it
+    // has settled.
+    anyhow::ensure!(
+        transcript
+            .run
+            .as_ref()
+            .is_none_or(|run| run.state != "running"),
+        "识别检查点仍标记为运行中；请确认识别已结束并重新打开逐字稿"
+    );
     anyhow::ensure!(num_speakers <= 20, "人数应为 0（自动）或 1–20");
     anyhow::ensure!(
         threshold.is_finite() && (0.1..=1.0).contains(&threshold),
@@ -162,12 +255,15 @@ fn distinguish_speakers_inner(
     config.clustering.threshold = threshold;
     let diarizer = OfflineSpeakerDiarization::create(&config).context("说话人模型加载失败")?;
     anyhow::ensure!(diarizer.sample_rate() == 16000, "说话人模型采样率不匹配");
-    status("读取原音频；最长支持 2 小时，长会议会增加内存使用…".into());
+    status("正在读取原音频并检查整场分析所需内存…".into());
     let mut samples = Vec::<f32>::new();
+    let budget = sample_budget(available_memory());
+    let mut memory_checked = false;
+    let mut progress_at = Instant::now();
     let mut gap_count = 0u64;
     let mut gap_samples = 0u64;
     let mut gaps = Vec::<(u64, u64)>::new();
-    let decoded = decode_file_with_expected_stream(source, expected_stream, |packet, _| {
+    let decoded = decode_file_with_expected_stream(source, expected_stream, |packet, duration| {
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "已取消");
         anyhow::ensure!(
             packet.sample_rate == 16000 && packet.channels == 1,
@@ -185,10 +281,30 @@ fn distinguish_speakers_inner(
         let end = offset
             .checked_add(packet.samples.len())
             .context("媒体时长溢出")?;
-        anyhow::ensure!(
-            end <= 16000 * 7200,
-            "当前说话人分析支持最长 2 小时，请分段导入"
-        );
+        if !memory_checked {
+            if let Some(duration) = duration.filter(|seconds| seconds.is_finite() && *seconds > 0.)
+            {
+                let estimate = (duration * 16000.).ceil() as usize;
+                reserve_samples(&mut samples, estimate.max(end), budget)?;
+                status(format!(
+                    "正在读取音频 · {:.1} 分钟 · 音频缓冲约 {:.0} MB",
+                    duration / 60.,
+                    estimate as f64 * 4. / 1048576.
+                ));
+            }
+            memory_checked = true;
+        }
+        reserve_samples(&mut samples, end, budget)?;
+        if progress_at.elapsed().as_secs() >= 1 {
+            status(format!(
+                "正在读取音频 · 已读取 {:.1} 分钟{}",
+                end as f64 / 16000. / 60.,
+                duration
+                    .map(|d| format!(" / {:.1} 分钟", d / 60.))
+                    .unwrap_or_default()
+            ));
+            progress_at = Instant::now();
+        }
         if offset > samples.len() {
             gap_count = gap_count.saturating_add(1);
             gap_samples = gap_samples.saturating_add((offset - samples.len()) as u64);
@@ -212,11 +328,12 @@ fn distinguish_speakers_inner(
         "本机 CPU 正在区分说话人 · {threads} 线程 · 音频 {:.1} 分钟；当前模型不提供总进度",
         samples.len() as f64 / 16000. / 60.
     ));
-    let result = diarizer.process(&samples).context("说话人分析失败")?;
+    let result = diarizer.process(&samples);
     anyhow::ensure!(
         !cancelled.load(Ordering::Relaxed),
         "已取消；原转录与纪要保留"
     );
+    let result = result.context("说话人分析失败；请检查音轨和可用内存后重试")?;
     let mut labels = HashMap::new();
     let mut new_turns: Vec<SpeakerTurn> = result
         .sort_by_start_time()
@@ -313,11 +430,15 @@ fn distinguish_speakers_inner(
             "gap_samples": gap_samples,
             "gap_sample_ranges": gaps,
             "gap_ranges_truncated": gap_count > 1024,
+            "transcript_complete_at_analysis": transcript.is_complete(),
+            "transcript_gap_count": transcript.gaps.len(),
+            "transcript_unconfirmed_segments": transcript.segments.iter().filter(|s| !s.is_confirmed()).count(),
             "scope": "file hash before and after decoding; not a continuously locked source"
         }),
     );
     anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "已取消；已有结果保留");
     transcript.speaker_analysis_seconds = Some(began.elapsed().as_secs_f64());
+    status("正在保存说话人结果及同步逐字稿文件…".into());
     if let Some(expected) = expected_sha256 {
         if let Err(error) = transcript.sync_outputs_guarded(output, expected) {
             transcript.primary_save_pending = true;
@@ -487,6 +608,49 @@ fn preserve_and_map_speakers(transcript: &mut Transcript, new_turns: &mut [Speak
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_results_can_reach_media_validation_but_running_checkpoints_cannot() {
+        let run: crate::TranscriptionRun = serde_json::from_value(serde_json::json!({
+            "run_id":"test", "started_unix_ms":0, "application_version":"test", "backend":"test",
+            "runtime_version":"test", "model_id":"test", "provider":"cpu", "threads":1,
+            "requested_language":"zh", "requested_hotwords":"", "punctuation_requested":false,
+            "punctuation_effective":"off", "revision_scheduled":false,
+            "input_kind":"recording", "state":"partial"
+        }))
+        .unwrap();
+        let mut transcript = Transcript {
+            run: Some(run),
+            ..Default::default()
+        };
+        let root = std::env::temp_dir();
+        let output = root.join("opencap-partial-speaker-validation");
+        let cancel = AtomicBool::new(false);
+        let partial_error = distinguish_speakers_with_threads(
+            transcript.clone(),
+            &root,
+            &output,
+            0,
+            0.9,
+            1,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{partial_error:#}").contains("没有原媒体路径"));
+        transcript.run.as_mut().unwrap().state = "running".into();
+        let running_error = distinguish_speakers_with_threads(
+            transcript,
+            &root,
+            &output,
+            0,
+            0.9,
+            1,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{running_error:#}").contains("运行中"));
+    }
     #[test]
     fn legacy_null_source_evidence_is_unknown_not_invalid() {
         let mut run: crate::TranscriptionRun = serde_json::from_value(serde_json::json!({

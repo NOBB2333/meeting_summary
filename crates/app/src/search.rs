@@ -333,6 +333,28 @@ pub(super) fn relocate_index(path: &Path, moved: &opencap_core::RenamedMeeting) 
     Ok(())
 }
 
+pub(super) fn forget_meeting(path: &Path, base: &Path, meeting_id: &str) -> Result<()> {
+    let mut connection = connect(path)?;
+    let transaction = connection.transaction()?;
+    let base = serde_json::to_string(base)?;
+    let row: Option<(i64, Option<String>)> = transaction
+        .query_row(
+            "SELECT id,meeting_id FROM documents WHERE base=?1",
+            [&base],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, recorded_id)) = row {
+        ensure!(
+            recorded_id.as_deref().is_none_or(|id| id == meeting_id),
+            "搜索索引已属于其他会议，未删除"
+        );
+        transaction.execute("DELETE FROM documents WHERE id=?1", [id])?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(super) fn source_bytes_cancellable(
     path: &Path,
     cancelled: Option<&std::sync::atomic::AtomicBool>,

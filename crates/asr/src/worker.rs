@@ -291,11 +291,40 @@ fn attach_run_identity(
                     .as_ref()
                     .is_some_and(|path| folder.join(&asset.path) == *path)
         });
-        let managed = managed_matches.next();
+        let mut managed = managed_matches.next();
         anyhow::ensure!(
             managed_matches.next().is_none(),
             "媒体路径对应多个受管理资产，无法确定身份"
         );
+        // Live audio-first recordings can acquire a video stream between the
+        // UI updating the output path and this worker taking a checkpoint.
+        // Both names refer to the same recording asset, whose ID is preserved
+        // when the manifest changes from M4A to MP4. Never turn the stale
+        // in-meeting filename into an external asset during that transition.
+        if managed.is_none() && run.input_kind == "recording" {
+            let alternate = if normalized_source.as_deref()
+                == Some(base.with_extension("m4a").as_path())
+            {
+                Some(base.with_extension("mp4"))
+            } else if normalized_source.as_deref() == Some(base.with_extension("mp4").as_path()) {
+                Some(base.with_extension("m4a"))
+            } else {
+                None
+            };
+            let mut alternatives = manifest.assets.iter().filter(|asset| {
+                asset.ownership == AssetOwnership::Managed
+                    && matches!(asset.role.as_str(), "recording_audio" | "recording_video")
+                    && alternate
+                        .as_ref()
+                        .is_some_and(|path| folder.join(&asset.path) == *path)
+            });
+            managed = alternatives.next();
+            anyhow::ensure!(
+                alternatives.next().is_none(),
+                "录制资产不唯一，无法确定身份"
+            );
+            anyhow::ensure!(managed.is_some(), "录制资产暂不可用，无法登记转录身份");
+        }
         input_asset_id = if let Some(asset) = managed {
             anyhow::ensure!(
                 opencap_core::is_input_media_asset(asset)
@@ -1603,7 +1632,7 @@ impl AsrSession {
                                 {
                                     let base = worker_output.lock().unwrap().clone();
                                     if let Some(base) = base {
-                                        if transcript.source.is_none() {
+                                        if live_input || transcript.source.is_none() {
                                             transcript.source = Some(base.clone());
                                         }
                                         if let Err(error) =
@@ -1844,7 +1873,7 @@ impl AsrSession {
                         }
                         let base = worker_output.lock().unwrap().clone();
                         if let Some(base) = base {
-                            if transcript.source.is_none() {
+                            if live_input || transcript.source.is_none() {
                                 transcript.source = Some(base.clone());
                             }
                             let identity_error =
@@ -2012,6 +2041,148 @@ mod hotword_tests {
         let (accepted, skipped) = supported_hotwords("会议,录屏；转写 OpenCap", &vocabulary);
         assert_eq!(accepted, vec!["会议", "转写"]);
         assert_eq!(skipped, 2);
+    }
+}
+
+#[cfg(test)]
+mod recording_identity_tests {
+    use super::*;
+    use opencap_core::{
+        AssetOwnership, create_meeting_base, meeting_manifest, promote_recording_audio_to_video,
+        register_meeting_asset,
+    };
+
+    #[test]
+    fn live_audio_to_video_checkpoint_keeps_one_managed_recording_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "opencap-asr-identity-{}",
+            opencap_core::new_stable_id()
+        ));
+        let base = create_meeting_base(&root, "identity").unwrap();
+        let audio = base.with_extension("m4a");
+        let id = register_meeting_asset(
+            &base,
+            "recording_audio",
+            AssetOwnership::Managed,
+            std::path::Path::new(audio.file_name().unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        let meeting_id = meeting_manifest(&base).unwrap().unwrap().meeting_id;
+        promote_recording_audio_to_video(&base, &meeting_id).unwrap();
+        let run: TranscriptionRun = serde_json::from_value(serde_json::json!({
+            "run_id": opencap_core::new_stable_id(), "started_unix_ms": 0,
+            "application_version": "test", "backend": "test", "runtime_version": "test",
+            "model_id": "test", "provider": "cpu", "threads": 1,
+            "requested_language": "auto", "requested_hotwords": "",
+            "punctuation_requested": false, "punctuation_effective": "off",
+            "revision_scheduled": false, "input_kind": "recording", "state": "running"
+        }))
+        .unwrap();
+        let mut transcript = Transcript {
+            source: Some(audio.clone()),
+            run: Some(run),
+            ..Default::default()
+        };
+        attach_run_identity(&mut transcript, &audio, false).unwrap();
+        assert_eq!(
+            transcript.run.as_ref().unwrap().input_asset_id.as_deref(),
+            Some(id.as_str())
+        );
+        let manifest = meeting_manifest(&base).unwrap().unwrap();
+        assert!(
+            !manifest
+                .assets
+                .iter()
+                .any(|asset| asset.ownership == AssetOwnership::External)
+        );
+        assert!(
+            manifest
+                .assets
+                .iter()
+                .any(|asset| asset.asset_id == id && asset.role == "recording_video")
+        );
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// An endpoint can retract its last nonempty hypothesis. Keep that visible as
+/// uncertain instead of leaving an unexplained in-flight sentence behind.
+fn preserve_empty_endpoint(
+    transcript: &mut Transcript,
+    id: u64,
+    events: &Sender<AsrEvent>,
+) -> bool {
+    let Some(mut segment) = transcript
+        .segments
+        .iter()
+        .find(|segment| {
+            segment.id == id
+                && !segment.finalized
+                && !segment.correcting
+                && segment.review.is_none()
+                && !segment.text.trim().is_empty()
+                && segment
+                    .extra
+                    .get("terminal_unconfirmed")
+                    .and_then(|v| v.as_bool())
+                    != Some(true)
+        })
+        .cloned()
+    else {
+        return false;
+    };
+    segment.revision = segment.revision.saturating_add(1);
+    segment
+        .extra
+        .insert("terminal_unconfirmed".into(), true.into());
+    segment.extra.insert(
+        "terminal_unconfirmed_reason".into(),
+        "empty_endpoint".into(),
+    );
+    if transcript.apply(segment.clone()) {
+        let _ = events.send(AsrEvent::Segment(segment));
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod empty_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn retracted_final_keeps_the_hypothesis_explicitly_unconfirmed() {
+        let mut transcript = Transcript::default();
+        transcript.apply(Segment {
+            id: 7,
+            revision: 3,
+            start_ms: 100,
+            end_ms: 500,
+            text: "临时识别文字".into(),
+            finalized: false,
+            correcting: false,
+            review: None,
+            extra: Default::default(),
+        });
+        let (tx, rx) = crossbeam_channel::unbounded();
+        assert!(preserve_empty_endpoint(&mut transcript, 7, &tx));
+        let segment = &transcript.segments[0];
+        assert_eq!(segment.text, "临时识别文字");
+        assert_eq!(segment.revision, 4);
+        assert!(!segment.is_confirmed());
+        assert_eq!(segment.extra["terminal_unconfirmed"], true);
+        assert_eq!(
+            segment.extra["terminal_unconfirmed_reason"],
+            "empty_endpoint"
+        );
+        assert!(matches!(rx.try_recv(), Ok(AsrEvent::Segment(updated)) if updated == *segment));
+        assert!(!preserve_empty_endpoint(&mut transcript, 7, &tx));
+        assert_eq!(transcript.mark_terminal_unconfirmed(), 1);
+        assert_eq!(transcript.segments[0].revision, 4);
+        assert!(!transcript.is_complete());
     }
 }
 
@@ -2230,6 +2401,9 @@ impl Engine {
                     .get_result(stream)
                     .context("流式识别没有返回结果")?;
                 let text = result.text.trim().to_owned();
+                if final_now && text.is_empty() && preserve_empty_endpoint(t, *id, tx) {
+                    *committed = true;
+                }
                 if !text.is_empty() && (text != *previous || final_now) {
                     *revision += 1;
                     let base = origin.unwrap_or(0)

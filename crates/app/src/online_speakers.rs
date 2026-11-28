@@ -530,6 +530,21 @@ impl Controller {
                     .is_some_and(|id| transcript.run.as_ref().is_some_and(|run| run.run_id == id))
             })
     }
+
+    /// A run can have both an online checkpoint and a later independent
+    /// analysis. Only offer online edits for turns owned by this session.
+    pub fn owns_transcript_turns(&self, base: Option<&PathBuf>, transcript: &Transcript) -> bool {
+        self.applies_to(base, transcript)
+            && !transcript.speaker_turns.is_empty()
+            && self.registry.as_ref().is_some_and(|registry| {
+                transcript.speaker_turns.iter().all(|turn| {
+                    turn.extra
+                        .get("online_session_id")
+                        .and_then(|value| value.as_str())
+                        == Some(registry.session_id.as_str())
+                })
+            })
+    }
     pub fn apply(&self, transcript: &mut Transcript) -> anyhow::Result<()> {
         if self.independent_file {
             anyhow::ensure!(
@@ -1289,5 +1304,54 @@ impl Recorder {
         self.online_speaker_status = controller.status.clone();
         self.online_speakers = Some(controller);
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Controller;
+    use opencap_asr::{OnlineSpeakerRegistry, SpeakerTurn, Transcript};
+    use std::path::PathBuf;
+
+    #[test]
+    fn online_edits_only_own_turns_from_the_same_session() {
+        let base = PathBuf::from("meeting");
+        let registry = OnlineSpeakerRegistry::new(4, Some("run-1".into())).unwrap();
+        let session_id = registry.session_id.clone();
+        let controller = Controller::restore(base.clone(), registry);
+        let run = serde_json::from_value(serde_json::json!({
+            "run_id":"run-1", "started_unix_ms":1, "application_version":"test",
+            "backend":"fixture", "runtime_version":"test", "model_id":"test", "provider":"cpu",
+            "threads":1, "requested_language":"zh", "requested_hotwords":"", "punctuation_requested":false,
+            "punctuation_effective":"off", "revision_scheduled":false, "input_kind":"recording",
+            "state":"completed"
+        })).unwrap();
+        let mut transcript = Transcript {
+            run: Some(run),
+            speaker_turns: vec![SpeakerTurn {
+                start_ms: 0,
+                end_ms: 1000,
+                speaker: 1,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        };
+
+        // A completed offline analysis can share the run and numeric ID, but
+        // must be named and saved through the offline transcript path.
+        assert!(controller.applies_to(Some(&base), &transcript));
+        assert!(!controller.owns_transcript_turns(Some(&base), &transcript));
+        transcript.speaker_turns[0]
+            .extra
+            .insert("online_session_id".into(), session_id.into());
+        assert!(controller.owns_transcript_turns(Some(&base), &transcript));
+        assert!(!controller.owns_transcript_turns(Some(&PathBuf::from("other")), &transcript));
+        transcript.speaker_turns.push(SpeakerTurn {
+            start_ms: 1000,
+            end_ms: 2000,
+            speaker: 2,
+            extra: Default::default(),
+        });
+        assert!(!controller.owns_transcript_turns(Some(&base), &transcript));
     }
 }

@@ -4,6 +4,7 @@ mod ai;
 mod ai_chat;
 #[cfg(feature = "ui-smoke")]
 mod design_check;
+mod floating_controls;
 mod live_notes;
 #[cfg(feature = "online-speaker")]
 mod online_speakers;
@@ -32,7 +33,7 @@ use gpui::component::{
 };
 use gpui::{prelude::*, *};
 use opencap_core::*;
-use opencap_media::{AudioSubscription, RecordingCommand, RecordingSession};
+use opencap_media::{AudioSubscription, RecordingCommand, RecordingSession, VideoSourceEvent};
 use opencap_platform::{DesktopControls, ShellEvent};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
@@ -65,12 +66,21 @@ struct Recorder {
     controls: Option<DesktopControls>,
     hotkey_focus: FocusHandle,
     hotkey_capture: Option<settings::HotkeyCapture>,
+    hotkey_candidate: Option<String>,
+    hotkey_main_released: bool,
+    system_gain_slider: Entity<gpui::component::slider::SliderState>,
     hwnd: isize,
+    main_window: AnyWindowHandle,
     window_icon_recording: bool,
     floating: Option<WindowHandle<gpui::base::Root>>,
     floating_hwnd: isize,
     mode: usize,
+    picker_mode: Option<usize>,
+    video_switch_pending: Option<(u64, Option<CaptureTarget>)>,
+    video_switch_serial: u64,
     selecting: Option<opencap_platform::RegionSelection>,
+    region_monitor: Option<usize>,
+    region_start_pending: bool,
     message: String,
     message_expanded: bool,
     settings: bool,
@@ -110,6 +120,7 @@ struct Recorder {
     transcription_tab: bool,
     asr: Option<opencap_asr::AsrSession>,
     asr_live: bool,
+    asr_recording_media: Option<PathBuf>,
     revision_runtime: Option<opencap_asr::RevisionRuntimeState>,
     revision_failure: Option<String>,
     recording_without_live_due_to_task: bool,
@@ -144,6 +155,7 @@ struct Recorder {
     transcript_new_document: bool,
     task_display_second: u64,
     preparing_model: Option<crossbeam_channel::Receiver<transcription::PrepareEvent>>,
+    enable_streaming_after_prepare: bool,
     prepare_cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Source, original meeting, run ID and exact visible transcript at scheduling.
     pending_backfill: Option<(PathBuf, PathBuf, String, Vec<u8>)>,
@@ -195,6 +207,8 @@ struct Recorder {
     player_selection_run: Option<Option<String>>,
     #[cfg(feature = "internal-player")]
     player_slider: Entity<gpui::component::slider::SliderState>,
+    #[cfg(feature = "internal-player")]
+    player_volume_slider: Entity<gpui::component::slider::SliderState>,
     #[cfg(feature = "internal-player")]
     player_drag_preview: Option<u64>,
     #[cfg(feature = "internal-player")]
@@ -264,12 +278,23 @@ struct Recorder {
     rename_files: bool,
     rename_migration: Option<bool>,
     rename_job: Option<workspace::EntityRename>,
+    recycle_confirm: Option<(PathBuf, String)>,
     relink_busy: bool,
     relink_prompt_generation: u64,
     relink_cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rename_input: Entity<InputState>,
     meeting_title: String,
     speaker_panel_open: bool,
+    #[cfg(feature = "ui-smoke")]
+    speaker_toggle_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "ui-smoke")]
+    speaker_panel_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "ui-smoke")]
+    speaker_analyze_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "ui-smoke")]
+    partial_review_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "ui-smoke")]
+    partial_retranscribe_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     transcript_media_tab: bool,
     transcript_tools_open: bool,
     transcript_history_page: usize,
@@ -351,11 +376,9 @@ impl Recorder {
         if matches!(config.target, CaptureTarget::Window(_)) {
             config.target = CaptureTarget::Window(0);
         }
-        // A region from a previous session should not unexpectedly bring up a
-        // selection window when the global record shortcut is pressed.
-        if let CaptureTarget::Region { monitor, .. } = config.target {
-            config.target = CaptureTarget::Monitor(monitor);
-        }
+        // Keep an explicitly selected region across launches. The record action
+        // can use it directly; an invalid monitor/rectangle reports an error
+        // instead of silently switching the shortcut to full-screen capture.
         #[cfg(feature = "ui-smoke")]
         if let Some(path) = smoke::isolated_dir() {
             config = RecordingConfig {
@@ -453,6 +476,7 @@ impl Recorder {
         let hotkey_focus = cx.focus_handle();
         cx.on_blur(&hotkey_focus, window, |this, _, cx| {
             if this.hotkey_capture.take().is_some() {
+                this.hotkey_candidate = None;
                 this.restore_hotkeys();
                 cx.notify();
             }
@@ -480,6 +504,33 @@ impl Recorder {
         });
         let semantic_model = config.semantic_embedding_model.clone().unwrap_or_default();
         let mut recorder = Self {
+            system_gain_slider: {
+                let slider = cx.new(|_| {
+                    gpui::component::slider::SliderState::new()
+                        .min(100.)
+                        .max(300.)
+                        .step(5.)
+                        .default_value(config.system_audio_gain * 100.)
+                });
+                cx.subscribe(&slider, |this, _, event, cx| {
+                    this.system_gain_event(event, cx)
+                })
+                .detach();
+                slider
+            },
+            #[cfg(feature = "internal-player")]
+            player_volume_slider: {
+                let slider = cx.new(|_| {
+                    gpui::component::slider::SliderState::new()
+                        .step(1.)
+                        .default_value(config.playback_volume * 100.)
+                });
+                cx.subscribe(&slider, |this, _, event, cx| {
+                    this.player_volume_event(event, cx)
+                })
+                .detach();
+                slider
+            },
             config,
             targets,
             devices,
@@ -488,12 +539,20 @@ impl Recorder {
             controls,
             hotkey_focus,
             hotkey_capture: None,
+            hotkey_candidate: None,
+            hotkey_main_released: false,
             hwnd,
+            main_window: Window::window_handle(window),
             window_icon_recording: false,
             floating: None,
             floating_hwnd: 0,
             mode,
+            picker_mode: None,
+            video_switch_pending: None,
+            video_switch_serial: 0,
             selecting: None,
+            region_monitor: None,
+            region_start_pending: false,
             message,
             message_expanded: false,
             settings: false,
@@ -529,6 +588,7 @@ impl Recorder {
             transcription_tab: false,
             asr: None,
             asr_live: false,
+            asr_recording_media: None,
             revision_runtime: None,
             revision_failure: None,
             recording_without_live_due_to_task: false,
@@ -629,6 +689,7 @@ impl Recorder {
             transcript_new_document: true,
             task_display_second: 0,
             preparing_model: None,
+            enable_streaming_after_prepare: false,
             prepare_cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_backfill: None,
             backfill_checking: false,
@@ -782,12 +843,23 @@ impl Recorder {
             rename_files: false,
             rename_migration: None,
             rename_job: None,
+            recycle_confirm: None,
             relink_busy: false,
             relink_prompt_generation: 0,
             relink_cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("会议名称")),
             meeting_title: String::new(),
             speaker_panel_open: false,
+            #[cfg(feature = "ui-smoke")]
+            speaker_toggle_bounds: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "ui-smoke")]
+            speaker_panel_bounds: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "ui-smoke")]
+            speaker_analyze_bounds: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "ui-smoke")]
+            partial_review_bounds: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "ui-smoke")]
+            partial_retranscribe_bounds: Rc::new(std::cell::Cell::new(None)),
             transcript_media_tab: false,
             transcript_tools_open: false,
             transcript_history_page: 0,
@@ -817,6 +889,94 @@ impl Recorder {
     fn active(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.finished())
     }
+    fn can_change_capture(&self) -> bool {
+        !self.active()
+            || (matches!(
+                self.stats.state,
+                RecordingState::Recording | RecordingState::Paused
+            ) && self.video_switch_pending.is_none())
+    }
+
+    fn request_video_source(&mut self, target: Option<CaptureTarget>) {
+        if !self.active() || !self.can_change_capture() {
+            self.message = "录制正在启动、停止或切换画面，请稍后重试。".into();
+            return;
+        }
+        self.video_switch_serial = self.video_switch_serial.wrapping_add(1);
+        let id = self.video_switch_serial;
+        let Some(session) = &self.session else {
+            return;
+        };
+        match session.set_video_source(id, target.clone()) {
+            Ok(()) => {
+                self.video_switch_pending = Some((id, target));
+                self.message = if self.stats.state == RecordingState::Paused {
+                    "已选择新画面，恢复录制后切换。"
+                } else {
+                    "正在切换录制画面。"
+                }
+                .into();
+            }
+            Err(error) => self.message = format!("无法请求画面切换：{error:#}"),
+        }
+    }
+
+    fn poll_video_source_events(&mut self) -> bool {
+        let events: Vec<_> = self
+            .session
+            .as_ref()
+            .map(|session| std::iter::from_fn(|| session.take_video_source_event()).collect())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        for event in events {
+            match event {
+                VideoSourceEvent::Applied { request_id, target } => {
+                    if let Some(id) = request_id {
+                        if self
+                            .video_switch_pending
+                            .as_ref()
+                            .is_none_or(|(pending, _)| *pending != id)
+                        {
+                            continue;
+                        }
+                        self.video_switch_pending = None;
+                    }
+                    self.config.audio_only = target.is_none();
+                    self.mode = match &target {
+                        Some(CaptureTarget::Monitor(_)) => 0,
+                        Some(CaptureTarget::Window(_)) => 1,
+                        Some(CaptureTarget::Region { .. }) => 2,
+                        None => 3,
+                    };
+                    if let Some(target) = target {
+                        self.config.target = target;
+                    }
+                    self.region_preview = self.mode == 2;
+                    self.message = if request_id.is_none() {
+                        "画面已断开，当前为黑屏；请检查音频并选择新画面。".into()
+                    } else if self.config.audio_only {
+                        "已切换为仅录音，屏幕采集已停止。".into()
+                    } else {
+                        "录制画面已切换。".into()
+                    };
+                    self.save();
+                }
+                VideoSourceEvent::Failed { request_id, error } => {
+                    if self
+                        .video_switch_pending
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == request_id)
+                    {
+                        self.video_switch_pending = None;
+                        self.message = format!("画面切换未完成：{error}");
+                    }
+                }
+            }
+        }
+        true
+    }
     fn request_recording_stop(&mut self) {
         if self.active() && self.stats.state != RecordingState::Stopping {
             if let Some(session) = &self.session {
@@ -835,6 +995,7 @@ impl Recorder {
         self.persist_notes(cx);
         self.quit_pending = true;
         self.request_recording_stop();
+        self.sync_floating_controls(cx);
         opencap_platform::show_native_window(self.hwnd, true);
         cx.notify();
     }
@@ -857,8 +1018,33 @@ impl Recorder {
             return;
         }
         if self.active() {
+            if matches!(
+                self.stats.state,
+                RecordingState::Starting | RecordingState::Stopping
+            ) {
+                self.message = if self.stats.state == RecordingState::Starting {
+                    "录制正在启动，请稍候。"
+                } else {
+                    "录制正在保存，请稍候。"
+                }
+                .into();
+                cx.notify();
+                return;
+            }
             self.request_recording_stop();
         } else {
+            // A second record action confirms an existing region editor rather
+            // than opening another overlay or silently returning.
+            if self.selecting.is_some() {
+                if matches!(self.config.target, CaptureTarget::Region { .. }) {
+                    self.selecting = None;
+                    self.region_start_pending = false;
+                } else {
+                    self.message = "请先拖出录制区域；Esc 取消。".into();
+                    cx.notify();
+                    return;
+                }
+            }
             #[cfg(feature = "internal-player")]
             if self.player_blocks_recording() {
                 self.message = "请先暂停或关闭内置播放，再开始录制，以免回放声音被录入。".into();
@@ -882,8 +1068,39 @@ impl Recorder {
                     return;
                 }
             }
-            if self.mode == 2 && !matches!(self.config.target, CaptureTarget::Region { .. }) {
+            if !self.config.audio_only
+                && matches!(
+                    self.config.target,
+                    CaptureTarget::Monitor(_) | CaptureTarget::Region { .. }
+                )
+            {
+                // A display index saved before a monitor was disconnected may
+                // no longer exist. Refresh before recording instead of silently
+                // capturing another display or starting work that must fail.
+                match opencap_platform::targets() {
+                    Ok(targets) => self.targets = targets,
+                    Err(error) => {
+                        self.message = format!("无法刷新录制画面：{error:#}");
+                        cx.notify();
+                        return;
+                    }
+                }
+                if !selected_monitor_available(&self.config.target, &self.targets) {
+                    self.close_targets();
+                    self.choosing_target = true;
+                    self.message = "之前选择的显示器已不可用，请重新选择当前显示器。".into();
+                    cx.notify();
+                    return;
+                }
+            }
+            if !self.config.audio_only
+                && self.mode == 2
+                && !matches!(self.config.target, CaptureTarget::Region { .. })
+            {
                 self.pick_region();
+                self.region_start_pending = self.selecting.is_some();
+                self.message = "拖出区域后自动开始录制；Esc 取消。".into();
+                cx.notify();
                 return;
             }
             if self.mode == 1
@@ -905,6 +1122,9 @@ impl Recorder {
                 self.word_timing_status = "开始录制，正在停止词时间任务；录制不会等待。".into();
             }
             self.selecting = None;
+            self.region_start_pending = false;
+            self.region_monitor = None;
+            self.video_switch_pending = None;
             self.close_targets();
             self.audio_picker = None;
             self.save();
@@ -1066,7 +1286,19 @@ impl Recorder {
     }
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut needs_render = false;
+        let mut floating_state_changed = false;
+        #[cfg(windows)]
+        if self.hotkey_capture.is_some()
+            && self
+                .hotkey_candidate
+                .as_ref()
+                .is_some_and(|key| opencap_platform::hotkey_released(key))
+        {
+            self.finish_hotkey_capture(cx);
+            needs_render = true;
+        }
         needs_render |= self.poll_idle_preview(cx);
+        needs_render |= self.poll_video_source_events();
         needs_render |= self.poll_ai_models(cx);
         let task_second = if self.summary_task.is_some() || self.ai.correction_task.is_some() {
             self.ai_clock.elapsed().as_secs()
@@ -1181,8 +1413,10 @@ impl Recorder {
                 if let Some(path) = &self.stats.output {
                     let media = transcription::final_recording_path(path);
                     let base = meeting_base(&media);
-                    if self.transcript_output.as_ref() != Some(&base) {
-                        match asr.set_output(media) {
+                    if self.transcript_output.as_ref() != Some(&base)
+                        || self.asr_recording_media.as_ref() != Some(&media)
+                    {
+                        match asr.set_output(media.clone()) {
                             Ok(()) => {
                                 #[cfg(feature = "online-speaker")]
                                 if let Some(controller) = &mut self.online_speakers
@@ -1191,6 +1425,7 @@ impl Recorder {
                                     controller.base = Some(base.clone());
                                 }
                                 self.transcript_output = Some(base);
+                                self.asr_recording_media = Some(media);
                             }
                             Err(error) => {
                                 asr.cancel();
@@ -1208,19 +1443,12 @@ impl Recorder {
             }
             needs_render |= stats_changed;
             if previous != self.stats.state {
+                floating_state_changed = true;
                 if self.stats.state == RecordingState::Recording
                     && previous == RecordingState::Starting
                 {
                     self.boundary_started = Some(std::time::Instant::now());
                 }
-                let visible = self.config.show_floating_controls
-                    && matches!(
-                        self.stats.state,
-                        RecordingState::Recording
-                            | RecordingState::Paused
-                            | RecordingState::Stopping
-                    );
-                opencap_platform::show_controls_without_activation(self.floating_hwnd, visible);
                 if matches!(
                     self.stats.state,
                     RecordingState::Finished | RecordingState::Failed
@@ -1235,6 +1463,9 @@ impl Recorder {
                     }
                 }
             }
+        }
+        if floating_state_changed {
+            self.sync_floating_controls(cx);
         }
         if !self.recording_registered
             && self.stats.state == RecordingState::Finished
@@ -1253,14 +1484,33 @@ impl Recorder {
             needs_render = true;
             match event {
                 opencap_platform::RegionEvent::Changed(rect) => {
+                    if self.active() {
+                        continue;
+                    }
                     self.config.target = CaptureTarget::Region {
                         monitor: self.monitor_index(),
                         rect,
                     };
                     self.region_preview = true;
                     self.save();
+                    if self.region_start_pending {
+                        self.region_start_pending = false;
+                        self.selecting = None;
+                        self.toggle_record(cx);
+                    }
                 }
                 opencap_platform::RegionEvent::Start(rect) => {
+                    if self.active() {
+                        let monitor = self
+                            .region_monitor
+                            .take()
+                            .unwrap_or_else(|| self.monitor_index());
+                        self.selecting = None;
+                        self.request_video_source(Some(CaptureTarget::Region { monitor, rect }));
+                        opencap_platform::show_native_window(self.hwnd, true);
+                        continue;
+                    }
+                    self.region_start_pending = false;
                     self.config.target = CaptureTarget::Region {
                         monitor: self.monitor_index(),
                         rect,
@@ -1270,10 +1520,18 @@ impl Recorder {
                     // Keep the editor above the desktop until its explicit start action.
                     // Restoring the GPUI window here would cover the handles and toolbar.
                     self.selecting = None;
+                    self.region_monitor = None;
                     self.toggle_record(cx);
                 }
                 opencap_platform::RegionEvent::Closed => {
+                    // Dropping an editor after Changed/Start can leave a final
+                    // Closed event in this drained batch; it must not undo start.
+                    if self.selecting.is_none() {
+                        continue;
+                    }
+                    self.region_start_pending = false;
                     self.selecting = None;
+                    self.region_monitor = None;
                     self.region_preview = false;
                     opencap_platform::show_native_window(self.hwnd, true);
                 }
@@ -1664,9 +1922,22 @@ impl Recorder {
     }
     fn change_mode(&mut self, mode: usize) {
         if self.active() {
+            if !self.can_change_capture() {
+                self.message = "录制正在启动、停止或切换画面，请稍后重试。".into();
+                return;
+            }
+            if mode == 3 {
+                self.close_targets();
+                self.request_video_source(None);
+            } else {
+                self.refresh_targets_for(mode);
+                self.picker_mode = Some(mode);
+                self.choosing_target = true;
+            }
             return;
         }
         self.selecting = None;
+        self.region_start_pending = false;
         self.close_targets();
         self.mode = mode;
         self.config.audio_only = mode == 3;
@@ -1702,9 +1973,10 @@ impl Recorder {
         }
         self.previews.clear();
         self.choosing_target = false;
+        self.picker_mode = None;
     }
     fn choose_target(&mut self) {
-        if self.active() {
+        if !self.can_change_capture() {
             return;
         }
         if self.choosing_target {
@@ -1712,9 +1984,15 @@ impl Recorder {
             return;
         }
         self.refresh_targets();
+        if self.active() {
+            self.picker_mode = Some(self.mode);
+        }
         self.choosing_target = true;
     }
     fn refresh_targets(&mut self) {
+        self.refresh_targets_for(self.mode);
+    }
+    fn refresh_targets_for(&mut self, mode: usize) {
         self.close_targets();
         match opencap_platform::targets() {
             Ok(targets) => {
@@ -1723,7 +2001,7 @@ impl Recorder {
             }
             Err(e) => self.message = format!("无法刷新窗口：{e}"),
         }
-        if self.mode == 1 {
+        if mode == 1 {
             for target in &self.targets {
                 if let CaptureTarget::Window(hwnd) = target.target
                     && let Ok(preview) = opencap_platform::WindowPreview::new(self.hwnd, hwnd)
@@ -1736,7 +2014,7 @@ impl Recorder {
         self.choosing_target = true;
     }
     fn pick_region(&mut self) {
-        if self.active() || self.selecting.is_some() {
+        if !self.can_change_capture() || self.selecting.is_some() {
             return;
         }
         let monitor = self.monitor_index();
@@ -1745,14 +2023,25 @@ impl Recorder {
         } else {
             None
         };
+        self.pick_region_on(monitor, initial);
+    }
+
+    fn pick_region_on(&mut self, monitor: usize, initial: Option<Rect>) {
+        if !self.can_change_capture() || self.selecting.is_some() {
+            return;
+        }
         self.indicator = None;
         self.close_targets();
         if initial.is_none() {
             opencap_platform::show_native_window(self.hwnd, false);
         }
-        match opencap_platform::edit_region(monitor, initial) {
-            Ok(editor) => self.selecting = Some(editor),
+        match opencap_platform::edit_region(monitor, initial, self.active()) {
+            Ok(editor) => {
+                self.region_monitor = Some(monitor);
+                self.selecting = Some(editor);
+            }
             Err(error) => {
+                self.region_monitor = None;
                 self.message = format!("无法选择区域：{error:#}");
                 opencap_platform::show_native_window(self.hwnd, true);
             }
@@ -1876,7 +2165,7 @@ impl Recorder {
                     .as_millis();
                 let extension = input.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
                 let output = input.with_file_name(format!("Recovered-{stamp}.{extension}"));
-                let result = opencap_media::recover_file(&input, &output).map(|_| output);
+                let result = opencap_media::recover_recording(&input, &output).map(|_| output);
                 let _ = tx.send(result);
             })
         {
@@ -1917,6 +2206,55 @@ fn same_target(a: &CaptureTarget, b: &CaptureTarget) -> bool {
         (CaptureTarget::Monitor(a), CaptureTarget::Monitor(b)) => a == b,
         (CaptureTarget::Monitor(a), CaptureTarget::Region { monitor: b, .. }) => a == b,
         _ => false,
+    }
+}
+fn selected_monitor_available(target: &CaptureTarget, targets: &[TargetInfo]) -> bool {
+    match target {
+        CaptureTarget::Monitor(index) | CaptureTarget::Region { monitor: index, .. } => {
+            targets.iter().any(
+                |target| matches!(target.target, CaptureTarget::Monitor(found) if found == *index),
+            )
+        }
+        CaptureTarget::Window(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod monitor_selection_tests {
+    use super::{CaptureTarget, Rect, TargetInfo, selected_monitor_available};
+
+    #[test]
+    fn disconnected_monitor_is_not_silently_replaced() {
+        let available = [TargetInfo {
+            target: CaptureTarget::Monitor(0),
+            name: "current".into(),
+            width: 1920,
+            height: 1080,
+        }];
+        assert!(selected_monitor_available(
+            &CaptureTarget::Monitor(0),
+            &available
+        ));
+        assert!(!selected_monitor_available(
+            &CaptureTarget::Monitor(1),
+            &available
+        ));
+        assert!(!selected_monitor_available(
+            &CaptureTarget::Region {
+                monitor: 1,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100
+                },
+            },
+            &available,
+        ));
+        assert!(selected_monitor_available(
+            &CaptureTarget::Window(42),
+            &available
+        ));
     }
 }
 fn find_recoverables(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -2129,48 +2467,8 @@ fn main() {
         cx.set_global(RecorderHandle(Some(entity.downgrade())));
         #[cfg(target_os = "macos")]
         reopen_view.set(entity.read(cx).hwnd);
-        let weak = entity.downgrade();
-        let floating = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(660.), px(66.)),
-                        cx,
-                    ))),
-                    titlebar: None,
-                    kind: WindowKind::Floating,
-                    show: false,
-                    focus: false,
-                    is_resizable: false,
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    let hwnd = native_handle(window);
-                    let exclude = weak.upgrade().is_none_or(|r| r.read(cx).config.exclude_app);
-                    let _ = opencap_platform::set_capture_exclusion(hwnd, exclude);
-                    window.on_window_should_close(cx, move |_, _| {
-                        opencap_platform::show_native_window(hwnd, false);
-                        false
-                    });
-                    let _ = weak.update(cx, |r, _| r.floating_hwnd = hwnd);
-                    let floating = cx.new(|_| Floating { recorder: weak });
-                    cx.new(|cx| gpui::base::Root::new(floating, window, cx))
-                },
-            )
-            .expect("Create recording controls");
         entity.update(cx, |r, _| {
-            r.floating = Some(floating);
-            // Dispatch outside the App borrow: SetWindowPos synchronously invokes
-            // GPUI's resize callback, which must be able to update its window bounds.
-            let (toolbar, owner) = (r.floating_hwnd, r.hwnd);
-            #[cfg(windows)]
-            std::thread::spawn(move || {
-                let _ = opencap_platform::configure_floating_controls(toolbar, owner);
-            });
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let _ = opencap_platform::configure_floating_controls(toolbar, owner);
-            opencap_platform::show_native_window(r.hwnd, true);
+            opencap_platform::show_native_window(r.hwnd, true)
         });
         cx.activate(true);
         if log::log_enabled!(log::Level::Info) {
@@ -2207,6 +2505,12 @@ fn main() {
         }
         #[cfg(feature = "ui-smoke")]
         smoke::scroll_benchmark(main_window, entity.clone(), cx);
+        #[cfg(feature = "ui-smoke")]
+        smoke::floating_lifecycle_check(entity.clone(), cx);
+        #[cfg(feature = "ui-smoke")]
+        smoke::recording_changes_check(entity.clone(), cx);
+        #[cfg(feature = "ui-smoke")]
+        smoke::speaker_interaction_check(main_window, entity.clone(), cx);
         #[cfg(feature = "ui-smoke")]
         design_check::run(main_window, entity.clone(), cx);
         #[cfg(feature = "ui-smoke")]

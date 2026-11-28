@@ -337,6 +337,57 @@ pub(super) fn final_recording_path(path: &std::path::Path) -> PathBuf {
     }
 }
 
+fn incomplete_transcript_notice(transcript: &Transcript) -> Option<String> {
+    if transcript.is_complete() || transcript.segments.is_empty() {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    let unconfirmed = transcript
+        .segments
+        .iter()
+        .filter(|s| !s.is_confirmed())
+        .count();
+    let invalid_times = transcript
+        .segments
+        .iter()
+        .filter(|s| s.end_ms < s.start_ms)
+        .count();
+    if unconfirmed > 0 {
+        reasons.push(format!("{unconfirmed} 段未定稿"));
+    }
+    if !transcript.gaps.is_empty() {
+        reasons.push(format!("{} 处音频缺口", transcript.gaps.len()));
+    }
+    if invalid_times > 0 {
+        reasons.push(format!("{invalid_times} 段时间异常"));
+    }
+    if transcript.cancelled {
+        reasons.push("转录已取消".into());
+    }
+    if reasons.is_empty() {
+        reasons.push("识别运行未标记为完整完成".into());
+    }
+    let action = if transcript
+        .run
+        .as_ref()
+        .is_some_and(|run| run.state == "running")
+    {
+        "该检查点仍标记为运行中，请先确认原识别任务已结束。"
+    } else {
+        "可以先分析原音频中的说话人；未定稿内容仍会标记，AI 纪要需要完整稿。"
+    };
+    Some(format!("逐字稿部分完成：{}。{action}", reasons.join("、")))
+}
+
+fn independent_transcription_output(
+    root: &std::path::Path,
+    source: &std::path::Path,
+) -> anyhow::Result<PathBuf> {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let label = format!("{stem}-模型重转");
+    opencap_core::create_meeting_base(root, &label).map(|base| opencap_core::meeting_base(&base))
+}
+
 fn transcription_output(
     root: &std::path::Path,
     source: &std::path::Path,
@@ -347,13 +398,11 @@ fn transcription_output(
     if recording && (backfill || !original.with_extension("transcript.json").exists()) {
         return Ok(original);
     }
+    if recording {
+        return independent_transcription_output(root, source);
+    }
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    let label = if recording {
-        format!("{stem}-模型重转")
-    } else {
-        stem.into_owned()
-    };
-    opencap_core::create_meeting_base(root, &label).map(|base| opencap_core::meeting_base(&base))
+    opencap_core::create_meeting_base(root, &stem).map(|base| opencap_core::meeting_base(&base))
 }
 
 pub(super) fn transcript_history_files(
@@ -1023,6 +1072,7 @@ impl Recorder {
             || self.speaker_task.is_some()
             || self.ai.correction_task.is_some()
             || self.voice_busy
+            || self.backfill_checking
     }
     /// A minutes request/reload is working on this meeting's minutes files.
     /// It does not block recognizing or browsing the transcript.
@@ -1070,6 +1120,7 @@ impl Recorder {
         self.transcript_dirty = true;
         self.transcript_new_document = true;
         self.transcript_output = None;
+        self.asr_recording_media = None;
         self.transcription_clock = task::TaskClock::default();
         self.speaker_clock = task::TaskClock::default();
         self.transcription_progress = 0.;
@@ -1568,6 +1619,15 @@ impl Recorder {
                                     Some(loaded.sha256),
                                     source_unverified,
                                 );
+                                #[cfg(feature = "internal-player")]
+                                if !source_unverified
+                                    && let (Some(base), Some(media)) = (
+                                        this.transcript_output.clone(),
+                                        this.transcript.source.clone(),
+                                    )
+                                {
+                                    this.prepare_internal_player(base, media);
+                                }
                                 after(this, cx);
                             }
                         }
@@ -1590,7 +1650,7 @@ impl Recorder {
         realtime: bool,
         backfill: bool,
     ) {
-        self.start_file_transcription_with_archive(source, realtime, backfill, None);
+        self.start_file_transcription_with_archive(source, realtime, backfill, None, false);
     }
     pub(super) fn start_file_transcription_guarded(
         &mut self,
@@ -1617,15 +1677,60 @@ impl Recorder {
         }
         self.start_file_transcription(source, false, false);
     }
+    fn start_incomplete_transcript_copy(
+        &mut self,
+        expected_base: Option<PathBuf>,
+        source: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quit_pending
+            || self.active()
+            || self.transcription_busy()
+            || self.transcript.primary_save_pending
+            || self.transcript.is_complete()
+            || self.transcript_output != expected_base
+            || self.transcript.source.as_ref() != Some(&source)
+            || !source.is_file()
+        {
+            self.transcription_status = "会议、源文件或任务状态已变化，请重新检查后重转。".into();
+            return;
+        }
+        self.persist_notes(cx);
+        if self.notes_have_unsaved_work(cx)
+            || self.persist_minutes_draft(cx)
+            || self
+                .live_notes
+                .as_ref()
+                .is_some_and(|notes| notes.has_unsaved_work())
+            || self.speakers_view.read(cx).has_unsaved_drafts(cx)
+        {
+            self.transcription_status = "请先保存笔记、纪要或说话人姓名草稿，再另存重转。".into();
+            return;
+        }
+        let pending_this_meeting = self.current_backfill_pending();
+        self.start_file_transcription_with_archive(source, false, false, None, true);
+        if self.asr.as_ref().is_some_and(|asr| !asr.finished()) {
+            if pending_this_meeting {
+                self.pending_backfill = None;
+            }
+            self.speaker_panel_open = false;
+            self.transcript_media_tab = false;
+        }
+    }
     fn start_file_transcription_with_archive(
         &mut self,
         source: PathBuf,
         realtime: bool,
         backfill: bool,
         prepared_archive: Option<PathBuf>,
+        independent_copy: bool,
     ) {
         if self.quit_pending || self.active() || self.transcription_busy() {
             self.transcription_status = "录制、退出或其他任务正在进行，未开始文件转写。".into();
+            return;
+        }
+        if independent_copy && (backfill || prepared_archive.is_some()) {
+            self.transcription_status = "重转副本与原稿补转不能同时进行。".into();
             return;
         }
         #[cfg(feature = "online-speaker")]
@@ -1645,7 +1750,11 @@ impl Recorder {
             self.load_transcript_file(&source);
             return;
         }
-        let output = match transcription_output(&self.config.output_dir, &source, backfill) {
+        let output = match if independent_copy {
+            independent_transcription_output(&self.config.output_dir, &source)
+        } else {
+            transcription_output(&self.config.output_dir, &source, backfill)
+        } {
             Ok(output) => output,
             Err(error) => {
                 self.transcription_status = format!("无法准备会议文件夹：{error:#}");
@@ -1824,6 +1933,14 @@ impl Recorder {
                     self.preparing_model = None;
                     self.transcription_clock.finish();
                     self.transcription_progress = if result.is_ok() { 1. } else { 0. };
+                    if std::mem::take(&mut self.enable_streaming_after_prepare)
+                        && result.is_ok()
+                        && kind == ModelKind::Streaming
+                    {
+                        self.config.live_asr_model = LiveAsrModel::Compact;
+                        self.config.transcription_context_revision = true;
+                        self.save();
+                    }
                     self.transcription_status = match result {
                         Ok(_) => format!("{}已就绪", kind.label()),
                         Err(e)
@@ -1856,6 +1973,7 @@ impl Recorder {
             }
         }
         if disconnected && self.preparing_model.take().is_some() {
+            self.enable_streaming_after_prepare = false;
             self.transcription_clock.finish();
             self.transcription_status = "下载线程意外退出；可重新下载。".into();
             changed = true;
@@ -2366,6 +2484,7 @@ impl Recorder {
                                         false,
                                         true,
                                         Some(archive),
+                                        false,
                                     );
                                 }
                             }
@@ -2544,9 +2663,15 @@ impl Recorder {
                         format!(
                             "说话人分析完成 · {speakers} 组{count_hint}；主稿未保存，请核对冲突或另存恢复副本。"
                         )
-                    } else if self.transcript.output_warnings.is_empty() {
+                    } else if self.transcript.output_warnings.is_empty()
+                        && self.transcript.is_complete()
+                    {
                         format!(
                             "说话人分析完成 · {speakers} 组{count_hint} · 已同步逐字稿 JSON、TXT、字幕和 Word。AI 纪要可在对话中要求更新。"
+                        )
+                    } else if self.transcript.output_warnings.is_empty() {
+                        format!(
+                            "说话人分析完成 · {speakers} 组{count_hint}；已同步 JSON、TXT 和已确认字幕。逐字稿仍未完整，未定稿文字保留，Word 暂未更新。"
                         )
                     } else {
                         format!(
@@ -2586,8 +2711,12 @@ impl Recorder {
                     }
                     self.transcript = t;
                     self.transcript_dirty = true;
-                    self.transcription_status = if self.transcript.output_warnings.is_empty() {
+                    self.transcription_status = if self.transcript.output_warnings.is_empty()
+                        && self.transcript.is_complete()
+                    {
                         "逐字稿与说话人已同步到全部文件".into()
+                    } else if self.transcript.output_warnings.is_empty() {
+                        "逐字稿与说话人已同步；稿件仍未完整，Word 暂未更新。".into()
                     } else {
                         "部分文件仍未同步，请检查文件占用或文件夹权限".into()
                     };
@@ -2797,12 +2926,177 @@ impl Recorder {
         })
         .detach();
     }
-    pub(super) fn start_speakers(&mut self, cx: &App) {
+    fn current_backfill_pending(&self) -> bool {
+        self.pending_backfill
+            .as_ref()
+            .is_some_and(|(_, base, run_id, _)| {
+                self.transcript_output.as_ref() == Some(base)
+                    && self
+                        .transcript
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| &run.run_id == run_id)
+            })
+    }
+
+    fn incomplete_transcript_help(&self, panel: bool, cx: &Context<Self>) -> Option<Div> {
         if self.active()
-            || self.transcription_busy()
-            || self.transcript.primary_save_pending
-            || !self.transcript.is_complete()
+            || self
+                .asr
+                .as_ref()
+                .is_some_and(|asr| !asr.finished() || !asr.events.is_empty())
         {
+            return None;
+        }
+        let notice = incomplete_transcript_notice(&self.transcript)?;
+        let mut help = div()
+            .w_full()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(SOFT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(label(notice));
+        if let Some(id) = self
+            .transcript
+            .segments
+            .iter()
+            .find(|s| !s.is_confirmed())
+            .map(|s| s.id)
+        {
+            let review = button(
+                if panel {
+                    "partial-show-first-panel"
+                } else {
+                    "partial-show-first-toolbar"
+                },
+                "查看首段未定稿",
+                false,
+            )
+            .ghost()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.text_document = None;
+                this.speaker_panel_open = false;
+                this.transcript_media_tab = false;
+                this.transcript_view
+                    .update(cx, |view, cx| view.reveal_segment(id, cx));
+                cx.notify();
+            }));
+            #[cfg(feature = "ui-smoke")]
+            let review = div().child(review).on_children_prepainted({
+                let bounds = self.partial_review_bounds.clone();
+                move |children, _, _| bounds.set(children.first().copied())
+            });
+            help = help.child(review);
+        }
+        if let Some(source) = self
+            .transcript
+            .source
+            .as_ref()
+            .filter(|path| path.is_file())
+            .cloned()
+        {
+            let base = self.transcript_output.clone();
+            let retranscribe = button(
+                if panel {
+                    "partial-retranscribe-panel"
+                } else {
+                    "partial-retranscribe-toolbar"
+                },
+                "从原录音另存重转",
+                false,
+            )
+            .disabled(
+                self.active() || self.transcription_busy() || self.transcript.primary_save_pending,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.start_incomplete_transcript_copy(base.clone(), source.clone(), cx);
+                cx.notify();
+            }));
+            #[cfg(feature = "ui-smoke")]
+            let retranscribe = div().child(retranscribe).on_children_prepainted({
+                let bounds = self.partial_retranscribe_bounds.clone();
+                move |children, _, _| bounds.set(children.first().copied())
+            });
+            help = help
+                .child(label(
+                    "需要完整稿时，可使用当前文件模型另存重转；原会议、原稿和原录音保留。",
+                ))
+                .child(retranscribe);
+        } else {
+            help = help.child(label("原媒体不可用时，请先在会议库重新定位原媒体。"));
+        }
+        Some(help)
+    }
+
+    pub(super) fn speaker_block_reason(&self) -> Option<&'static str> {
+        if self.active() {
+            Some("请先停止录制，再分析说话人。")
+        } else if self.transcript_write_busy() {
+            Some("逐字稿或说话人任务正在处理，请完成后重试。")
+        } else if self.model_prepare_busy() {
+            Some("本地模型正在准备，请完成后重试。")
+        } else if self.historical_checking || self.relink_busy {
+            Some("会议文件正在检查或重新定位，请完成后重试。")
+        } else if self.online_speaker_settling() {
+            Some("本场在线说话人结果仍在收尾或保存；完成后可开始会后分析。")
+        } else if self.current_backfill_pending() {
+            Some("本场自动补转正在等待开始；可等待补转，或选择先分析说话人。")
+        } else if self.transcript.primary_save_pending {
+            Some("逐字稿尚未保存，请先重试同步。")
+        } else if self
+            .transcript
+            .run
+            .as_ref()
+            .is_some_and(|run| run.state == "running")
+        {
+            Some("该识别检查点仍标记为运行中；请确认任务已结束并重新打开逐字稿。")
+        } else if self
+            .transcript
+            .segments
+            .iter()
+            .all(|segment| segment.text.trim().is_empty())
+        {
+            Some("逐字稿没有文字；请先完成有内容的转录。")
+        } else if self.transcript_output.is_none() {
+            Some("请先打开已保存的会议逐字稿。")
+        } else if !self
+            .transcript_disk_baseline
+            .as_ref()
+            .is_some_and(|(base, _)| Some(base) == self.transcript_output.as_ref())
+        {
+            Some("逐字稿缺少可靠磁盘基线；请重新加载后再分析说话人。")
+        } else if !self
+            .transcript
+            .source
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
+            Some("原媒体不存在，请先重新定位会议文件。")
+        } else {
+            None
+        }
+    }
+
+    fn online_speaker_settling(&self) -> bool {
+        #[cfg(feature = "online-speaker")]
+        {
+            self.transcript.run.as_ref().is_some_and(|run| {
+                self.online_speakers.as_ref().is_some_and(|controller| {
+                    controller.may_belong_to(self.transcript_output.as_ref(), &run.run_id)
+                        && !controller.ready_for_backfill()
+                })
+            })
+        }
+        #[cfg(not(feature = "online-speaker"))]
+        {
+            false
+        }
+    }
+    pub(super) fn start_speakers(&mut self, cx: &App) {
+        if let Some(reason) = self.speaker_block_reason() {
+            self.transcription_status = reason.into();
             return;
         }
         let Some(output) = self.transcript_output.clone() else {
@@ -2865,6 +3159,20 @@ impl Recorder {
     }
     /// At-a-glance recognition configuration for the recording workspace.
     /// Compact first-screen controls; the transcript itself is on the next screen.
+    fn enable_live_streaming(&mut self) {
+        if self.active() || self.transcription_busy() {
+            return;
+        }
+        if self.asr_models.streaming {
+            self.config.live_asr_model = LiveAsrModel::Compact;
+            self.config.transcription_context_revision = true;
+            self.save();
+            self.transcription_status = "已启用边说边出字；停顿后使用所选文件模型复核。".into();
+        } else {
+            self.enable_streaming_after_prepare = true;
+            self.prepare_asr_model(ModelKind::Streaming);
+        }
+    }
     pub(super) fn recording_models_summary(&self, cx: &Context<Self>) -> Div {
         let busy = self.active() || self.transcription_busy();
         let plan = self.asr_models.live_plan_for(
@@ -2916,6 +3224,25 @@ impl Recorder {
                 }),
         );
         ui::card()
+            .when(plan.is_none_or(|plan| !plan.kind.is_streaming()), |d| {
+                d.child(label("当前不会逐字出字：使用逐句模式，停顿后才显示文字。"))
+                    .child(
+                        button(
+                            "enable-live-streaming",
+                            if self.asr_models.streaming {
+                                "启用边说边出字＋整句复核"
+                            } else {
+                                "下载轻量实时模型并启用出字"
+                            },
+                            false,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.enable_live_streaming();
+                            cx.notify();
+                        })),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -3249,8 +3576,128 @@ impl Recorder {
         )
     }
 
+    pub(super) fn transcript_header_actions(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let ready = self.transcript.is_complete();
+        let busy = self.transcription_busy();
+        let correction_waiting = self.active()
+            || self.transcript_write_busy()
+            || self.ai.credentials_busy
+            || self.transcript.primary_save_pending;
+        let correction = button("correct-transcript", "AI 校正全文", false)
+            .disabled(!ready || correction_waiting)
+            .on_click(cx.listener(|this, _, _, cx| this.request_transcript_correction(cx)));
+        #[cfg(feature = "ui-smoke")]
+        let correction = div().child(correction).on_children_prepainted({
+            let bounds = self.ai.correction_bounds.clone();
+            move |children, _, _| bounds.set(children.first().copied())
+        });
+        let files = button("transcript-files", "导出与文件", self.transcript_tools_open)
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.transcript_tools_open = !this.transcript_tools_open;
+                cx.notify();
+            }));
+        let speakers = button(
+            "toggle-speaker-panel",
+            if self.speaker_panel_open {
+                "返回文字".into()
+            } else {
+                format!("说话人 · {} 组", self.transcript.speaker_count())
+            },
+            self.speaker_panel_open,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            // Text artifacts are read-only snapshots. Return to the live
+            // transcript when switching to speaker analysis so a later copy
+            // cannot silently use a preview loaded before the analysis.
+            let was_preview = this.text_document.take().is_some();
+            this.speaker_panel_open = was_preview || !this.speaker_panel_open;
+            this.transcript_media_tab = false;
+            cx.notify();
+        }));
+        #[cfg(feature = "ui-smoke")]
+        let speakers = div().child(speakers).on_children_prepainted({
+            let bounds = self.speaker_toggle_bounds.clone();
+            move |children, _, _| bounds.set(children.first().copied())
+        });
+        let swap = button("swap-meeting-panes", "交换左右区域", false)
+            .ghost()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.config.meeting_media_on_right = !this.config.meeting_media_on_right;
+                this.save();
+                cx.notify();
+            }));
+        let secondary = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(compact, |d| d.flex_col().items_start().p_2())
+            .child(correction)
+            .child(files)
+            .child(swap)
+            .when(self.transcript.correction.is_some(), |d| {
+                d.child(
+                    button("restore-transcript-original", "恢复识别原文", false)
+                        .disabled(busy || self.active())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.restore_transcript_original(cx)),
+                        ),
+                )
+            })
+            .when(self.ai.correction_task.is_some(), |d| {
+                d.child(
+                    button("cancel-transcript-correction", "停止校正", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.ai
+                                .cancelled
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .when(self.asr.as_ref().is_some_and(|asr| !asr.finished()), |d| {
+                d.child(
+                    button("cancel-asr", "取消转录", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(asr) = &mut this.asr {
+                                asr.cancel();
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            });
+        let actions = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .items_center()
+            .gap_1()
+            .child(
+                primary_button("to-minutes", "AI 对话与纪要")
+                    .disabled(!ready || self.active() || busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.meeting_page = workspace::MeetingPage::Minutes;
+                        cx.notify();
+                    })),
+            )
+            .child(speakers);
+        if compact {
+            actions.child(
+                gpui::component::popover::Popover::new("meeting-more-actions")
+                    .trigger(button("meeting-more", "更多", false).ghost())
+                    .child(secondary),
+            )
+        } else {
+            actions.child(secondary)
+        }
+    }
+
     pub(super) fn transcription_view(&self, width: f32, cx: &Context<Self>) -> Div {
-        if let Some(document) = &self.text_document {
+        if let Some(document) = &self.text_document
+            && !self.speaker_panel_open
+        {
             return div()
                 .flex()
                 .flex_col()
@@ -3269,86 +3716,14 @@ impl Recorder {
         }
         let busy = self.transcription_busy();
         let ready = self.transcript.is_complete();
-        let correction_waiting = self.active()
-            || self.transcript_write_busy()
-            || self.ai.credentials_busy
-            || self.transcript.primary_save_pending;
-        let correction = button("correct-transcript", "AI 校正全文", false)
-            .disabled(!ready || correction_waiting)
-            .on_click(cx.listener(|this, _, _, cx| this.request_transcript_correction(cx)));
-        #[cfg(feature = "ui-smoke")]
-        let correction = div().child(correction).on_children_prepainted({
-            let bounds = self.ai.correction_bounds.clone();
-            move |children, _, _| bounds.set(children.first().copied())
-        });
         let speakers = self.transcript.speaker_count();
         let mut toolbar = div().flex().flex_wrap().items_center().gap_2();
-        toolbar = toolbar.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    primary_button("to-minutes", "AI 对话与纪要")
-                        .disabled(!ready || self.active() || busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.meeting_page = workspace::MeetingPage::Minutes;
-                            this.page_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        })),
-                )
-                .child(correction)
-                .when(!ready, |d| d.child(label("逐字稿完成后可校正")))
-                .when(
-                    ready && correction_waiting && self.ai.correction_task.is_none(),
-                    |d| d.child(label("等待录制、保存或当前写入任务结束")),
-                )
-                .when(self.transcript.correction.is_some(), |d| {
-                    d.child(
-                        button("restore-transcript-original", "恢复识别原文", false)
-                            .disabled(busy || self.active())
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.restore_transcript_original(cx)),
-                            ),
-                    )
-                })
-                .when(self.ai.correction_task.is_some(), |d| {
-                    d.child(
-                        button("cancel-transcript-correction", "停止校正", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.ai
-                                    .cancelled
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                })
-                .when(self.asr.as_ref().is_some_and(|a| !a.finished()), |d| {
-                    d.child(
-                        button(
-                            "cancel-asr",
-                            if self.asr.as_ref().is_some_and(|asr| asr.cancel_requested()) {
-                                "正在取消…"
-                            } else {
-                                "取消转录"
-                            },
-                            false,
-                        )
-                        .danger()
-                        .disabled(self.asr.as_ref().is_some_and(|asr| asr.cancel_requested()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(asr) = &mut this.asr {
-                                asr.cancel();
-                                this.transcription_status =
-                                    "正在取消转录；等待当前处理结束，已识别内容将保留。".into();
-                            }
-                            cx.notify();
-                        })),
-                    )
-                }),
-        );
+
+        if !self.speaker_panel_open
+            && let Some(help) = self.incomplete_transcript_help(false, cx)
+        {
+            toolbar = toolbar.child(help);
+        }
 
         #[cfg(feature = "online-speaker")]
         if (self.transcript_tools_open && ready)
@@ -4036,11 +4411,15 @@ impl Recorder {
             let word = base.with_extension("transcript.docx");
             let plain = base.with_extension("transcript.txt");
             let srt = base.with_extension("srt");
+            let old_word = !ready && word.is_file();
             toolbar = toolbar.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .when(old_word, |d| {
+                        d.child(label("逐字稿尚未完整，已有 Word 可能是旧版本。"))
+                    })
                     .child(
                         primary_button("export-transcript-word", "导出逐字稿 Word…")
                             .disabled(busy || !ready)
@@ -4063,11 +4442,19 @@ impl Recorder {
                             })),
                     )
                     .child(
-                        button("open-transcript-word", "打开逐字稿 Word", false)
-                            .disabled(!word.exists())
-                            .on_click(move |_, _, _| {
-                                let _ = opencap_platform::open_path(&word);
-                            }),
+                        button(
+                            "open-transcript-word",
+                            if old_word {
+                                "打开旧版 Word"
+                            } else {
+                                "打开逐字稿 Word"
+                            },
+                            false,
+                        )
+                        .disabled(!word.exists())
+                        .on_click(move |_, _, _| {
+                            let _ = opencap_platform::open_path(&word);
+                        }),
                     )
                     .child(
                         button("open-transcript", "查看纯文本 TXT", false)
@@ -4114,31 +4501,6 @@ impl Recorder {
                 })),
             );
         }
-        toolbar = toolbar
-            .child(
-                button("transcript-files", "导出与文件", self.transcript_tools_open)
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.transcript_tools_open = !this.transcript_tools_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                button(
-                    "toggle-speaker-panel",
-                    if self.speaker_panel_open {
-                        "返回文字".to_owned()
-                    } else {
-                        format!("说话人 · {speakers} 组")
-                    },
-                    self.speaker_panel_open,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.speaker_panel_open = !this.speaker_panel_open;
-                    this.transcript_media_tab = false;
-                    cx.notify();
-                })),
-            );
         let document = ui::card()
             .flex_1()
             .h_full()
@@ -4146,63 +4508,61 @@ impl Recorder {
             .min_w(px(0.))
             .p_3()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(ui::section_title(
-                        "逐字稿",
-                        if self.transcript.correction.is_some() {
-                            "AI 全文校正稿 · 时间与说话人保留，可恢复识别原文"
-                        } else {
-                            "语音识别原文，保留时间与说话人标记"
-                        },
-                    ))
-                    .child(ui::badge(
-                        format!("{} 句", self.transcript.segments.len()),
-                        MUTED,
-                        BG,
-                    )),
-            )
-            .child(
-                div()
-                    .id("transcript-status-scroll")
-                    .max_h(px(36.))
-                    .overflow_y_scroll()
-                    .flex_shrink_0()
-                    .child(label(format!(
-                        "{}{}",
-                        self.transcription_status,
-                        if self.transcription_progress > 0.0 && self.transcription_progress < 1.0 {
-                            format!(" · {:.0}%", self.transcription_progress * 100.)
-                        } else {
-                            String::new()
-                        }
-                    ))),
-            )
             .when(
-                self.transcription_clock.has_run() || self.transcript.processing_seconds.is_some(),
-                |d| {
-                    let elapsed = if self.transcription_clock.has_run() {
-                        self.transcription_clock.elapsed()
-                    } else {
-                        task::saved_duration(self.transcript.processing_seconds)
-                    };
-                    d.child(label(format!(
-                        "转录已用时 {}",
-                        task::duration_text(elapsed)
-                    )))
-                },
-            )
-            .when(
-                self.asr.as_ref().is_some_and(|a| !a.finished()) || self.preparing_model.is_some(),
+                self.transcription_busy()
+                    || self.transcript.primary_save_pending
+                    || [
+                        "失败",
+                        "未完成",
+                        "无法",
+                        "取消",
+                        "缺",
+                        "冲突",
+                        "变化",
+                        "不一致",
+                        "未保存",
+                        "不可用",
+                        "未同步",
+                        "未能",
+                        "尚未",
+                    ]
+                    .iter()
+                    .any(|word| self.transcription_status.contains(word)),
                 |d| {
                     d.child(
-                        gpui::component::progress::Progress::new("transcript-inline-progress")
-                            .value((self.transcription_progress * 100.) as f32)
-                            .loading(self.transcription_progress <= 0.),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(self.transcription_busy(), |d| {
+                                d.child(
+                                    gpui::component::progress::Progress::new(
+                                        "transcript-inline-progress",
+                                    )
+                                    .value((self.transcription_progress * 100.) as f32)
+                                    .loading(self.transcription_progress <= 0.)
+                                    .w(px(80.)),
+                                )
+                            })
+                            .child(
+                                label(self.transcription_status.clone())
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                            .child(
+                                gpui::component::popover::Popover::new("transcript-status-details")
+                                    .trigger(
+                                        button("transcript-status-info", "详情", false).ghost(),
+                                    )
+                                    .child(
+                                        div()
+                                            .p_3()
+                                            .max_w(px(420.))
+                                            .child(label(self.transcription_status.clone())),
+                                    ),
+                            ),
                     )
                 },
             )
@@ -4213,8 +4573,65 @@ impl Recorder {
                     .overflow_hidden()
                     .child(self.transcript_view.clone()),
             );
+        let analyze_speakers = button(
+            "distinguish-speakers",
+            if self.speaker_task.is_some() {
+                "正在分析说话人…"
+            } else {
+                "分析 / 更新说话人"
+            },
+            false,
+        )
+        .w_full()
+        .disabled(self.speaker_task.is_some())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.start_speakers(cx);
+            cx.notify();
+        }));
+        #[cfg(feature = "ui-smoke")]
+        let analyze_speakers = div()
+            .w_full()
+            .child(analyze_speakers)
+            .on_children_prepainted({
+                let bounds = self.speaker_analyze_bounds.clone();
+                move |children, _, _| bounds.set(children.first().copied())
+            });
         let speaker_panel = ui::card()
             .child(ui::section_title("说话人分析", "会后在本机完成，可选步骤"))
+            .when(!self.transcription_status.is_empty(), |d| d.child(
+                div().p_2().rounded_md().bg(rgb(SOFT)).text_sm()
+                    .child(self.transcription_status.clone())
+            ))
+            .when_some(self.speaker_block_reason(), |d, reason| d.child(label(reason)))
+            .when_some(self.incomplete_transcript_help(true, cx), |d, help| d.child(help))
+            .when(self.current_backfill_pending() && !self.backfill_checking, |d| {
+                d.child(
+                    button("defer-backfill-for-speakers", "暂不自动补转，先分析说话人", false)
+                        .disabled(self.active() || self.transcription_busy())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.current_backfill_pending() {
+                                this.pending_backfill = None;
+                                this.transcription_status = "已暂停本场自动补转；可先分析说话人，或随时从原录音另存重转。".into();
+                            } else {
+                                this.transcription_status = "补转状态已变化，请重新检查。".into();
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.transcript.primary_save_pending && self.transcript_output.is_some(), |d| {
+                d.child(
+                    button("speaker-retry-transcript-sync", "重试同步逐字稿", false)
+                        .disabled(busy || self.active())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_transcript_sync();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.speaker_task.is_some(), |d| d.child(
+                gpui::component::progress::Progress::new("speaker-analysis-progress").loading(true)
+            ))
             .child(label("首次需下载约 41 MB 模型；下载完成后直接在本机使用。"))
             .child(ui::badge(
                 if self.speaker_task.is_some() {
@@ -4274,15 +4691,7 @@ impl Recorder {
                     )))
                 },
             )
-            .child(
-                button("distinguish-speakers", "分析 / 更新说话人", false)
-                    .w_full()
-                    .disabled(self.active() || busy || !ready)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_speakers(cx);
-                        cx.notify();
-                    })),
-            )
+            .child(analyze_speakers)
             .child(
                 button("open-speaker-models", "模型文件夹", false)
                     .ghost()
@@ -4304,13 +4713,13 @@ impl Recorder {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.speaker_cancelled
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
-                            this.transcription_status = "正在取消；已完成模型和原稿保留…".into();
+                            this.transcription_status = "正在取消；原生模型若正在计算，将在返回后丢弃结果。原稿和已有分组保留。".into();
                             cx.notify();
                         })),
                 )
             })
             .child(label(
-                "分析完成后，生成的纪要可按说话人组织。重新分析可能改变分组，请核对姓名。",
+                "分析结果会用于逐字稿和复制全文。已有 AI 纪要不会自动更新；可重新生成或在对话中要求更新。重新分析可能改变分组，请核对姓名。",
             ))
             .child(label(self.transcript.speaker_memory_status.clone()))
             .child(self.speakers_view.clone())
@@ -4361,41 +4770,29 @@ impl Recorder {
                 )
             })
         };
+        #[cfg(feature = "ui-smoke")]
+        let speaker_panel = div().w_full().child(speaker_panel).on_children_prepainted({
+            let bounds = self.speaker_panel_bounds.clone();
+            move |children, _, _| bounds.set(children.first().copied())
+        });
         let wide = ui::two_columns(width);
-        if wide {
+        if !wide {
             toolbar = toolbar.child(
-                button("swap-meeting-panes", "交换左右区域", false)
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.meeting_media_on_right = !this.config.meeting_media_on_right;
-                        this.save();
-                        cx.notify();
-                    })),
-            );
-        } else {
-            toolbar = toolbar
-                .child(
-                    button(
-                        "show-meeting-media",
-                        "媒体与纪要",
-                        self.transcript_media_tab,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.transcript_media_tab = true;
-                        cx.notify();
-                    })),
+                button(
+                    "toggle-meeting-media",
+                    if self.transcript_media_tab {
+                        "查看逐字稿"
+                    } else {
+                        "媒体与纪要"
+                    },
+                    false,
                 )
-                .child(
-                    button(
-                        "show-meeting-transcript",
-                        "逐字稿",
-                        !self.transcript_media_tab,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.transcript_media_tab = false;
-                        cx.notify();
-                    })),
-                );
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.transcript_media_tab = !this.transcript_media_tab;
+                    cx.notify();
+                })),
+            );
         }
 
         if self.active() && self.asr_live {
@@ -4454,6 +4851,12 @@ impl Recorder {
                         .child(model.to_owned()),
                 ),
         );
+        if let Some(seconds) = self.transcript.processing_seconds {
+            media_content = media_content.child(label(format!(
+                "转录用时 {}",
+                task::duration_text(task::saved_duration(Some(seconds)))
+            )));
+        }
         #[cfg(feature = "internal-player")]
         {
             if self.player.is_some() && self.player_base == self.transcript_output {
@@ -4639,6 +5042,20 @@ impl Recorder {
             self.config.transcription_context_revision,
         );
         let view = ui::card()
+            .when(plan.is_none_or(|plan| !plan.kind.is_streaming()), |d| {
+                d.child(
+                    button(
+                        "settings-enable-live-streaming",
+                        "启用边说边出字＋停顿后复核",
+                        false,
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.enable_live_streaming();
+                        cx.notify();
+                    })),
+                )
+            })
             .child(ui::section_title(
                 "识别语言与本地模型矩阵",
                 "实时转录会自动保存逐字稿；音频与视频使用同一套识别设置",
@@ -5025,7 +5442,10 @@ impl Recorder {
 
 #[cfg(test)]
 mod model_output_tests {
-    use super::{read_transcript_snapshot, transcription_output};
+    use super::{
+        incomplete_transcript_notice, independent_transcription_output, read_transcript_snapshot,
+        transcription_output,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -5043,6 +5463,8 @@ mod model_output_tests {
         std::fs::write(&source, b"media").unwrap();
         std::fs::write(source.with_extension("recording.json"), b"{}").unwrap();
         let original = opencap_core::meeting_base(&source);
+        let copy = independent_transcription_output(&root, &source).unwrap();
+        assert_ne!(copy, original);
         assert_eq!(
             transcription_output(&root, &source, false).unwrap(),
             original
@@ -5059,6 +5481,32 @@ mod model_output_tests {
             original
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_status_reports_actual_causes_without_claiming_completion() {
+        let mut t = opencap_asr::Transcript {
+            segments: vec![opencap_asr::Segment {
+                id: 1,
+                revision: 1,
+                start_ms: 0,
+                end_ms: 1000,
+                text: "待核对".into(),
+                finalized: false,
+                correcting: false,
+                review: None,
+                extra: Default::default(),
+            }],
+            gaps: vec![(2000, 3000)],
+            ..Default::default()
+        };
+        let notice = incomplete_transcript_notice(&t).unwrap();
+        assert!(notice.contains("1 段未定稿") && notice.contains("1 处音频缺口"));
+        assert!(notice.contains("可以先分析原音频中的说话人"));
+        t.complete = true;
+        t.gaps.clear();
+        t.segments[0].finalized = true;
+        assert!(incomplete_transcript_notice(&t).is_none());
     }
 
     #[test]

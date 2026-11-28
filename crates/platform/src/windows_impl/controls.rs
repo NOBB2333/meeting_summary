@@ -86,9 +86,32 @@ pub fn set_app_icon(hwnd: isize, recording: bool) {
 
 struct ShellState {
     sender: Sender<ShellEvent>,
+    keys: [(u32, u32); 2],
+    pending_hotkey: Option<usize>,
 }
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ICON_MESSAGE: u32 = WM_APP + 2;
+const RELEASE_TIMER: usize = 1;
+
+fn chord_released(mods: u32, key: u32, mut down: impl FnMut(u32) -> bool) -> bool {
+    !down(key)
+        && [
+            (MOD_CONTROL.0, VK_CONTROL.0),
+            (MOD_ALT.0, VK_MENU.0),
+            (MOD_SHIFT.0, VK_SHIFT.0),
+        ]
+        .into_iter()
+        .all(|(flag, vk)| mods & flag == 0 || !down(vk as u32))
+        && (mods & MOD_WIN.0 == 0 || (!down(VK_LWIN.0 as u32) && !down(VK_RWIN.0 as u32)))
+}
+
+/// Used by shortcut capture as well as the native release gate. Only the high
+/// bit describes physical state; the low "pressed since last call" bit is shared.
+pub fn hotkey_released(text: &str) -> bool {
+    parse_hotkey(text).is_ok_and(|(mods, key)| {
+        chord_released(mods, key, |vk| unsafe { GetAsyncKeyState(vk as i32) < 0 })
+    })
+}
 
 unsafe fn app_icon(recording: bool) -> Result<HICON> {
     let instance = unsafe { GetModuleHandleW(None)? };
@@ -154,11 +177,13 @@ fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
             "shift" => mods |= MOD_SHIFT.0,
             "win" => mods |= MOD_WIN.0,
             s if s.starts_with('f') && s.len() > 1 => {
+                anyhow::ensure!(key.is_none(), "快捷键只能包含一个主键");
                 let n: u32 = s[1..].parse()?;
                 anyhow::ensure!((1..=24).contains(&n), "Invalid function key");
                 key = Some(VK_F1.0 as u32 + n - 1);
             }
             s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+                anyhow::ensure!(key.is_none(), "快捷键只能包含一个主键");
                 key = Some(s.as_bytes()[0].to_ascii_uppercase() as u32)
             }
             _ => anyhow::bail!("Invalid hotkey: {text}"),
@@ -181,7 +206,11 @@ unsafe fn controls_loop(
             ..Default::default()
         };
         RegisterClassW(&class);
-        let state = Box::new(ShellState { sender });
+        let mut state = Box::new(ShellState {
+            sender,
+            keys,
+            pending_hotkey: None,
+        });
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("OpenCapControls"),
@@ -194,7 +223,7 @@ unsafe fn controls_loop(
             None,
             None,
             Some(instance.into()),
-            Some((&*state as *const ShellState).cast()),
+            Some((&mut *state as *mut ShellState).cast()),
         )?;
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -220,11 +249,14 @@ unsafe fn controls_loop(
                     }
                     let _ = Shell_NotifyIconW(NIM_DELETE, &data);
                     let _ = DestroyWindow(hwnd);
-                    anyhow::bail!("快捷键 {} 被其他程序占用，请更换组合", i + 1);
+                    anyhow::bail!(
+                        "快捷键 {} 被其他程序或另一实例占用，请更换组合",
+                        format_hotkey(mods, key)
+                    );
                 }
                 let _ = state.sender.try_send(ShellEvent::Warning(format!(
-                    "快捷键 {} 被其他程序占用，请更换组合",
-                    i + 1
+                    "快捷键 {} 被其他程序或另一实例占用，请更换组合",
+                    format_hotkey(mods, key)
                 )));
             }
         }
@@ -254,21 +286,43 @@ unsafe extern "system" fn window_proc(
             let create = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         }
-        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ShellState;
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState;
         if !state.is_null() {
+            let sender = (*state).sender.clone();
             let send = |event| {
-                let _ = (*state).sender.try_send(event);
+                let _ = sender.try_send(event);
             };
             match message {
                 WM_HOTKEY => {
-                    send(if wparam.0 == 1 {
-                        ShellEvent::Record
-                    } else {
-                        ShellEvent::Pause
-                    });
+                    if (1..=2).contains(&wparam.0) && (*state).pending_hotkey.is_none() {
+                        (*state).pending_hotkey = Some(wparam.0 - 1);
+                        if SetTimer(Some(hwnd), RELEASE_TIMER, 20, None) == 0 {
+                            (*state).pending_hotkey = None;
+                            send(ShellEvent::Warning(
+                                "无法等待快捷键释放，请重新按键。".into(),
+                            ));
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == RELEASE_TIMER => {
+                    if let Some(index) = (*state).pending_hotkey {
+                        let (mods, key) = (*state).keys[index];
+                        if chord_released(mods, key, |vk| GetAsyncKeyState(vk as i32) < 0) {
+                            (*state).pending_hotkey = None;
+                            let _ = KillTimer(Some(hwnd), RELEASE_TIMER);
+                            send(if index == 0 {
+                                ShellEvent::Record
+                            } else {
+                                ShellEvent::Pause
+                            });
+                        }
+                    }
                     return LRESULT(0);
                 }
                 WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => {
+                    (*state).pending_hotkey = None;
+                    let _ = KillTimer(Some(hwnd), RELEASE_TIMER);
                     send(ShellEvent::Locked);
                     return LRESULT(0);
                 }
@@ -331,6 +385,8 @@ unsafe extern "system" fn window_proc(
                     return LRESULT(0);
                 }
                 WM_CLOSE => {
+                    (*state).pending_hotkey = None;
+                    let _ = KillTimer(Some(hwnd), RELEASE_TIMER);
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
@@ -343,6 +399,24 @@ unsafe extern "system" fn window_proc(
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
     }
+}
+fn format_hotkey(mods: u32, key: u32) -> String {
+    let mut parts: Vec<String> = [
+        (MOD_CONTROL.0, "Ctrl"),
+        (MOD_ALT.0, "Alt"),
+        (MOD_SHIFT.0, "Shift"),
+        (MOD_WIN.0, "Win"),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| mods & flag != 0)
+    .map(|(_, name)| name.to_owned())
+    .collect();
+    parts.push(if (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&key) {
+        format!("F{}", key - VK_F1.0 as u32 + 1)
+    } else {
+        char::from_u32(key).unwrap_or('?').to_string()
+    });
+    parts.join("+")
 }
 pub fn show_native_window(hwnd: isize, show: bool) {
     unsafe {
@@ -411,9 +485,108 @@ pub fn native_window_visible(hwnd: isize) -> bool {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires an idle interactive Windows desktop; injects registered test hotkeys"]
+    fn physical_hotkeys_wait_for_all_releases_and_fire_once() {
+        fn input(key: u16, up: bool) {
+            let event = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(key),
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            assert_eq!(
+                unsafe { SendInput(&[event], std::mem::size_of::<INPUT>() as i32) },
+                1
+            );
+        }
+        struct ReleaseKeys;
+        impl Drop for ReleaseKeys {
+            fn drop(&mut self) {
+                for key in [VK_F9.0, VK_F22.0, VK_CONTROL.0, VK_MENU.0] {
+                    input(key, true);
+                }
+            }
+        }
+        let controls = desktop_controls_strict("Ctrl+F9", "Ctrl+Alt+F22")
+            .expect("test hotkeys must be available");
+        let _release = ReleaseKeys;
+        for (main, alt, modifier_first) in [(VK_F9.0, false, false), (VK_F22.0, true, true)] {
+            input(VK_CONTROL.0, false);
+            if alt {
+                input(VK_MENU.0, false);
+            }
+            input(main, false);
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            assert!(controls.events.is_empty(), "a press fired before release");
+            if modifier_first {
+                input(VK_CONTROL.0, true);
+            } else {
+                input(main, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            assert!(controls.events.is_empty(), "a partial release fired");
+            if alt {
+                input(VK_MENU.0, true);
+            }
+            if modifier_first {
+                input(main, true);
+            } else {
+                input(VK_CONTROL.0, true);
+            }
+            let event = controls
+                .events
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("release action missing");
+            assert!(matches!(
+                (event, alt),
+                (ShellEvent::Record, false) | (ShellEvent::Pause, true)
+            ));
+            assert!(
+                controls
+                    .events
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err(),
+                "one chord fired repeatedly"
+            );
+        }
+    }
+    #[test]
     fn hotkeys_validate() {
         assert_eq!(parse_hotkey("Ctrl+Alt+F9").unwrap().1, VK_F9.0 as u32);
         assert!(parse_hotkey("Ctrl+F40").is_err());
         assert!(parse_hotkey("Ctrl").is_err());
+        assert!(parse_hotkey("Ctrl+F9+R").is_err());
+    }
+    #[test]
+    fn every_key_in_a_chord_must_be_released_in_any_order() {
+        for shortcut in ["Ctrl+F9", "Ctrl+Alt+F9", "Ctrl+Shift+Alt+F9"] {
+            let (mods, key) = parse_hotkey(shortcut).unwrap();
+            let mut pressed = vec![key, VK_CONTROL.0 as u32];
+            if mods & MOD_ALT.0 != 0 {
+                pressed.push(VK_MENU.0 as u32);
+            }
+            if mods & MOD_SHIFT.0 != 0 {
+                pressed.push(VK_SHIFT.0 as u32);
+            }
+            for reverse in [false, true] {
+                let mut remaining = pressed.clone();
+                if reverse {
+                    remaining.reverse();
+                }
+                while !remaining.is_empty() {
+                    assert!(!chord_released(mods, key, |vk| remaining.contains(&vk)));
+                    remaining.pop();
+                }
+                assert!(chord_released(mods, key, |_| false));
+            }
+        }
     }
 }

@@ -32,6 +32,11 @@ fn main() {
     }
     #[cfg(windows)]
     {
+        // The UI harness synchronously drives layout inside its async callback.
+        // Debug GPUI layouts need more stack than the MSVC executable default.
+        if std::env::var_os("CARGO_FEATURE_UI_SMOKE").is_some() {
+            println!("cargo:rustc-link-arg=/STACK:16777216");
+        }
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
         let sources = [

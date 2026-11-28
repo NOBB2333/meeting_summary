@@ -310,6 +310,9 @@ pub(super) struct EntityRename {
 #[derive(Clone)]
 enum RenameMode {
     Managed,
+    Recycle {
+        meeting_id: String,
+    },
     Legacy {
         root: PathBuf,
         media: Option<PathBuf>,
@@ -323,6 +326,7 @@ enum RenameMode {
 enum RenameOutcome {
     Moved(opencap_core::RenamedMeeting, Option<String>),
     Migrated(opencap_core::LegacyMigration, Option<String>),
+    Recycled(Option<String>),
 }
 enum RenameState {
     WaitingForPlayer,
@@ -626,6 +630,160 @@ fn persist_meeting_index(paths: impl IntoIterator<Item = PathBuf>) -> anyhow::Re
         }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecycleJournal {
+    version: u32,
+    base: PathBuf,
+    meeting_id: String,
+    recycled: bool,
+}
+
+fn recycle_journal_path(id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+        "会议身份无效"
+    );
+    let index = index_path();
+    let parent = index.parent().context("会议索引目录无效")?;
+    Ok(parent.join(format!(".opencap-recycle-{id}.json")))
+}
+
+fn forget_meeting_index(base: &Path) -> anyhow::Result<()> {
+    let _guard = index_guard()?;
+    let path = index_path();
+    let Some(snapshot) = search::source_bytes_cancellable(&path, None)? else {
+        return Ok(());
+    };
+    let mut paths: BTreeSet<PathBuf> = serde_json::from_slice::<Vec<PathBuf>>(&snapshot)?
+        .into_iter()
+        .collect();
+    if paths.remove(base) {
+        anyhow::ensure!(
+            search::source_bytes_cancellable(&path, None)?.as_deref() == Some(snapshot.as_slice()),
+            "会议路径列表已被外部修改"
+        );
+        opencap_asr::atomic_write(&path, &serde_json::to_vec(&paths)?)?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
+        opencap_core::sync_parent_directory(&path)?;
+    }
+    Ok(())
+}
+
+fn finish_recycle_journal(journal: &RecycleJournal) -> anyhow::Result<()> {
+    anyhow::ensure!(journal.version == 1 && journal.recycled, "回收记录尚未完成");
+    search::forget_meeting(&search_index_path(), &journal.base, &journal.meeting_id)?;
+    forget_meeting_index(&journal.base)?;
+    let path = recycle_journal_path(&journal.meeting_id)?;
+    let bytes = search::source_bytes_cancellable(&path, None)?.context("回收记录不存在")?;
+    let current: RecycleJournal = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        current.version == journal.version
+            && current.base == journal.base
+            && current.meeting_id == journal.meeting_id
+            && current.recycled,
+        "回收记录已变化，保留以便核对"
+    );
+    std::fs::remove_file(&path)?;
+    opencap_core::sync_parent_directory(&path)?;
+    Ok(())
+}
+
+fn recycle_meeting_files(base: &Path, meeting_id: &str) -> anyhow::Result<Option<String>> {
+    opencap_core::recycle_managed_meeting(base, meeting_id, |folder| {
+        let path = recycle_journal_path(meeting_id)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut journal = RecycleJournal {
+            version: 1,
+            base: base.to_path_buf(),
+            meeting_id: meeting_id.to_owned(),
+            recycled: false,
+        };
+        opencap_core::atomic_create_bytes(&path, &serde_json::to_vec(&journal)?)?;
+        opencap_core::sync_parent_directory(&path)?;
+        if let Err(error) = opencap_platform::recycle_path(folder) {
+            if folder.is_dir() {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+            // A shell error can arrive after a move. Do not claim the source
+            // is still present or discard the journal when the outcome is unknown.
+            return Err(error.context("会议原目录已不可见，请检查系统回收站；恢复记录已保留"));
+        }
+        journal.recycled = true;
+        if let Err(error) = opencap_asr::atomic_write(&path, &serde_json::to_vec(&journal)?) {
+            return Ok(Some(format!(
+                "会议已移入回收站，但恢复记录未完成：{error:#}"
+            )));
+        }
+        if let Err(error) = finish_recycle_journal(&journal) {
+            return Ok(Some(format!(
+                "会议已移入回收站，索引稍后重试清理：{error:#}"
+            )));
+        }
+        Ok(None)
+    })
+}
+
+fn recover_recycle_journals() -> anyhow::Result<Vec<PathBuf>> {
+    let index = index_path();
+    let parent = index.parent().context("会议索引目录无效")?;
+    if !parent.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id) = name
+            .strip_prefix(".opencap-recycle-")
+            .and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if recycle_journal_path(id).ok().as_deref() != Some(entry.path().as_path())
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let bytes =
+            search::source_bytes_cancellable(&entry.path(), None)?.context("回收记录不存在")?;
+        let journal: RecycleJournal = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            journal.version == 1 && journal.meeting_id == id,
+            "回收记录无效"
+        );
+        let folder = journal.base.parent().context("回收记录中的会议目录无效")?;
+        let root = folder.parent().context("回收记录中的会议根目录无效")?;
+        anyhow::ensure!(
+            folder.file_name() == journal.base.file_name(),
+            "回收记录中的会议路径无效"
+        );
+        let _scan_guard = opencap_core::meeting_scan_activity(root)?;
+        if folder.exists() {
+            let manifest = opencap_core::meeting_manifest(&journal.base)?
+                .context("原目录存在但无法核对会议身份")?;
+            anyhow::ensure!(
+                manifest.meeting_id == journal.meeting_id,
+                "原目录已属于其他会议"
+            );
+            // The recycle failed, or the user restored the folder already.
+            std::fs::remove_file(entry.path())?;
+            continue;
+        }
+        anyhow::ensure!(journal.recycled, "会议回收状态尚未确认，请检查系统回收站");
+        finish_recycle_journal(&journal)?;
+        removed.push(journal.base);
+    }
+    Ok(removed)
 }
 
 fn relocate_meeting_index(moved: &opencap_core::RenamedMeeting) -> anyhow::Result<()> {
@@ -1736,7 +1894,7 @@ impl Recorder {
             return;
         }
         if self.rename_job.is_some() {
-            self.message = "上一场会议的文件移动尚未结束。".into();
+            self.message = "上一场会议的重命名尚未结束。".into();
             return;
         }
         let loaded = (|| -> anyhow::Result<_> {
@@ -2036,7 +2194,111 @@ impl Recorder {
         self.rename_base = None;
         self.rename_title_baseline = None;
         self.rename_identity = None;
-        self.message = "正在关闭此会议的播放并准备移动文件…".into();
+        self.message = "正在关闭此会议的播放并准备重命名…".into();
+        cx.notify();
+    }
+
+    pub(super) fn confirm_recycle_meeting(&mut self, base: PathBuf, cx: &mut Context<Self>) {
+        if self.active()
+            || self.meeting_task_busy()
+            || self.rename_job.is_some()
+            || self.quit_pending
+        {
+            self.message = "请先结束录制和正在进行的会议任务。".into();
+            cx.notify();
+            return;
+        }
+        match opencap_core::meeting_manifest(&base) {
+            Ok(Some(manifest)) => self.recycle_confirm = Some((base, manifest.meeting_id)),
+            Ok(None) => self.message = "这场旧会议没有资产清单，无法安全回收整个目录。".into(),
+            Err(error) => self.message = format!("无法核对会议文件：{error:#}"),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_recycle_meeting(&mut self, cx: &mut Context<Self>) {
+        let Some((base, meeting_id)) = self.recycle_confirm.clone() else {
+            return;
+        };
+        if self.active()
+            || self.meeting_task_busy()
+            || self.rename_job.is_some()
+            || self.meeting_scan.is_some()
+            || self.audio_export_job.is_some()
+            || self.semantic_task.is_some()
+            || self.quit_pending
+        {
+            self.message = "会议或索引任务尚未结束，请稍后重试。".into();
+            cx.notify();
+            return;
+        }
+        if self.meeting_tags_base.as_ref() == Some(&base)
+            || (self.transcript_output.as_ref() == Some(&base)
+                && (self.transcript.primary_save_pending
+                    || self.minutes_editing()
+                    || self.speakers_view.read(cx).has_unsaved_drafts(cx)))
+            || self.live_notes.as_ref().is_some_and(|notes| {
+                notes.base == base
+                    && (notes.enabled || notes.has_unsaved_work() || notes.settlement_pending())
+            })
+        {
+            self.message = "这场会议仍有未保存的编辑，请先保存或取消。".into();
+            cx.notify();
+            return;
+        }
+        #[cfg(feature = "online-speaker")]
+        if self
+            .online_speakers
+            .as_ref()
+            .is_some_and(|speaker| speaker.base.as_ref() == Some(&base) && !speaker.can_replace())
+        {
+            self.message = "请等待这场会议的说话人结果保存完成。".into();
+            cx.notify();
+            return;
+        }
+        self.persist_notes(cx);
+        if self.notes_base.as_ref() == Some(&base) && self.notes_have_unsaved_work(cx) {
+            self.message = "会议笔记尚未保存。".into();
+            cx.notify();
+            return;
+        }
+        #[cfg(feature = "internal-player")]
+        self.cancel_waveforms_for(&base);
+        #[cfg(feature = "internal-player")]
+        let player = {
+            if self.pending_player.is_some() {
+                self.message = "播放切换尚未结束，请稍后重试。".into();
+                cx.notify();
+                return;
+            }
+            if self.player_base.as_ref() == Some(&base) {
+                self.player.as_ref().and_then(|session| {
+                    self.player_media.as_ref().map(|media| {
+                        let resume = PlayerResume {
+                            media: media.clone(),
+                            snapshot: session.snapshot(),
+                        };
+                        let _ = session.command(opencap_media::PlaybackCommand::Close);
+                        resume
+                    })
+                })
+            } else {
+                None
+            }
+        };
+        self.recycle_confirm = None;
+        self.rename_job = Some(EntityRename {
+            base,
+            title: String::new(),
+            mode: RenameMode::Recycle { meeting_id },
+            state: RenameState::WaitingForPlayer,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            migration_progress: Default::default(),
+            shown_progress: (0, 0),
+            #[cfg(feature = "internal-player")]
+            player,
+        });
+        self.message = "正在关闭此会议的播放并准备移入回收站…".into();
         cx.notify();
     }
 
@@ -2083,6 +2345,9 @@ impl Recorder {
                 let progress = job.migration_progress.clone();
                 std::thread::spawn(move || {
                     let result = match mode {
+                        RenameMode::Recycle { meeting_id } => {
+                            recycle_meeting_files(&base, &meeting_id).map(RenameOutcome::Recycled)
+                        }
                         RenameMode::Managed => opencap_core::rename_managed_meeting(&base, &title)
                             .map(|moved| {
                                 let warning = finish_index_move(&moved).err().map(|error| {
@@ -2118,7 +2383,9 @@ impl Recorder {
                 });
                 job.state = RenameState::Working(rx);
                 if matches!(&job.mode, RenameMode::Managed) {
-                    self.message = "正在移动会议文件；原媒体不会重新编码。".into();
+                    self.message = "正在重命名会议文件；原媒体不会重新编码。".into();
+                } else if matches!(&job.mode, RenameMode::Recycle { .. }) {
+                    self.message = "正在将会议目录移入回收站…".into();
                 }
                 self.rename_job = Some(job);
                 true
@@ -2158,6 +2425,41 @@ impl Recorder {
                     }
                 };
                 match result {
+                    Ok(RenameOutcome::Recycled(warning)) => {
+                        self.meetings.retain(|meeting| meeting.base != job.base);
+                        self.meeting_scan_extra.remove(&job.base);
+                        if self.meeting_selected_base.as_ref() == Some(&job.base) {
+                            self.meeting_selected_base = None;
+                        }
+                        if self
+                            .readonly_meeting
+                            .as_ref()
+                            .is_some_and(|meeting| meeting.base == job.base)
+                        {
+                            self.readonly_meeting = None;
+                        }
+                        if self
+                            .live_notes
+                            .as_ref()
+                            .is_some_and(|notes| notes.base == job.base)
+                        {
+                            self.live_notes = None;
+                        }
+                        if self.notes_base.as_ref() == Some(&job.base) {
+                            self.notes_base = None;
+                            self.notes_index_pending = None;
+                        }
+                        if self.transcript_output.as_ref() == Some(&job.base) {
+                            self.transcript_output = None;
+                            self.transcript = opencap_asr::Transcript::default();
+                            self.transcript_disk_baseline = None;
+                            self.transcript_dirty = true;
+                            self.reset_minutes();
+                        }
+                        self.meeting_search_result = None;
+                        self.message = warning
+                            .unwrap_or_else(|| "会议已移入系统回收站；外部原件保留。".into());
+                    }
                     Ok(RenameOutcome::Moved(moved, warning)) => {
                         if self.meeting_selected_base.as_ref() == Some(&moved.old_base) {
                             self.meeting_selected_base = Some(moved.new_base.clone());
@@ -2271,7 +2573,9 @@ impl Recorder {
                         }
                     }
                     Err(error) => {
-                        self.message = if matches!(&job.mode, RenameMode::Managed) {
+                        self.message = if matches!(&job.mode, RenameMode::Recycle { .. }) {
+                            format!("会议未能移入回收站：{error:#}")
+                        } else if matches!(&job.mode, RenameMode::Managed) {
                             format!(
                                 "会议文件未能完成移动：{error:#}。如日志存在，刷新会议列表会尝试恢复。"
                             )
@@ -2304,7 +2608,9 @@ impl Recorder {
             .child(label(match self.rename_migration {
                 Some(true) => "复制并校验会议文稿和原媒体；旧文件全部保留。",
                 Some(false) => "复制会议文稿并引用原媒体；旧文件全部保留。",
-                None if self.rename_files => "受管理文件会一起移动；外部原件保留原位置。",
+                None if self.rename_files => {
+                    "会议文件夹和受管理文件会同步改名；外部原件保留原位置。"
+                }
                 None => "仅修改显示名称，文件路径不变。",
             }))
             .child(
@@ -2320,7 +2626,7 @@ impl Recorder {
                             if self.rename_migration.is_some() {
                                 "创建副本"
                             } else if self.rename_files {
-                                "移动文件并保存"
+                                "重命名并保存"
                             } else {
                                 "保存名称"
                             },
@@ -2458,7 +2764,7 @@ impl Recorder {
             return;
         }
         let root = self.config.output_dir.clone();
-        let previous = self.meetings.clone();
+        let mut previous = self.meetings.clone();
         // Retain pending paths until a worker has durably merged them into the
         // index. A lock failure or a crashed worker must not lose a meeting.
         let requested_extra = self.meeting_scan_extra.clone();
@@ -2483,6 +2789,15 @@ impl Recorder {
                     cancelled: true,
                 });
                 return;
+            }
+            match recover_recycle_journals() {
+                Ok(recycled) => {
+                    for base in recycled {
+                        extra.remove(&base);
+                        previous.retain(|meeting| meeting.base != base);
+                    }
+                }
+                Err(error) => errors.push(format!("会议回收索引恢复待处理：{error:#}")),
             }
             if root.is_dir() {
                 match opencap_core::recover_meeting_renames(&root) {
@@ -3709,7 +4024,7 @@ impl Recorder {
             .trigger(button("toggle-meeting-locations", "文件位置", false).ghost())
             .child(content)
     }
-    pub(super) fn meeting_header(&self, compact: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn meeting_header(&self, compact: bool, width: f32, cx: &Context<Self>) -> Div {
         let back = button(
             "back-meetings",
             if compact { "列表" } else { "返回列表" },
@@ -3759,37 +4074,36 @@ impl Recorder {
         let mut header = div()
             .flex_shrink_0()
             .px_4()
-            .py_2()
+            .py_1()
             .bg(rgb(SURFACE))
             .border_b_1()
             .border_color(rgb(BORDER))
             .flex()
             .flex_col()
-            .gap_2();
-        if compact {
-            header = header.child(
+            .gap_1();
+        header = header
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .child(back)
                     .child(title)
-                    .child(tabs)
                     .child(self.meeting_locations(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(self.meeting_page == MeetingPage::Transcript, |d| {
+                        d.child(self.transcript_header_actions(!ui::two_columns(width), cx))
+                    })
+                    .when(self.meeting_page != MeetingPage::Transcript, |d| {
+                        d.child(div().flex_1())
+                    })
+                    .child(tabs),
             );
-        } else {
-            header = header
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(back)
-                        .child(title)
-                        .child(self.meeting_locations(cx)),
-                )
-                .child(tabs);
-        }
         if self.rename_base.is_some() && self.rename_base == self.transcript_output {
             header = header.child(self.rename_editor(cx));
         }
@@ -4050,7 +4364,7 @@ impl Recorder {
                             .as_ref()
                             .is_some_and(|media| this.transcript.source.as_ref() == Some(media))
                     {
-                        this.open_internal_player(
+                        this.prepare_internal_player(
                             expected_base,
                             expected_media.expect("已核对媒体"),
                         );
@@ -4061,7 +4375,7 @@ impl Recorder {
                     cx.notify();
                 });
             } else if let Some(media) = media {
-                self.open_internal_player(meeting.base, media);
+                self.prepare_internal_player(meeting.base, media);
             } else {
                 self.message = "会议没有可用的已确认媒体，请检查文件或重新定位。".into();
             }
@@ -5020,6 +5334,7 @@ impl Recorder {
             let relink = meeting.relink_asset_id.clone();
             let relink_is_candidate = meeting.relink_is_candidate;
             let relink_base = meeting.base.clone();
+            let recycle_base = meeting.base.clone();
             let folder = meeting
                 .base
                 .parent()
@@ -5113,7 +5428,15 @@ impl Recorder {
                                 if !meeting.available { "文件缺失" } else if meeting.transcript_read_error { "转写数据未能读取" } else if meeting.summary_available { "已生成纪要" } else if meeting.transcript_available { "仅逐字稿" } else { "待转录" },
                                 if meeting.summary_available { ui::SUCCESS } else { ACCENT },
                                 if meeting.summary_available { 0xe6f4ef } else { SOFT },
-                            )),
+                            ))
+                            .child(
+                                button(("recycle-meeting", i), "删除会议", false)
+                                    .ghost()
+                                    .disabled(!managed || !meeting.available || self.rename_job.is_some())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_recycle_meeting(recycle_base.clone(), cx);
+                                    })),
+                            ),
                     )
                     .child(label(format!("{} · {}", meeting.display_stamp, meeting.details)))
                     .child(
@@ -5145,6 +5468,19 @@ impl Recorder {
                     })
                     .when(self.rename_base.as_ref() == Some(&meeting.base), |d| {
                         d.child(self.rename_editor(cx))
+                    })
+                    .when(self.recycle_confirm.as_ref().is_some_and(|(base, _)| base == &meeting.base), |d| {
+                        d.child(
+                            div().flex().flex_col().gap_2().p_3().rounded_md().border_1().border_color(rgb(BORDER))
+                                .child(label(format!("整个会议文件夹将移入系统回收站：{}", folder.display())))
+                                .child(label("文件夹内的所有文件都会移入回收站；文件夹外导入的原始音视频保留。"))
+                                .child(div().flex().gap_2()
+                                    .child(primary_button(("confirm-recycle-meeting", i), "确认移入回收站")
+                                        .on_click(cx.listener(|this, _, _, cx| this.start_recycle_meeting(cx))))
+                                    .child(button(("cancel-recycle-meeting", i), "取消", false)
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| { this.recycle_confirm = None; cx.notify(); }))))
+                        )
                     })
                     .child(
                         div()

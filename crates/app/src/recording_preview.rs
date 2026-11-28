@@ -90,8 +90,10 @@ impl Recorder {
         #[cfg(feature = "ui-smoke")]
         if std::env::args().any(|arg| {
             arg == "--ui-design-check"
+                || arg == "--ui-floating-check"
                 || arg == "--ui-scroll-bench"
                 || arg == "--ui-correction-bench"
+                || arg == "--ui-speaker-check"
                 || arg == "--ui-chat-bench"
         }) {
             self.idle_preview.take();

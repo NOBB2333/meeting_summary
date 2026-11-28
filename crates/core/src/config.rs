@@ -69,7 +69,7 @@ impl LiveAsrModel {
             Self::Compact => "轻量实时 · 14M",
             Self::Standard => "标准实时 · 中文",
             Self::Enhanced => "增强实时 · 中文",
-            Self::Sentence => "逐句 · 使用文件模型",
+            Self::Sentence => "逐句识别 · 停顿后出字",
         }
     }
 }
@@ -150,6 +150,8 @@ pub struct RecordingConfig {
     pub mic_denoise: bool,
     /// Amplification of captured system audio before mixing; 1.0 preserves the source level.
     pub system_audio_gain: f32,
+    /// Last user-selected playback volume, independent of recording gain.
+    pub playback_volume: f32,
     /// Meter the selected devices while nothing is being recorded.
     pub monitor_levels: bool,
     pub realtime_transcription: bool,
@@ -228,6 +230,7 @@ impl Default for RecordingConfig {
             separate_audio: true,
             mic_denoise: true,
             system_audio_gain: 1.0,
+            playback_volume: 1.0,
             monitor_levels: false,
             realtime_transcription: true,
             transcription_hotwords: "录屏,语音转录,会议纪要,实时字幕".into(),
@@ -335,6 +338,10 @@ impl RecordingConfig {
             "系统声音增益应为 100%–300%"
         );
         anyhow::ensure!(
+            self.playback_volume.is_finite() && (0.0..=1.0).contains(&self.playback_volume),
+            "播放音量应为 0–100%"
+        );
+        anyhow::ensure!(
             (1..=60).contains(&self.max_fps),
             "FPS must be between 1 and 60"
         );
@@ -396,6 +403,17 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod border_tests {
     use super::*;
+    #[test]
+    fn old_settings_keep_full_playback_volume_and_new_volume_round_trips() {
+        let mut config: RecordingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.playback_volume, 1.0);
+        config.playback_volume = 0.37;
+        let restored: RecordingConfig =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(restored.playback_volume, 0.37);
+        config.playback_volume = 1.1;
+        assert!(config.validate().is_err());
+    }
     #[test]
     fn workspace_panels_default_open_and_remember_collapsed_state() {
         let mut config = RecordingConfig::default();

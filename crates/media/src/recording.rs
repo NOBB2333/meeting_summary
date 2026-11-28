@@ -23,12 +23,30 @@ pub enum RecordingCommand {
     SetMicDenoise(bool),
     SetSystemGain(f32),
     SetLevelMeter(bool),
+    SetVideoSource {
+        request_id: u64,
+        target: Option<CaptureTarget>,
+    },
 }
+
+#[derive(Debug, Clone)]
+pub enum VideoSourceEvent {
+    Applied {
+        request_id: Option<u64>,
+        target: Option<CaptureTarget>,
+    },
+    Failed {
+        request_id: u64,
+        error: String,
+    },
+}
+
 pub struct RecordingSession {
     commands: Sender<RecordingCommand>,
     stats: Arc<Mutex<RecordingStats>>,
     worker: Option<JoinHandle<()>>,
     preview: Arc<crate::preview::PreviewSlot>,
+    video_events: Receiver<VideoSourceEvent>,
 }
 
 /// A subscriber receives exactly one aligned source, with independent
@@ -116,6 +134,7 @@ impl RecordingSession {
         );
         std::fs::create_dir_all(&config.output_dir)?;
         let (commands, rx) = unbounded();
+        let (video_events_tx, video_events) = unbounded();
         let stats = Arc::new(Mutex::new(RecordingStats {
             state: RecordingState::Starting,
             ..Default::default()
@@ -127,7 +146,14 @@ impl RecordingSession {
             .name("opencap-recording".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(config, rx, shared.clone(), worker_preview, audio_observers)
+                    run(
+                        config,
+                        rx,
+                        shared.clone(),
+                        worker_preview,
+                        audio_observers,
+                        video_events_tx,
+                    )
                 }));
                 let error = match result {
                     Ok(Ok(())) => None,
@@ -145,6 +171,7 @@ impl RecordingSession {
             stats,
             worker: Some(worker),
             preview,
+            video_events,
         })
     }
     pub fn command(&self, command: RecordingCommand) {
@@ -188,6 +215,14 @@ impl RecordingSession {
         self.commands
             .try_send(RecordingCommand::SetAudio(routing))
             .context("音频设置尚未应用，请稍后重试")
+    }
+    pub fn set_video_source(&self, request_id: u64, target: Option<CaptureTarget>) -> Result<()> {
+        self.commands
+            .try_send(RecordingCommand::SetVideoSource { request_id, target })
+            .context("画面切换请求未发送，请稍后重试")
+    }
+    pub fn take_video_source_event(&self) -> Option<VideoSourceEvent> {
+        self.video_events.try_recv().ok()
     }
     pub fn finished(&self) -> bool {
         self.worker.as_ref().is_none_or(|w| w.is_finished())
@@ -310,17 +345,224 @@ impl MicChain {
         self.last_end_us = None;
     }
 }
+
+#[cfg(windows)]
+type NativeCapture = opencap_platform::WindowsCapture;
+#[cfg(target_os = "macos")]
+type NativeCapture = opencap_platform::MacCapture;
+#[cfg(target_os = "linux")]
+type NativeCapture = opencap_platform::LinuxCapture;
+
+struct CaptureCandidate {
+    target: CaptureTarget,
+    capture: NativeCapture,
+    frames: Receiver<VideoFrame>,
+    errors: Receiver<String>,
+    first: VideoFrame,
+    video_writer: Option<crate::mux::PreparedVideoWriter>,
+}
+
+struct PendingVideoSwitch {
+    request_id: u64,
+    result: Receiver<Result<CaptureCandidate, String>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    worker: JoinHandle<()>,
+}
+
+struct PendingAudioOnly {
+    request_id: u64,
+    result: Receiver<Result<(), String>>,
+    stopped: Option<Result<(), String>>,
+    worker: JoinHandle<()>,
+}
+
+fn stop_capture_for_audio_only(
+    request_id: u64,
+    capture: Option<NativeCapture>,
+) -> Result<PendingAudioOnly> {
+    let (tx, result) = bounded(1);
+    let worker = thread::Builder::new()
+        .name("opencap-stop-source".into())
+        .spawn(move || {
+            let mut capture = capture;
+            let stopped = capture.as_mut().map_or(Ok(()), |capture| {
+                capture.stop().map_err(|error| format!("{error:#}"))
+            });
+            drop(capture);
+            let _ = tx.send(stopped);
+        })?;
+    Ok(PendingAudioOnly {
+        request_id,
+        result,
+        stopped: None,
+        worker,
+    })
+}
+
+fn prepare_video_switch(
+    request_id: u64,
+    target: CaptureTarget,
+    config: &RecordingConfig,
+    clock: &RecordingClock,
+    dropped: &Arc<AtomicU64>,
+    metrics: &Arc<CaptureMetrics>,
+    video_partial: Option<PathBuf>,
+) -> Result<PendingVideoSwitch> {
+    let mut candidate_config = config.clone();
+    candidate_config.audio_only = false;
+    candidate_config.target = target.clone();
+    let clock = clock.clone();
+    let dropped = dropped.clone();
+    let metrics = metrics.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled = cancel.clone();
+    let (tx, result) = bounded(1);
+    let worker = thread::Builder::new()
+        .name("opencap-switch-source".into())
+        .spawn(move || {
+            let prepared = (|| -> Result<CaptureCandidate> {
+                let (frame_tx, frames) = bounded(2);
+                let (error_tx, errors) = bounded(8);
+                let capture = opencap_platform::start_capture(
+                    &candidate_config,
+                    clock,
+                    frame_tx,
+                    frames.clone(),
+                    error_tx,
+                    dropped,
+                    metrics,
+                )?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let first = loop {
+                    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "画面切换已取消");
+                    if let Ok(error) = errors.try_recv() {
+                        anyhow::bail!("{error}");
+                    }
+                    if capture.is_finished() {
+                        anyhow::bail!("新画面采集已结束");
+                    }
+                    match frames.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) => break frame,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            anyhow::bail!("新画面采集已断开")
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                            if Instant::now() >= deadline =>
+                        {
+                            anyhow::bail!("新画面在 10 秒内没有返回图像")
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    }
+                };
+                let video_writer = video_partial
+                    .as_ref()
+                    .map(|path| {
+                        MediaWriter::prepare_video_only(
+                            path,
+                            first.width,
+                            first.height,
+                            &candidate_config,
+                        )
+                    })
+                    .transpose()?;
+                anyhow::ensure!(!cancelled.load(Ordering::Acquire), "画面切换已取消");
+                Ok(CaptureCandidate {
+                    target,
+                    capture,
+                    frames,
+                    errors,
+                    first,
+                    video_writer,
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(prepared);
+        })?;
+    Ok(PendingVideoSwitch {
+        request_id,
+        result,
+        cancel,
+        worker,
+    })
+}
+
+fn black_frame(width: u32, height: u32, pts_us: i64) -> Result<VideoFrame> {
+    let stride = (width as usize)
+        .checked_mul(4)
+        .context("占位画面尺寸过大")?;
+    let len = stride
+        .checked_mul(height as usize)
+        .context("占位画面尺寸过大")?;
+    let mut data = vec![0; len];
+    data.resize(len.saturating_add(VideoFrame::PADDING), 0);
+    Ok(VideoFrame {
+        width,
+        height,
+        stride,
+        pts_us,
+        data: Arc::new(data),
+    })
+}
+
+fn remove_owned_file(path: &Path, identity: &same_file::Handle) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(metadata.file_type().is_file(), "临时文件不再是普通文件");
+    let current = same_file::Handle::from_file(opencap_core::open_regular_file_for_read(path)?)?;
+    anyhow::ensure!(&current == identity, "临时文件已被替换，未删除");
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn activate_split_writer(
+    prepared: crate::mux::PreparedVideoWriter,
+    video_partial: &Path,
+    audio_partial: &Path,
+    marker: &Path,
+    meeting_id: &str,
+    width: u32,
+    height: u32,
+) -> Result<MediaWriter> {
+    let video_identity =
+        same_file::Handle::from_file(opencap_core::open_regular_file_for_read(video_partial)?)?;
+    let audio_name = audio_partial
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("音频片段名称无效")?;
+    let video_name = video_partial
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("画面片段名称无效")?;
+    let record = serde_json::json!({"version":1,
+        "audio": audio_name,
+        "video": video_name});
+    opencap_core::atomic_create_bytes(marker, &serde_json::to_vec(&record)?)?;
+    let marker_identity =
+        same_file::Handle::from_file(opencap_core::open_regular_file_for_read(marker)?)?;
+    let mut writer = prepared.activate();
+    let result = black_frame(width, height, 0)
+        .and_then(|frame| writer.video(&frame))
+        .and_then(|_| promote_recording_audio_to_video(video_partial, meeting_id));
+    if let Err(error) = result {
+        drop(writer);
+        let _ = remove_owned_file(video_partial, &video_identity);
+        let _ = remove_owned_file(marker, &marker_identity);
+        return Err(error);
+    }
+    Ok(writer)
+}
+
 fn run(
     config: RecordingConfig,
     commands: Receiver<RecordingCommand>,
     stats: Arc<Mutex<RecordingStats>>,
     preview: Arc<crate::preview::PreviewSlot>,
     audio_observers: Vec<AudioSubscription>,
+    video_events: Sender<VideoSourceEvent>,
 ) -> Result<()> {
     let clock = RecordingClock::new();
-    let (video_tx, video_rx) = bounded(2);
+    let (video_tx, mut video_rx) = bounded(2);
     let (audio_tx, audio_rx) = bounded(256);
-    let (errors_tx, errors_rx) = bounded(8);
+    let (errors_tx, mut errors_rx) = bounded(8);
     let (warn_tx, warn_rx) = bounded(16);
     let _channel_keepalive = (
         video_tx.clone(),
@@ -343,7 +585,7 @@ fn run(
             capture_metrics.clone(),
         )?)
     };
-    let capture_path = capture.as_ref().map_or(
+    let mut capture_path = capture.as_ref().map_or(
         "native system audio / microphone only; no video capture",
         |capture| capture.capture_path(),
     );
@@ -360,7 +602,7 @@ fn run(
     } else {
         None
     };
-    let (output, partial) = unique_output(&config.output_dir, config.audio_only)?;
+    let (mut output, partial) = unique_output(&config.output_dir, config.audio_only)?;
     // Keep the identity pinned until the recording, report and exports finish.
     let _meeting_activity = managed_meeting_activity(&output)?;
     let recording_meeting_id = meeting_manifest(&output)?
@@ -381,6 +623,17 @@ fn run(
     } else {
         MediaWriter::new_audio(&partial, &config)?
     };
+    // Only sessions which began audio-only need a second, video-only fragment.
+    // Sessions that began with video already have a video track in `writer`.
+    let mut video_writer: Option<MediaWriter> = None;
+    let video_partial = output.with_extension("partial.mp4");
+    let split_marker = output.with_extension("capture-split.json");
+    let mut active_source = (!config.audio_only).then(|| config.target.clone());
+    let mut pending_video: Option<PendingVideoSwitch> = None;
+    let mut pending_audio_only: Option<PendingAudioOnly> = None;
+    let mut old_capture_workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut paused_video_request: Option<(u64, Option<CaptureTarget>)> = None;
+    let mut video_changes = vec![serde_json::json!({"at_us": 0, "target": active_source})];
     for observer in audio_observers {
         writer.observe_audio_source_for(
             observer.sender,
@@ -458,6 +711,11 @@ fn run(
         let loop_started = Instant::now();
         loop_iterations += 1;
         let mut stop = false;
+        let mut requested_video = if clock.is_paused() {
+            None
+        } else {
+            paused_video_request.take()
+        };
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
@@ -561,6 +819,22 @@ fn run(
                         system_gain = gain;
                     }
                 }
+                RecordingCommand::SetVideoSource { request_id, target } => {
+                    if pending_video.is_some()
+                        || pending_audio_only.is_some()
+                        || requested_video.is_some()
+                        || paused_video_request.is_some()
+                    {
+                        let _ = video_events.send(VideoSourceEvent::Failed {
+                            request_id,
+                            error: "上一项画面切换尚未完成".into(),
+                        });
+                    } else if clock.is_paused() {
+                        paused_video_request = Some((request_id, target));
+                    } else {
+                        requested_video = Some((request_id, target));
+                    }
+                }
                 RecordingCommand::SetAudio(next) => {
                     if writer.audio_cursor_us().is_none() {
                         stats
@@ -654,13 +928,273 @@ fn run(
         if stop {
             break;
         }
-        if let Ok(reason) = errors_rx.try_recv() {
-            stop_reason = Some(reason);
-            break;
+        if !clock.is_paused() && requested_video.is_none() {
+            requested_video = paused_video_request.take();
         }
-        if capture.as_ref().is_some_and(|c| c.is_finished()) {
-            stop_reason = Some("屏幕采集线程已结束，正在保存已录制内容".into());
-            break;
+        if let Some((request_id, target)) = requested_video {
+            if target == active_source
+                && pending_video.is_none()
+                && pending_audio_only.is_none()
+                && (target.is_some() || old_capture_workers.is_empty())
+            {
+                let _ = video_events.send(VideoSourceEvent::Applied {
+                    request_id: Some(request_id),
+                    target,
+                });
+            } else if let Some(target) = target {
+                let separate_path = (writer.video.is_none() && video_writer.is_none())
+                    .then(|| video_partial.clone());
+                match prepare_video_switch(
+                    request_id,
+                    target,
+                    &config,
+                    &clock,
+                    &dropped,
+                    &capture_metrics,
+                    separate_path,
+                ) {
+                    Ok(pending) => pending_video = Some(pending),
+                    Err(error) => {
+                        let _ = video_events.send(VideoSourceEvent::Failed {
+                            request_id,
+                            error: format!("{error:#}"),
+                        });
+                    }
+                }
+            } else if let Some(old_capture) = capture.take() {
+                let now = (clock.now_us() - video_epoch).max(0);
+                let active_writer = video_writer.as_mut().unwrap_or(&mut writer);
+                if let Some(encoder) = active_writer.video.as_ref() {
+                    let frame = black_frame(encoder.inner.width(), encoder.inner.height(), now)?;
+                    active_writer.video(&frame)?;
+                    preview.publish(&frame, &mut preview_tick);
+                    latest = Some(frame);
+                    policy = FramePolicy::default();
+                }
+                active_source = None;
+                video_changes.push(serde_json::json!({"at_us": now, "target": null}));
+                match stop_capture_for_audio_only(request_id, Some(old_capture)) {
+                    Ok(pending) => pending_audio_only = Some(pending),
+                    Err(error) => {
+                        for worker in old_capture_workers.drain(..) {
+                            let _ = worker.join();
+                        }
+                        let _ = video_events.send(VideoSourceEvent::Applied {
+                            request_id: None,
+                            target: None,
+                        });
+                        let _ = video_events.send(VideoSourceEvent::Failed {
+                            request_id,
+                            error: format!("画面已转黑，但无法确认屏幕采集已停止：{error:#}"),
+                        });
+                        stats
+                            .lock()
+                            .warnings
+                            .push(format!("画面已关闭，但无法等待采集线程：{error:#}"));
+                    }
+                }
+            } else {
+                active_source = None;
+                if old_capture_workers.is_empty() {
+                    let _ = video_events.send(VideoSourceEvent::Applied {
+                        request_id: Some(request_id),
+                        target: None,
+                    });
+                } else {
+                    match stop_capture_for_audio_only(request_id, None) {
+                        Ok(pending) => pending_audio_only = Some(pending),
+                        Err(error) => {
+                            for worker in old_capture_workers.drain(..) {
+                                let _ = worker.join();
+                            }
+                            stats
+                                .lock()
+                                .warnings
+                                .push(format!("画面已关闭，但无法启动等待线程：{error:#}"));
+                            let _ = video_events.send(VideoSourceEvent::Applied {
+                                request_id: Some(request_id),
+                                target: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut old_index = 0;
+        while old_index < old_capture_workers.len() {
+            if old_capture_workers[old_index].is_finished() {
+                let _ = old_capture_workers.swap_remove(old_index).join();
+            } else {
+                old_index += 1;
+            }
+        }
+        if let Some(pending) = pending_audio_only.as_mut() {
+            let result = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Some(Err("采集关闭线程意外退出".into()))
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            };
+            if result.is_some() && pending.stopped.is_none() {
+                pending.stopped = result;
+            }
+            if pending.stopped.is_some() && old_capture_workers.is_empty() {
+                let pending = pending_audio_only.take().unwrap();
+                let _ = pending.worker.join();
+                if let Some(Err(error)) = pending.stopped {
+                    stats
+                        .lock()
+                        .warnings
+                        .push(format!("关闭旧画面时发生错误：{error}"));
+                    let _ = video_events.send(VideoSourceEvent::Applied {
+                        request_id: None,
+                        target: None,
+                    });
+                    let _ = video_events.send(VideoSourceEvent::Failed {
+                        request_id: pending.request_id,
+                        error: format!("画面已转黑，但无法确认屏幕采集已停止：{error}"),
+                    });
+                } else {
+                    let _ = video_events.send(VideoSourceEvent::Applied {
+                        request_id: Some(pending.request_id),
+                        target: None,
+                    });
+                }
+            }
+        }
+        if !clock.is_paused()
+            && let Some(pending) = pending_video.as_ref()
+        {
+            let result = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Some(Err("画面切换线程意外退出".into()))
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let pending = pending_video.take().unwrap();
+                let _ = pending.worker.join();
+                match result {
+                    Ok(mut candidate) => {
+                        let split_result = if let Some(prepared) = candidate.video_writer.take() {
+                            activate_split_writer(
+                                prepared,
+                                &video_partial,
+                                &partial,
+                                &split_marker,
+                                &recording_meeting_id,
+                                candidate.first.width,
+                                candidate.first.height,
+                            )
+                            .map(|next| {
+                                video_writer = Some(next);
+                                stats.lock().output = Some(video_partial.clone());
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        match split_result {
+                            Ok(()) => {
+                                capture_path = candidate.capture.capture_path();
+                                if let Some(old) = capture.replace(candidate.capture) {
+                                    match thread::Builder::new()
+                                        .name("opencap-old-source".into())
+                                        .spawn(move || drop(old))
+                                    {
+                                        Ok(worker) => old_capture_workers.push(worker),
+                                        Err(error) => stats
+                                            .lock()
+                                            .warnings
+                                            .push(format!("旧采集线程退出失败：{error}")),
+                                    }
+                                }
+                                let first = candidate
+                                    .frames
+                                    .try_iter()
+                                    .last()
+                                    .unwrap_or(candidate.first);
+                                video_rx = candidate.frames;
+                                errors_rx = candidate.errors;
+                                latest = Some(first);
+                                active_source = Some(candidate.target.clone());
+                                stats.lock().encoder = video_writer
+                                    .as_ref()
+                                    .unwrap_or(&writer)
+                                    .video
+                                    .as_ref()
+                                    .map(|video| video.name.clone())
+                                    .unwrap_or_else(|| "aac".into());
+                                let now = (clock.now_us() - video_epoch).max(0);
+                                video_changes.push(
+                                    serde_json::json!({"at_us": now, "target": candidate.target}),
+                                );
+                                policy = FramePolicy::default();
+                                last_capture = Instant::now();
+                                idle_warned = false;
+                                let _ = video_events.send(VideoSourceEvent::Applied {
+                                    request_id: Some(pending.request_id),
+                                    target: active_source.clone(),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = video_events.send(VideoSourceEvent::Failed {
+                                    request_id: pending.request_id,
+                                    error: format!("{error:#}"),
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = video_events.send(VideoSourceEvent::Failed {
+                            request_id: pending.request_id,
+                            error,
+                        });
+                    }
+                }
+            }
+        }
+        if active_source.is_some() {
+            let lost = errors_rx.try_recv().ok().or_else(|| {
+                capture
+                    .as_ref()
+                    .is_some_and(|c| c.is_finished())
+                    .then(|| "屏幕采集线程已结束".into())
+            });
+            if let Some(reason) = lost {
+                if let Some(old) = capture.take() {
+                    match thread::Builder::new()
+                        .name("opencap-lost-source".into())
+                        .spawn(move || drop(old))
+                    {
+                        Ok(worker) => old_capture_workers.push(worker),
+                        Err(error) => stats
+                            .lock()
+                            .warnings
+                            .push(format!("旧采集线程退出失败：{error}")),
+                    }
+                }
+                let now = (clock.now_us() - video_epoch).max(0);
+                let active_writer = video_writer.as_mut().unwrap_or(&mut writer);
+                if let Some(encoder) = active_writer.video.as_ref() {
+                    let frame = black_frame(encoder.inner.width(), encoder.inner.height(), now)?;
+                    active_writer.video(&frame)?;
+                    preview.publish(&frame, &mut preview_tick);
+                    latest = Some(frame);
+                    policy = FramePolicy::default();
+                }
+                active_source = None;
+                video_changes
+                    .push(serde_json::json!({"at_us": now, "target": null, "reason": reason}));
+                stats.lock().warnings.push(format!(
+                    "{reason}；当前画面为黑屏，请检查音频并重新选择画面"
+                ));
+                let _ = video_events.send(VideoSourceEvent::Applied {
+                    request_id: None,
+                    target: None,
+                });
+            }
         }
         for warning in warn_rx.try_iter() {
             stats.lock().warnings.push(warning);
@@ -704,7 +1238,7 @@ fn run(
                 frame.pts_us = now;
                 if policy.accept(&frame, &config) {
                     let measured = Instant::now();
-                    writer.video(&frame)?;
+                    video_writer.as_mut().unwrap_or(&mut writer).video(&frame)?;
                     encode_max_ms = encode_max_ms.max(measured.elapsed().as_secs_f64() * 1000.);
                     let measured = Instant::now();
                     preview.publish(&frame, &mut preview_tick);
@@ -753,14 +1287,26 @@ fn run(
                 audio_retry_tick = Instant::now();
             }
             writer.flush_io()?;
+            if let Some(video_writer) = &mut video_writer {
+                video_writer.flush_io()?;
+            }
             // PulseAudio-only Linux sessions do not require an X11/Wayland
             // connection. Absence of DISPLAY is not a lock-screen event.
-            let requires_desktop = !(cfg!(target_os = "linux") && config.audio_only);
+            let requires_desktop = !(cfg!(target_os = "linux") && active_source.is_none());
             if requires_desktop && !opencap_platform::desktop_available() {
                 stop_reason = Some("桌面已锁定或无法访问，录制已安全结束".into());
                 break;
             }
-            let bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+            let bytes = std::fs::metadata(&partial)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .saturating_add(if video_writer.is_some() {
+                    std::fs::metadata(&video_partial)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                } else {
+                    0
+                });
             let elapsed = tick.elapsed().as_secs_f64();
             let (cpu, memory) = meter.sample();
             let mut route_states = audio.route_status();
@@ -796,15 +1342,18 @@ fn run(
             let mut s = stats.lock();
             s.audio_routes = route_states;
             s.duration_seconds = now as f64 / 1_000_000.0;
-            s.fps = (writer.frames - last_frames) as f64 / elapsed;
-            s.encoded_frames = writer.frames;
+            let frame_count = video_writer
+                .as_ref()
+                .map_or(writer.frames, |video| video.frames);
+            s.fps = frame_count.saturating_sub(last_frames) as f64 / elapsed;
+            s.encoded_frames = frame_count;
             s.bitrate_kbps = bytes.saturating_sub(last_bytes) as f64 * 8.0 / 1000.0 / elapsed;
             s.bytes = bytes;
             s.dropped_frames = dropped.load(Ordering::Relaxed);
             // Every queue eviction was also a completed capture. The bounded
             // queue can shift up to two frames between adjacent samples.
             let captured = capture_received.saturating_add(s.dropped_frames);
-            let capture_fps = if config.audio_only {
+            let capture_fps = if active_source.is_none() {
                 None
             } else {
                 Some(captured.saturating_sub(last_captured) as f64 / elapsed)
@@ -829,7 +1378,7 @@ fn run(
                 "loop_iterations": loop_iterations,
                 "encode_max_ms": encode_max_ms, "preview_max_ms": preview_max_ms,
                 "audio_write_max_ms": audio_write_max_ms, "paused": clock.is_paused(),
-                "video_stages": writer.take_video_stage_timings(),
+                "video_stages": video_writer.as_mut().unwrap_or(&mut writer).take_video_stage_timings(),
                 "preview_stage": preview_timing.take(), "audio_mix_encode_mux_stage": audio_timing.take()
             }));
             loop_max_ms = 0.;
@@ -859,17 +1408,17 @@ fn run(
                 }
             }
             peaks = [0.0; 2];
-            if !config.audio_only
+            if active_source.is_some()
                 && !idle_warned
                 && !clock.is_paused()
-                && matches!(config.target, CaptureTarget::Window(_))
+                && matches!(active_source.as_ref(), Some(CaptureTarget::Window(_)))
                 && last_capture.elapsed() > Duration::from_secs(5)
             {
                 s.warnings
                     .push("窗口画面静止或不可见，当前保留最后画面".into());
                 idle_warned = true;
             }
-            last_frames = writer.frames;
+            last_frames = frame_count;
             last_captured = captured;
             last_bytes = bytes;
             tick = Instant::now();
@@ -896,7 +1445,7 @@ fn run(
             &audio_rx,
             &errors_rx,
             &warn_rx,
-            !paused && !config.audio_only,
+            !paused && active_source.is_some(),
             timeout,
         );
     }
@@ -904,6 +1453,26 @@ fn run(
     let (_, was_paused, stop_generation) = clock.snapshot();
     clock.pause();
     let stop_us = (clock.now_us() - video_epoch).max(1);
+    if let Some(pending) = pending_video.take() {
+        pending.cancel.store(true, Ordering::Release);
+        let _ = pending.worker.join();
+        let _ = video_events.send(VideoSourceEvent::Failed {
+            request_id: pending.request_id,
+            error: "录制已停止".into(),
+        });
+    }
+    if let Some(pending) = pending_audio_only.take() {
+        let _ = pending.worker.join();
+    }
+    for worker in old_capture_workers.drain(..) {
+        let _ = worker.join();
+    }
+    if let Some((request_id, _)) = paused_video_request.take() {
+        let _ = video_events.send(VideoSourceEvent::Failed {
+            request_id,
+            error: "录制已停止".into(),
+        });
+    }
     if let Some(capture) = capture.as_mut()
         && let Err(error) = capture.stop()
     {
@@ -915,14 +1484,20 @@ fn run(
     // An asynchronous backend may publish its final completed capture while
     // stopping. Keep it only when its media timestamp can follow the last frame.
     let mut tail = None;
-    for mut frame in video_rx.try_iter().filter(|_| !was_paused) {
+    let last_video_us = video_writer
+        .as_ref()
+        .map_or(writer.last_video_us, |video| video.last_video_us);
+    for mut frame in video_rx
+        .try_iter()
+        .filter(|_| !was_paused && active_source.is_some())
+    {
         frame.pts_us = (frame.pts_us - video_epoch).clamp(0, stop_us.saturating_sub(1));
-        if frame.pts_us * 90 / 1000 > writer.last_video_us * 90 / 1000 {
+        if frame.pts_us * 90 / 1000 > last_video_us * 90 / 1000 {
             tail = Some(frame);
         }
     }
     if let Some(frame) = tail {
-        writer.video(&frame)?;
+        video_writer.as_mut().unwrap_or(&mut writer).video(&frame)?;
     }
     if let Err(error) = audio.stop() {
         stats
@@ -946,26 +1521,78 @@ fn run(
         rebase_audio(&mut tail, video_epoch);
         writer.audio(tail);
     }
-    let encoder_options = writer
+    let current_video_writer = video_writer.as_ref().unwrap_or(&writer);
+    let encoder_options = current_video_writer
         .video
         .as_ref()
         .map(|v| v.options.clone())
         .unwrap_or_default();
-    let encoder_details = writer.video.as_ref().map(|v| v.details());
-    let frames = writer.frames;
+    let encoder_details = current_video_writer.video.as_ref().map(|v| v.details());
+    let frames = current_video_writer.frames;
+    let had_video = current_video_writer.video.is_some();
     let has_audio = writer.audio_cursor_us().is_some();
     let final_audio_observers = writer.finish_with_observer_status(stop_us)?;
-    crate::recover_file(&partial, &output)
-        .context("Recording saved as partial media; finalization/recovery failed")?;
-    if let Err(error) = std::fs::remove_file(&partial) {
+    let partial_identity =
+        same_file::Handle::from_file(opencap_core::open_regular_file_for_read(&partial)?)?;
+    if let Some(video) = video_writer.take() {
+        video.finish(stop_us)?;
+        let video_identity = same_file::Handle::from_file(
+            opencap_core::open_regular_file_for_read(&video_partial)?,
+        )?;
+        let marker_identity =
+            same_file::Handle::from_file(opencap_core::open_regular_file_for_read(&split_marker)?)?;
+        output = output.with_extension("mp4");
+        crate::merge_capture_fragments(&video_partial, &partial, &output)
+            .context("音视频片段已保留，可稍后恢复合成")?;
+        if config.separate_audio {
+            let audio_output = output.with_extension("m4a");
+            match crate::recover_file(&partial, &audio_output) {
+                Ok(()) => {
+                    if let Err(error) = register_meeting_asset_checked(
+                        &output,
+                        "recording_audio",
+                        AssetOwnership::Managed,
+                        Path::new(audio_output.file_name().context("音频文件名无效")?),
+                        Some(&recording_meeting_id),
+                    ) {
+                        stats
+                            .lock()
+                            .warnings
+                            .push(format!("独立音频已保存，但资产登记失败：{error:#}"));
+                    }
+                    stats.lock().audio_output = Some(audio_output);
+                }
+                Err(error) => stats
+                    .lock()
+                    .warnings
+                    .push(format!("视频已保存，独立音频导出失败：{error:#}")),
+            }
+        }
+        if let Err(error) = remove_owned_file(&video_partial, &video_identity) {
+            stats
+                .lock()
+                .warnings
+                .push(format!("视频已保存，画面临时文件无法清理：{error}"));
+        }
+        if let Err(error) = remove_owned_file(&split_marker, &marker_identity) {
+            stats
+                .lock()
+                .warnings
+                .push(format!("视频已保存，合成记录无法清理：{error}"));
+        }
+    } else {
+        crate::recover_file(&partial, &output)
+            .context("Recording saved as partial media; finalization/recovery failed")?;
+    }
+    if let Err(error) = remove_owned_file(&partial, &partial_identity) {
         stats.lock().warnings.push(format!(
             "录制已保存，但临时录制文件无法清理：{}：{error}",
             partial.display()
         ));
     }
-    if config.audio_only {
+    if !had_video {
         stats.lock().audio_output = Some(output.clone());
-    } else if config.separate_audio && has_audio {
+    } else if config.separate_audio && has_audio && !config.audio_only {
         let audio_output = output.with_extension("m4a");
         match crate::export_audio(&output, &audio_output) {
             Ok(()) => stats.lock().audio_output = Some(audio_output),
@@ -1003,7 +1630,7 @@ fn run(
         } else {
             0.
         };
-        s.av_offset_ms = if has_audio && !config.audio_only {
+        s.av_offset_ms = if has_audio && had_video {
             container_av_offset(&output).ok()
         } else {
             None
@@ -1014,9 +1641,9 @@ fn run(
         }
         s.clone()
     };
-    let report = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "meeting_id": recording_meeting_id, "recording_started_unix_ms": recording_started_unix_ms, "recording_start_basis": "wall clock observed at media timeline origin", "frame_rate_valid": !config.audio_only && snapshot.duration_seconds > 0.0, "bitrate_valid": snapshot.duration_seconds > 0.0, "config": config, "stats": snapshot, "encoder_options": encoder_options, "encoder_details": encoder_details, "output_media":output_media,
-        "pixel_format": if config.audio_only { None } else { Some("8-bit 4:2:0 BT.709 SDR") }, "time_base": if config.audio_only { "1/48000" } else { "1/90000" }, "rate_control": if config.audio_only { "AAC bitrate" } else if snapshot.encoder.ends_with("_qsv") { "ICQ (no hard VBV cap)" } else { "quality with encoder-specific rate control" },
-        "audio_changes": audio_changes, "capture_metrics": capture_metrics.snapshot(), "performance_samples": performance_samples,
+    let report = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "meeting_id": recording_meeting_id, "recording_started_unix_ms": recording_started_unix_ms, "recording_start_basis": "wall clock observed at media timeline origin", "frame_rate_valid": had_video && snapshot.duration_seconds > 0.0, "bitrate_valid": snapshot.duration_seconds > 0.0, "config": config, "stats": snapshot, "encoder_options": encoder_options, "encoder_details": encoder_details, "output_media":output_media,
+        "pixel_format": if had_video { Some("8-bit 4:2:0 BT.709 SDR") } else { None }, "time_base": if had_video { "1/90000" } else { "1/48000" }, "rate_control": if !had_video { "AAC bitrate" } else if snapshot.encoder.ends_with("_qsv") { "ICQ (no hard VBV cap)" } else { "quality with encoder-specific rate control" },
+        "audio_changes": audio_changes, "video_changes": video_changes, "capture_metrics": capture_metrics.snapshot(), "performance_samples": performance_samples,
         "boundary_discarded_audio_chunks": boundary_discarded_audio_chunks,
         "boundary_discarded_audio_frames": boundary_discarded_audio_frames,
         "boundary_discard_note": "recorder queue only; excludes capture-side drops and route reconfiguration discards; frames are stereo sample frames at 48 kHz",

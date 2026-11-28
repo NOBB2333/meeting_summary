@@ -409,6 +409,81 @@ pub fn register_meeting_asset_checked(
     Ok(Some(id))
 }
 
+/// Preserve the stable recording asset identity when an audio-only recording
+/// acquires a video stream before finalization.
+pub fn promote_recording_audio_to_video(base: &Path, expected_meeting_id: &str) -> Result<()> {
+    let base = meeting_base(base);
+    let _activity = crate::managed_meeting_activity(&base)?;
+    let _file_guard = crate::meeting_rename::manifest_write_guard(&base)?;
+    let _guard = manifest_lock().lock();
+    let (mut manifest, baseline) = read_manifest_snapshot(&base)?.context("会议清单不可用")?;
+    anyhow::ensure!(manifest.meeting_id == expected_meeting_id, "会议身份已变化");
+    let audio_name = base
+        .with_extension("m4a")
+        .file_name()
+        .context("音频名称无效")?
+        .to_os_string();
+    let video_name = base
+        .with_extension("mp4")
+        .file_name()
+        .context("视频名称无效")?
+        .to_os_string();
+    let matching: Vec<_> = manifest
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, asset)| {
+            asset.ownership == AssetOwnership::Managed
+                && asset.path == Path::new(&audio_name)
+                && asset.role == "recording_audio"
+        })
+        .map(|(index, _)| index)
+        .collect();
+    anyhow::ensure!(matching.len() == 1, "音频资产不唯一，未修改会议清单");
+    anyhow::ensure!(
+        !manifest
+            .assets
+            .iter()
+            .any(|asset| asset.ownership == AssetOwnership::Managed
+                && asset.path == Path::new(&video_name)),
+        "视频资产已存在，未覆盖"
+    );
+    let asset = &mut manifest.assets[matching[0]];
+    anyhow::ensure!(
+        !asset.extra.contains_key("sha256") && !asset.extra.contains_key("size_bytes"),
+        "已登记指纹的资产不能转换"
+    );
+    let asset_id = asset.asset_id.clone();
+    asset.role = "recording_video".into();
+    asset.path = PathBuf::from(&video_name);
+    match write_manifest(&base, &manifest, Some(&baseline)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Replacing the manifest may have succeeded even if syncing its
+            // directory failed. Recognize only our exact committed identity;
+            // otherwise the caller must keep the original recording intact.
+            let committed =
+                read_manifest_snapshot(&base)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(current, _)| {
+                        let mut matches = current
+                            .assets
+                            .iter()
+                            .filter(|asset| asset.asset_id == asset_id);
+                        current.meeting_id == expected_meeting_id
+                            && matches.next().is_some_and(|asset| {
+                                asset.ownership == AssetOwnership::Managed
+                                    && asset.role == "recording_video"
+                                    && asset.path == Path::new(&video_name)
+                            })
+                            && matches.next().is_none()
+                    });
+            if committed { Ok(()) } else { Err(error) }
+        }
+    }
+}
+
 pub fn register_meeting_run(base: &Path, run_id: &str) -> Result<()> {
     register_meeting_run_checked(base, run_id, None)
 }
@@ -850,6 +925,22 @@ pub fn recoverable_recordings(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     scan(root, 3, &mut files);
     files.sort();
+    // A recording which began audio-only and later acquired a video track has
+    // two fragments, but they represent a single recoverable meeting.
+    let paired_video: std::collections::BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|path| path.to_string_lossy().ends_with(".partial.mp4"))
+        .filter(|path| {
+            let base = meeting_base(path);
+            base.with_extension("capture-split.json").is_file()
+                && base.with_extension("partial.m4a").is_file()
+        })
+        .map(|path| meeting_base(path))
+        .collect();
+    files.retain(|path| {
+        !path.to_string_lossy().ends_with(".partial.m4a")
+            || !paired_video.contains(&meeting_base(path))
+    });
     files
 }
 

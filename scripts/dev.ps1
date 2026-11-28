@@ -2,6 +2,10 @@ param([ValidateSet('build','run','test','check','lint','bench')][string]$Task = 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+# Optional machine-local toolchain setup for unregistered SDK/Build Tools installs.
+# This file is ignored by Git and is supplied by the developer when needed.
+$localEnvironment = Join-Path $root '.deps/windows-local-env.ps1'
+if (Test-Path -LiteralPath $localEnvironment -PathType Leaf) { . $localEnvironment }
 $ffmpegRoot = Join-Path $root '.deps/ffmpeg/ffmpeg-9.0.2-full_build-shared'
 . "$PSScriptRoot/runtime.ps1"
 $requiredFiles = @('include/libavcodec/avcodec.h', 'lib/avcodec.lib', 'include/libavfilter/avfilter.h', 'lib/avfilter.lib') + @(Get-OpenCapFfmpegRuntimeNames | ForEach-Object { "bin/$_" })

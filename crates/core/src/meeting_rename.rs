@@ -1,6 +1,7 @@
-//! Journalled moves for meetings whose ownership is already recorded.
+//! Journalled renames for meetings whose ownership is already recorded.
 //!
-//! A rename is staged on the same volume and can be resumed after a crash.
+//! New renames update assets in their existing directory before renaming that
+//! directory once. Older staged journals remain recoverable after a crash.
 //! This module never infers that an external source is managed. Callers must
 //! first quiesce all writers and close playback handles for the meeting.
 use crate::{
@@ -283,6 +284,65 @@ pub fn managed_meeting_activity(base: &Path) -> Result<Option<File>> {
         "会议身份已变化；请刷新会议列表"
     );
     Ok(Some(lease))
+}
+
+/// Recycle a complete, independently managed meeting while excluding writers
+/// and scans. The caller supplies the platform's recycle-bin operation.
+pub fn recycle_managed_meeting<T>(
+    base: &Path,
+    expected_meeting_id: &str,
+    recycle: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let base = meeting_base(base);
+    let folder = base.parent().context("会议目录无效")?;
+    let root = folder.parent().context("会议根目录无效")?;
+    ensure!(
+        folder.file_name().is_some() && folder.file_name() == base.file_name(),
+        "无法确认整场会议的独立目录；未删除任何文件"
+    );
+    let _root_guard = acquire_root(root)?;
+    let _meeting_guard = acquire_meeting(root, expected_meeting_id, true)?;
+    let metadata = fs::symlink_metadata(folder).context("会议目录不可访问")?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "会议目录不是普通目录；未删除任何文件"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "会议目录是重解析点；未删除任何文件"
+        );
+    }
+    let resolved_root = root.canonicalize().context("无法确认会议根目录")?;
+    let resolved_folder = folder.canonicalize().context("无法确认会议目录")?;
+    ensure!(
+        resolved_folder.parent() == Some(resolved_root.as_path()),
+        "会议目录超出会议根目录；未删除任何文件"
+    );
+    let manifest = meeting_manifest(&base)?.context("缺少会议资产清单，无法安全删除")?;
+    ensure!(
+        manifest.meeting_id == expected_meeting_id
+            && Some(manifest.managed_directory.as_os_str()) == folder.file_name(),
+        "会议身份或目录已变化；请刷新后重试"
+    );
+    for asset in &manifest.assets {
+        if asset.ownership == AssetOwnership::External {
+            ensure!(asset.path.is_absolute(), "外部原件路径无效，未删除会议");
+            let external = asset
+                .path
+                .canonicalize()
+                .with_context(|| format!("无法确认外部原件的位置：{}", asset.path.display()))?;
+            ensure!(
+                !external.starts_with(&resolved_folder),
+                "外部原件位于会议目录内，请先移出或重新定位：{}",
+                asset.path.display()
+            );
+        }
+    }
+    recycle(folder)
 }
 
 pub(crate) fn manifest_write_guard(base: &Path) -> Result<Option<File>> {
@@ -617,11 +677,8 @@ fn plan(base: &Path, title: &str) -> Result<Journal> {
     }
     let new_base = new_dir.join(&new_name);
     let id = new_stable_id();
-    let stage = root.join(format!("{JOURNAL_PREFIX}{id}.dir"));
-    ensure!(
-        !exists(&stage) && !exists(&journal_path(root, &id)),
-        "临时重命名位置已存在"
-    );
+    let stage = old_dir.to_path_buf();
+    ensure!(!exists(&journal_path(root, &id)), "重命名日志位置已存在");
     let mut managed: BTreeSet<PathBuf> = manifest
         .assets
         .iter()
@@ -733,7 +790,7 @@ fn plan(base: &Path, title: &str) -> Result<Journal> {
         .extra
         .insert("rename_generation".into(), generation.into());
     Ok(Journal {
-        version: 1,
+        version: 2,
         operation_id: id,
         old_base,
         new_base,
@@ -752,7 +809,7 @@ fn plan(base: &Path, title: &str) -> Result<Journal> {
 
 fn validate_journal(root: &Path, journal: &Journal) -> Result<()> {
     ensure!(
-        journal.version == 1 && uuid::Uuid::parse_str(&journal.operation_id).is_ok(),
+        matches!(journal.version, 1 | 2) && uuid::Uuid::parse_str(&journal.operation_id).is_ok(),
         "重命名日志版本或编号无效"
     );
     let old_dir = journal.old_base.parent().context("旧路径无效")?;
@@ -767,7 +824,11 @@ fn validate_journal(root: &Path, journal: &Journal) -> Result<()> {
         "重命名日志路径不匹配"
     );
     ensure!(
-        journal.stage == root.join(format!("{JOURNAL_PREFIX}{}.dir", journal.operation_id)),
+        if journal.version == 1 {
+            journal.stage == root.join(format!("{JOURNAL_PREFIX}{}.dir", journal.operation_id))
+        } else {
+            journal.stage == old_dir
+        },
         "重命名暂存目录无效"
     );
     ensure!(journal.index <= journal.files.len(), "重命名日志进度无效");
@@ -1262,10 +1323,14 @@ fn advance(root: &Path, journal: &mut Journal) -> Result<RenamedMeeting> {
     let old_dir = journal.old_base.parent().unwrap().to_path_buf();
     let new_dir = journal.new_base.parent().unwrap().to_path_buf();
     if journal.phase == Phase::Planned {
-        match (exists(&old_dir), exists(&journal.stage)) {
-            (true, false) => rename_no_replace(&old_dir, &journal.stage)?,
-            (false, true) => (),
-            _ => bail!("旧目录与暂存目录状态冲突；保留日志等待人工处理"),
+        if journal.version == 1 {
+            match (exists(&old_dir), exists(&journal.stage)) {
+                (true, false) => rename_no_replace(&old_dir, &journal.stage)?,
+                (false, true) => (),
+                _ => bail!("旧目录与暂存目录状态冲突；保留日志等待人工处理"),
+            }
+        } else {
+            ensure!(exists(&old_dir), "原会议目录不可用，保留日志等待恢复");
         }
         journal.phase = Phase::Moving;
         write_journal(&log, journal)?;
@@ -1314,6 +1379,15 @@ fn advance(root: &Path, journal: &mut Journal) -> Result<RenamedMeeting> {
     if journal.phase == Phase::Placing {
         match (exists(&journal.stage), exists(&new_dir)) {
             (true, false) => rename_no_replace(&journal.stage, &new_dir)?,
+            // On a case-insensitive filesystem both spellings can refer to
+            // the same directory. A no-replace rename changes only its case.
+            (true, true)
+                if journal.version == 2 && same_file::is_same_file(&journal.stage, &new_dir)? =>
+            {
+                if journal.stage != new_dir {
+                    rename_no_replace(&journal.stage, &new_dir)?;
+                }
+            }
             (false, true) => {
                 let marker = new_dir.join(OWNER_MARKER);
                 let (bytes, _, _) = read_title_source(&marker, 256)?.context("所有权标记过大")?;
@@ -1628,6 +1702,99 @@ mod tests {
         let manifest = meeting_manifest(&new_base).unwrap().unwrap();
         assert_eq!(manifest.title, "Weekly");
         acknowledge_meeting_rename(&result).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_in_place_rename_keeps_original_directory_and_recovers() {
+        let root = temp_root("in-place-recovery");
+        let old_base = fixture(&root, "旧会议");
+        let mut journal = plan(&old_base, "新会议").unwrap();
+        assert_eq!(journal.version, 2);
+        assert_eq!(journal.stage, old_base.parent().unwrap());
+        journal.phase = Phase::Moving;
+        let first = &journal.files[0];
+        rename_no_replace(
+            &journal.stage.join(&first.from),
+            &journal.stage.join(&first.temporary),
+        )
+        .unwrap();
+        journal.temporary_step = true;
+        write_journal(&journal_path(&root, &journal.operation_id), &journal).unwrap();
+        assert!(old_base.parent().unwrap().is_dir());
+        let recovered = recover_meeting_renames(&root).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].new_base.with_extension("mp4").is_file());
+        acknowledge_meeting_rename(&recovered[0]).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn previous_staged_journal_remains_recoverable() {
+        let root = temp_root("legacy-journal");
+        let old_base = fixture(&root, "旧会议");
+        let mut journal = plan(&old_base, "新会议").unwrap();
+        journal.version = 1;
+        journal.stage = root.join(format!("{JOURNAL_PREFIX}{}.dir", journal.operation_id));
+        write_journal(&journal_path(&root, &journal.operation_id), &journal).unwrap();
+        let recovered = recover_meeting_renames(&root).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].new_base.with_extension("mp4").is_file());
+        acknowledge_meeting_rename(&recovered[0]).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recycling_requires_managed_identity_and_preserves_external_originals() {
+        let root = temp_root("recycle");
+        let base = fixture(&root, "会议");
+        let external = root.join("external.mp4");
+        fs::write(&external, b"original").unwrap();
+        let mut manifest = meeting_manifest(&base).unwrap().unwrap();
+        manifest.assets.push(MeetingAsset {
+            asset_id: new_stable_id(),
+            role: "source_media".into(),
+            ownership: AssetOwnership::External,
+            path: external.clone(),
+            extra: BTreeMap::new(),
+        });
+        fs::write(
+            base.with_extension("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let called = std::cell::Cell::new(false);
+        recycle_managed_meeting(&base, &manifest.meeting_id, |folder| {
+            assert_eq!(folder, base.parent().unwrap());
+            called.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(called.get());
+        assert_eq!(fs::read(&external).unwrap(), b"original");
+        called.set(false);
+        assert!(
+            recycle_managed_meeting(&base, &new_stable_id(), |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        manifest.assets.last_mut().unwrap().path = base.with_extension("mp4");
+        fs::write(
+            base.with_extension("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            recycle_managed_meeting(&base, &manifest.meeting_id, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.get());
         fs::remove_dir_all(root).unwrap();
     }
 }

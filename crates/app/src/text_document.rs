@@ -199,6 +199,7 @@ impl Recorder {
             });
         })
         .detach();
+        self.speaker_panel_open = false;
         self.text_document = Some(document);
     }
     pub(super) fn create_text_document(
@@ -229,6 +230,7 @@ impl Recorder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.speaker_panel_open = false;
         self.text_document = Some(self.create_text_document(path, window, cx));
     }
 }

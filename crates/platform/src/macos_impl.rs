@@ -1007,10 +1007,14 @@ impl Drop for RegionSelection {
         unsafe { oc_region_drop(self.handle) };
     }
 }
-pub fn edit_region(monitor: usize, initial: Option<Rect>) -> Result<RegionSelection> {
+pub fn edit_region(
+    monitor: usize,
+    initial: Option<Rect>,
+    switching: bool,
+) -> Result<RegionSelection> {
     let (tx, events) = unbounded();
     let mut sender = Box::new(tx);
-    let input = cjson(json!({"monitor": monitor, "initial": initial}));
+    let input = cjson(json!({"monitor": monitor, "initial": initial, "switching": switching}));
     let handle = unsafe {
         oc_region(
             input.as_ptr(),

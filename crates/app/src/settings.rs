@@ -53,6 +53,28 @@ fn shortcut_from_key(key: &Keystroke) -> Option<String> {
 }
 
 impl Recorder {
+    pub(super) fn system_gain_event(
+        &mut self,
+        event: &gpui::component::slider::SliderEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::component::slider::{SliderEvent, SliderValue};
+        let (value, released) = match event {
+            SliderEvent::Change(SliderValue::Single(value)) => (*value, false),
+            SliderEvent::Release(SliderValue::Single(value)) => (*value, true),
+            _ => return,
+        };
+        self.config.system_audio_gain = (value / 100.).clamp(1., 3.);
+        if let Some(session) = &self.session {
+            session.command(RecordingCommand::SetSystemGain(
+                self.config.system_audio_gain,
+            ));
+        }
+        if released {
+            self.save();
+        }
+        cx.notify();
+    }
     pub(super) fn restore_hotkeys(&mut self) {
         match opencap_platform::desktop_controls(
             &self.config.hotkey_record,
@@ -72,12 +94,14 @@ impl Recorder {
         cx.stop_propagation();
         if event.keystroke.key == "escape" {
             self.hotkey_capture = None;
+            self.hotkey_candidate = None;
             self.restore_hotkeys();
             self.message = "已取消修改快捷键".into();
             cx.notify();
             return;
         }
         let Some(shortcut) = shortcut_from_key(&event.keystroke) else {
+            self.hotkey_candidate = None;
             self.message = "请按修饰键加字母、数字或 F1–F12；Esc 取消。".into();
             cx.notify();
             return;
@@ -87,10 +111,25 @@ impl Recorder {
             HotkeyCapture::Pause => (self.config.hotkey_record.clone(), shortcut.clone()),
         };
         if record == pause {
+            self.hotkey_candidate = None;
             self.message = "录制和暂停快捷键不能相同，请重新按键。".into();
             cx.notify();
             return;
         }
+        self.hotkey_candidate = Some(shortcut.clone());
+        self.hotkey_main_released = false;
+        self.message = format!("{shortcut} · 请松开全部按键后保存");
+        cx.notify();
+    }
+    pub(super) fn finish_hotkey_capture(&mut self, cx: &mut Context<Self>) {
+        let (Some(which), Some(shortcut)) = (self.hotkey_capture, self.hotkey_candidate.take())
+        else {
+            return;
+        };
+        let (record, pause) = match which {
+            HotkeyCapture::Record => (shortcut.clone(), self.config.hotkey_pause.clone()),
+            HotkeyCapture::Pause => (self.config.hotkey_record.clone(), shortcut.clone()),
+        };
         self.hotkey_capture = None;
         match opencap_platform::desktop_controls_strict(&record, &pause) {
             Ok(controls) => {
@@ -226,12 +265,7 @@ impl Recorder {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.config.show_floating_controls = !this.config.show_floating_controls;
-                    let visible = this.config.show_floating_controls
-                        && matches!(
-                            this.stats.state,
-                            RecordingState::Recording | RecordingState::Paused
-                        );
-                    opencap_platform::show_controls_without_activation(this.floating_hwnd, visible);
+                    this.sync_floating_controls(cx);
                     this.save();
                     cx.notify();
                 })),
@@ -257,9 +291,13 @@ impl Recorder {
                 .disabled(cfg!(target_os = "linux") && !self.config.exclude_app)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let enabled = !this.config.exclude_app;
-                    match opencap_platform::set_capture_exclusion(this.hwnd, enabled).and_then(
-                        |_| opencap_platform::set_capture_exclusion(this.floating_hwnd, enabled),
-                    ) {
+                    match opencap_platform::set_capture_exclusion(this.hwnd, enabled).and_then(|_| {
+                        if this.floating_hwnd == 0 {
+                            Ok(())
+                        } else {
+                            opencap_platform::set_capture_exclusion(this.floating_hwnd, enabled)
+                        }
+                    }) {
                         Ok(()) => {
                             this.config.exclude_app = enabled;
                             this.save();
@@ -334,18 +372,9 @@ impl Recorder {
                     this.save();
                     cx.notify();
                 })),))
-            .child(ui::setting_row("系统声音增益", "对方声音偏小时调高；请配合电平检测，过高可能失真", button(
-                    "system-audio-gain", format!("{:.0}%", self.config.system_audio_gain * 100.), false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.config.system_audio_gain = if this.config.system_audio_gain < 1.25 { 1.5 }
-                        else if this.config.system_audio_gain < 1.75 { 2.0 }
-                        else if this.config.system_audio_gain < 2.5 { 3.0 } else { 1.0 };
-                    if let Some(session) = &this.session {
-                        session.command(RecordingCommand::SetSystemGain(this.config.system_audio_gain));
-                    }
-                    this.save();
-                    cx.notify();
-                })),))
+            .child(ui::setting_row("系统声音增益", "对方声音偏小时调高；100%–300%，拖动立即生效", div().flex().items_center().gap_3()
+                .child(gpui::component::slider::Slider::new(&self.system_gain_slider).w(px(180.)))
+                .child(label(format!("{:.0}%", self.config.system_audio_gain * 100.)))))
             .child(label("录制音轨暂不提供回声消除；会议软件的处理未必作用于本应用采集的麦克风。建议使用耳机，并确认系统声音来源与会议输出设备一致。"))
             .child(ui::setting_row("实时电平检测", "录制前或录制中检查系统声音与麦克风", button(
                     "monitor-levels",
@@ -659,6 +688,32 @@ impl Recorder {
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, _, cx| this.capture_hotkey(event, cx)),
             )
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if this.hotkey_capture.is_none() {
+                    return;
+                }
+                cx.stop_propagation();
+                this.hotkey_main_released |= this
+                    .hotkey_candidate
+                    .as_ref()
+                    .and_then(|key| key.rsplit('+').next())
+                    .is_some_and(|key| key.eq_ignore_ascii_case(&event.keystroke.key));
+                #[cfg(not(windows))]
+                if this.hotkey_main_released && !event.keystroke.modifiers.modified() {
+                    this.finish_hotkey_capture(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.hotkey_capture.is_some() {
+                    cx.stop_propagation();
+                    #[cfg(not(windows))]
+                    if this.hotkey_main_released && !event.modifiers.modified() {
+                        this.finish_hotkey_capture(cx);
+                    }
+                    #[cfg(windows)]
+                    let _ = event;
+                }
+            }))
             .child(ui::section_title("保存与快捷键", "输出文件与操作入口"))
             .child(
                 div()
@@ -723,7 +778,7 @@ impl Recorder {
                     let waiting = self.hotkey_capture == Some(which);
                     ui::setting_row(
                         title,
-                        "点击后按下新的组合键，Esc 取消",
+                        "按下组合键并松开全部按键后保存；Esc 取消",
                         button(
                             ("hotkey-edit", index),
                             if waiting {
@@ -739,6 +794,8 @@ impl Recorder {
                                 if !this.active() {
                                     this.controls = None;
                                     this.hotkey_capture = Some(which);
+                                    this.hotkey_candidate = None;
+                                    this.hotkey_main_released = false;
                                     this.hotkey_focus.focus(window, cx);
                                 }
                                 cx.notify();

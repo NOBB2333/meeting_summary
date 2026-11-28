@@ -8,7 +8,10 @@ mod recording;
 mod reference;
 mod timing;
 pub use encoder::{FfmpegVideoEncoder, probe_encoders};
-pub use mux::{MediaWriter, export_audio, export_audio_cancellable, inspect_output, recover_file};
+pub use mux::{
+    MediaWriter, export_audio, export_audio_cancellable, inspect_output, merge_capture_fragments,
+    recover_file, recover_recording,
+};
 pub use playback_timeline::*;
 #[cfg(feature = "internal-player")]
 pub use player::*;

@@ -776,7 +776,8 @@ impl Recorder {
         }
         #[cfg(feature = "online-speaker")]
         if let Some(mut controller) = self.online_speakers.take() {
-            let relevant = controller.applies_to(self.transcript_output.as_ref(), &self.transcript);
+            let relevant =
+                controller.owns_transcript_turns(self.transcript_output.as_ref(), &self.transcript);
             let result = if relevant {
                 match event {
                     SpeakerEvent::Name(id, name, false, _) => Some(controller.edit_name(*id, name)),
@@ -910,8 +911,12 @@ impl Recorder {
                             "已忘记本机保存的声音；既有会议中的姓名保留。".into()
                         } else if this.transcript.primary_save_pending {
                             "姓名已更新但主稿未保存；请核对冲突或另存恢复副本。".into()
-                        } else if this.transcript.output_warnings.is_empty() {
+                        } else if this.transcript.output_warnings.is_empty()
+                            && this.transcript.is_complete()
+                        {
                             "姓名已保存，逐字稿文件已同步。已有 AI 纪要可在对话中要求更新。".into()
+                        } else if this.transcript.output_warnings.is_empty() {
+                            "姓名已保存并同步；逐字稿仍未完整，Word 暂未更新。".into()
                         } else {
                             "姓名已更新；部分逐字稿文件未同步，可重试同步文件。".into()
                         };

@@ -58,7 +58,7 @@ Copy-OpenCapRuntime -Destination $stage
 foreach ($exe in @('opencap.exe', 'opencap-bench.exe', 'opencap-transcribe.exe')) {
     # Release GUI executables may not have a usable stdout handle. Wait for
     # an explicit exit status instead of relying on a console pipeline.
-    $identityProcess = Start-Process -FilePath (Join-Path $stage $exe) -ArgumentList '--is-production-build' -PassThru
+    $identityProcess = Start-Process -FilePath (Join-Path $stage $exe) -ArgumentList '--is-production-build' -WindowStyle Hidden -PassThru
     if (!$identityProcess.WaitForExit(10000)) {
         $identityProcess.Kill()
         $identityProcess.WaitForExit()

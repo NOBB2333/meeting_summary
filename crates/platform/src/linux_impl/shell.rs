@@ -364,7 +364,11 @@ impl Drop for RegionSelection {
         }
     }
 }
-pub fn edit_region(monitor: usize, initial: Option<Rect>) -> Result<RegionSelection> {
+pub fn edit_region(
+    monitor: usize,
+    initial: Option<Rect>,
+    _switching: bool,
+) -> Result<RegionSelection> {
     let (c, screen) = connect()?;
     let m = *monitors(&c, screen).get(monitor).context("显示器不存在")?;
     let root = m.root;

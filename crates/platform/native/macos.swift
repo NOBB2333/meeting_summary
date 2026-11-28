@@ -529,12 +529,13 @@ final class RegionView: NSView {
     let cancel = NSButton(title: "取消 (Esc)", target: nil, action: nil)
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    init(_ frame: CGRect, _ scale: CGFloat, _ callback: @escaping Callback, _ user: UnsafeMutableRawPointer?, _ initial: [String: Any]?) {
+    init(_ frame: CGRect, _ scale: CGFloat, _ callback: @escaping Callback, _ user: UnsafeMutableRawPointer?, _ initial: [String: Any]?, _ switching: Bool) {
         self.scale = scale; self.callback = callback; self.user = user
         super.init(frame: frame)
         if let r = initial, let x = r["x"] as? Double, let y = r["y"] as? Double, let w = r["width"] as? Double, let h = r["height"] as? Double {
             selection = CGRect(x: x / scale, y: y / scale, width: w / scale, height: h / scale)
         }
+        start.title = switching ? "切换画面" : "开始录制"
         start.target = self; start.action = #selector(confirm); start.bezelStyle = .rounded
         cancel.target = self; cancel.action = #selector(close); cancel.bezelStyle = .rounded
         addSubview(start); addSubview(cancel); controls()
@@ -608,7 +609,7 @@ final class SelectorWindow: NSWindow {
     w.isReleasedWhenClosed = false; w.isOpaque = false; w.backgroundColor = .clear
     w.level = .screenSaver; w.sharingType = .none
     w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    w.contentView = RegionView(CGRect(origin: .zero, size: s.frame.size), s.backingScaleFactor, callback, user, a["initial"] as? [String: Any])
+    w.contentView = RegionView(CGRect(origin: .zero, size: s.frame.size), s.backingScaleFactor, callback, user, a["initial"] as? [String: Any], a["switching"] as? Bool ?? false)
     w.makeKeyAndOrderFront(nil); w.makeFirstResponder(w.contentView); NSApp.activate(ignoringOtherApps: true)
     return Unmanaged.passRetained(w).toOpaque()
 }

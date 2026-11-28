@@ -80,6 +80,48 @@ pub struct MediaWriter {
     video_mux_time: crate::timing::TimingHistogram,
 }
 
+/// A video-only writer prepared before any frame was encoded. In this state
+/// its encoder has no scaler, so the owned FFmpeg contexts can move safely to
+/// the recording thread without blocking the audio loop during probing.
+pub(crate) struct PreparedVideoWriter {
+    output: Option<ff::format::context::Output>,
+    video: Option<crate::encoder::PreparedVideoEncoder>,
+    video_tb: ff::Rational,
+    path: std::path::PathBuf,
+    identity: same_file::Handle,
+    committed: bool,
+}
+
+impl PreparedVideoWriter {
+    pub(crate) fn activate(mut self) -> MediaWriter {
+        self.committed = true;
+        MediaWriter {
+            output: self.output.take().expect("prepared output"),
+            video: Some(self.video.take().expect("prepared encoder").activate()),
+            audio: None,
+            mixer: AudioMixer::new(),
+            video_tb: self.video_tb,
+            audio_tb: (1, 48_000).into(),
+            audio_stream: 1,
+            pending: None,
+            frames: 0,
+            last_video_us: 0,
+            audio_observers: Vec::new(),
+            audio_generation: 0,
+            video_mux_time: Default::default(),
+        }
+    }
+}
+
+impl Drop for PreparedVideoWriter {
+    fn drop(&mut self) {
+        self.output.take();
+        if !self.committed && verify_temporary_path(&self.path, &self.identity).is_ok() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct AudioObserver {
     sender: crossbeam_channel::Sender<PcmAudio>,
     source: AudioSource,
@@ -119,6 +161,53 @@ impl AudioObserver {
     }
 }
 impl MediaWriter {
+    pub(crate) fn prepare_video_only(
+        path: &Path,
+        width: u32,
+        height: u32,
+        config: &RecordingConfig,
+    ) -> Result<PreparedVideoWriter> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        let mut video_config = config.clone();
+        video_config.audio_only = false;
+        video_config.system_audio = false;
+        video_config.microphone = false;
+        video_config.reserve_audio_track = false;
+        video_config.separate_audio = false;
+        let writer = match Self::new(path, width, height, &video_config) {
+            Ok(writer) => writer,
+            Err(error) => {
+                drop(file);
+                if verify_temporary_path(path, &identity).is_ok() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
+        verify_temporary_path(path, &identity)?;
+        let MediaWriter {
+            output,
+            video,
+            video_tb,
+            audio,
+            ..
+        } = writer;
+        anyhow::ensure!(audio.is_none(), "画面临时文件不应包含音轨");
+        Ok(PreparedVideoWriter {
+            output: Some(output),
+            video: Some(video.context("画面编码器不可用")?.into_prepared()?),
+            video_tb,
+            path: path.to_path_buf(),
+            identity,
+            committed: false,
+        })
+    }
+
     pub fn new(path: &Path, width: u32, height: u32, config: &RecordingConfig) -> Result<Self> {
         if config.audio_only {
             return Self::new_audio(path, config);
@@ -545,6 +634,250 @@ fn drain_audio(
         }
     }
     Ok(())
+}
+
+fn next_stream_packet(
+    source: &mut ff::format::context::Input,
+    wanted: usize,
+) -> Result<Option<ff::Packet>> {
+    loop {
+        let mut packet = ff::Packet::empty();
+        match packet.read(source) {
+            Ok(()) if packet.stream() == wanted => return Ok(Some(packet)),
+            Ok(()) => continue,
+            Err(ff::Error::Eof) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Join independently recorded, timestamp-aligned video and audio fragments
+/// without re-encoding. Never overwrite an existing output or remove inputs.
+pub fn merge_capture_fragments(video: &Path, audio: &Path, output: &Path) -> Result<()> {
+    anyhow::ensure!(!output.exists(), "合成目标已存在，未覆盖");
+    super::initialize()?;
+    let video_file = opencap_core::open_regular_file_for_read(video)?;
+    let audio_file = opencap_core::open_regular_file_for_read(audio)?;
+    let video_identity = same_file::Handle::from_file(video_file.try_clone()?)?;
+    let audio_identity = same_file::Handle::from_file(audio_file.try_clone()?)?;
+    let video_before = video_file.metadata()?;
+    let audio_before = audio_file.metadata()?;
+    let filename = output
+        .file_name()
+        .context("合成目标名称无效")?
+        .to_string_lossy();
+    let temporary = output.with_file_name(format!(
+        ".{filename}.merge-{}.partial",
+        opencap_core::new_stable_id()
+    ));
+    let temporary_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let temporary_identity = same_file::Handle::from_file(temporary_file.try_clone()?)?;
+    let result = (|| -> Result<()> {
+        let mut video_input = ff::format::input(video)?;
+        let mut audio_input = ff::format::input(audio)?;
+        let video_stream = video_input
+            .streams()
+            .best(ff::media::Type::Video)
+            .context("画面片段没有视频流")?;
+        let video_index = video_stream.index();
+        let video_tb = video_stream.time_base();
+        let video_parameters = video_stream.parameters();
+        let audio_stream = audio_input
+            .streams()
+            .best(ff::media::Type::Audio)
+            .context("声音片段没有音频流")?;
+        let audio_index = audio_stream.index();
+        let audio_tb = audio_stream.time_base();
+        let audio_parameters = audio_stream.parameters();
+        verify_temporary_path(&temporary, &temporary_identity)?;
+        let mut dest = ff::format::output_as(&temporary, "mp4")?;
+        {
+            let mut target = dest.add_stream(ff::encoder::find(video_parameters.id()))?;
+            target.set_parameters(video_parameters);
+            target.set_time_base(video_tb);
+        }
+        {
+            let mut target = dest.add_stream(ff::encoder::find(audio_parameters.id()))?;
+            target.set_parameters(audio_parameters);
+            target.set_time_base(audio_tb);
+        }
+        let mut options = ff::Dictionary::new();
+        options.set("movflags", "+faststart");
+        dest.write_header_with(options)?;
+        let target_video_tb = dest.stream(0).context("视频输出流缺失")?.time_base();
+        let target_audio_tb = dest.stream(1).context("音频输出流缺失")?.time_base();
+        let mut video_packet = next_stream_packet(&mut video_input, video_index)?;
+        let mut audio_packet = next_stream_packet(&mut audio_input, audio_index)?;
+        let mut video_count = 0u64;
+        let mut audio_count = 0u64;
+        while video_packet.is_some() || audio_packet.is_some() {
+            let timestamp = |packet: &ff::Packet, tb: ff::Rational| {
+                ff::Rescale::rescale(
+                    &packet.dts().or_else(|| packet.pts()).unwrap_or(0),
+                    tb,
+                    (1, 1_000_000),
+                )
+            };
+            let take_video = match (&video_packet, &audio_packet) {
+                (Some(v), Some(a)) => timestamp(v, video_tb) <= timestamp(a, audio_tb),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if take_video {
+                let mut packet = video_packet.take().expect("video packet");
+                packet.rescale_ts(video_tb, target_video_tb);
+                packet.set_stream(0);
+                packet.set_position(-1);
+                packet.write_interleaved(&mut dest)?;
+                video_count += 1;
+                video_packet = next_stream_packet(&mut video_input, video_index)?;
+            } else {
+                let mut packet = audio_packet.take().expect("audio packet");
+                packet.rescale_ts(audio_tb, target_audio_tb);
+                packet.set_stream(1);
+                packet.set_position(-1);
+                packet.write_interleaved(&mut dest)?;
+                audio_count += 1;
+                audio_packet = next_stream_packet(&mut audio_input, audio_index)?;
+            }
+        }
+        anyhow::ensure!(
+            video_count > 0 && audio_count > 0,
+            "录制片段没有完整的音视频数据"
+        );
+        dest.write_trailer()?;
+        drop(dest);
+        drop(video_input);
+        drop(audio_input);
+        verify_temporary_path(&temporary, &temporary_identity)?;
+        verify_merged_media(&temporary)?;
+        for (path, file, identity, before) in [
+            (video, &video_file, &video_identity, &video_before),
+            (audio, &audio_file, &audio_identity, &audio_before),
+        ] {
+            let after = file.metadata()?;
+            anyhow::ensure!(
+                before.len() == after.len()
+                    && before.modified()? == after.modified()?
+                    && *identity
+                        == same_file::Handle::from_file(opencap_core::open_regular_file_for_read(
+                            path
+                        )?)?,
+                "录制片段在合成期间发生变化，未发布结果"
+            );
+        }
+        verify_temporary_path(&temporary, &temporary_identity)?;
+        temporary_file.sync_all()?;
+        std::fs::hard_link(&temporary, output).context("无法在不覆盖文件的情况下保存合成结果")?;
+        verify_temporary_path(output, &temporary_identity)?;
+        opencap_core::sync_parent_directory(output)?;
+        std::fs::remove_file(&temporary)?;
+        Ok(())
+    })();
+    result.with_context(|| {
+        format!(
+            "合成未完成；原始片段保留，暂存文件：{}",
+            temporary.display()
+        )
+    })
+}
+
+/// Require one actually decodable frame from both streams before publishing.
+/// The complete fragments remain available if the check or publication fails.
+fn verify_merged_media(path: &Path) -> Result<()> {
+    let mut input = ff::format::input(path)?;
+    let stream = input
+        .streams()
+        .best(ff::media::Type::Video)
+        .context("合成结果缺少画面")?;
+    let index = stream.index();
+    let mut decoder = ff::codec::context::Context::from_parameters(stream.parameters())?
+        .decoder()
+        .video()?;
+    let mut decoded = false;
+    for (stream, packet) in input.packets() {
+        if stream.index() == index {
+            decoder.send_packet(&packet)?;
+            if decoder
+                .receive_frame(&mut ff::frame::Video::empty())
+                .is_ok()
+            {
+                decoded = true;
+                break;
+            }
+        }
+    }
+    if !decoded {
+        decoder.send_eof()?;
+        decoded = decoder
+            .receive_frame(&mut ff::frame::Video::empty())
+            .is_ok();
+    }
+    anyhow::ensure!(decoded, "合成结果的画面无法解码");
+
+    let mut input = ff::format::input(path)?;
+    let stream = input
+        .streams()
+        .best(ff::media::Type::Audio)
+        .context("合成结果缺少音轨")?;
+    let index = stream.index();
+    let mut decoder = ff::codec::context::Context::from_parameters(stream.parameters())?
+        .decoder()
+        .audio()?;
+    let mut decoded = false;
+    for (stream, packet) in input.packets() {
+        if stream.index() == index {
+            decoder.send_packet(&packet)?;
+            if decoder
+                .receive_frame(&mut ff::frame::Audio::empty())
+                .is_ok()
+            {
+                decoded = true;
+                break;
+            }
+        }
+    }
+    if !decoded {
+        decoder.send_eof()?;
+        decoded = decoder
+            .receive_frame(&mut ff::frame::Audio::empty())
+            .is_ok();
+    }
+    anyhow::ensure!(decoded, "合成结果的声音无法解码");
+    Ok(())
+}
+
+/// Recover either an ordinary fragmented recording or a paired audio/video
+/// recording created by an audio-only session that later switched to video.
+pub fn recover_recording(input: &Path, output: &Path) -> Result<()> {
+    let base = opencap_core::meeting_base(input);
+    let marker = base.with_extension("capture-split.json");
+    if marker.is_file() {
+        let metadata = std::fs::symlink_metadata(&marker)?;
+        anyhow::ensure!(
+            metadata.file_type().is_file() && metadata.len() <= 4096,
+            "合成记录无效"
+        );
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker)?)?;
+        let video = base.with_extension("partial.mp4");
+        let audio = base.with_extension("partial.m4a");
+        anyhow::ensure!(
+            record.get("version").and_then(|v| v.as_u64()) == Some(1)
+                && record.get("video").and_then(|v| v.as_str())
+                    == video.file_name().and_then(|v| v.to_str())
+                && record.get("audio").and_then(|v| v.as_str())
+                    == audio.file_name().and_then(|v| v.to_str()),
+            "合成记录与会议片段不一致"
+        );
+        if video.is_file() && audio.is_file() {
+            return merge_capture_fragments(&video, &audio, output);
+        }
+    }
+    recover_file(input, output)
 }
 
 /// Remux only. The partial file is retained unless a caller explicitly removes it

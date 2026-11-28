@@ -79,7 +79,9 @@ pub fn targets() -> Result<Vec<TargetInfo>> {
 }
 pub fn monitor_bounds(index: usize) -> Result<(i32, i32, u32, u32)> {
     let monitors = Monitor::enumerate()?;
-    let monitor = monitors.get(index).context("Display no longer exists")?;
+    let monitor = monitors
+        .get(index)
+        .context("之前选择的显示器已不可用，请重新选择当前显示器")?;
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -414,6 +416,7 @@ pub fn start_capture(
     dropped: Arc<AtomicU64>,
     metrics: Arc<CaptureMetrics>,
 ) -> Result<WindowsCapture> {
+    keep_winrt_mta_alive()?;
     // Windows owns its yellow capture border. Ask the documented borderless API,
     // then use our platform-neutral border policy for the application's overlay.
     let mut warnings = Vec::new();
@@ -421,7 +424,9 @@ pub fn start_capture(
     let (item, crop) = match config.target {
         CaptureTarget::Monitor(i) | CaptureTarget::Region { monitor: i, .. } => {
             let monitors = Monitor::enumerate()?;
-            let monitor = *monitors.get(i).context("Display no longer exists")?;
+            let monitor = *monitors
+                .get(i)
+                .context("之前选择的显示器已不可用，请重新选择当前显示器")?;
             ensure_sdr(monitor)?;
             let crop = if let CaptureTarget::Region { rect, .. } = config.target {
                 anyhow::ensure!(
@@ -518,6 +523,24 @@ pub fn start_capture(
         warnings,
         path: super::CAPTURE_PATH,
     })
+}
+
+fn keep_winrt_mta_alive() -> Result<()> {
+    // windows-rs caches agile WinRT activation factories for the process lifetime.
+    // If the last MTA is torn down between the border check and WGC startup (or
+    // between recordings), those cached interfaces can point into an unloaded
+    // module. Keep one MTA usage reference until process exit to match the cache.
+    static MTA_USAGE: std::sync::OnceLock<std::result::Result<usize, String>> =
+        std::sync::OnceLock::new();
+    MTA_USAGE
+        .get_or_init(|| {
+            unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() }
+                .map(|cookie| cookie.0 as usize)
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("无法初始化 Windows 画面采集运行时：{error}"))
 }
 
 fn borderless_settings(warnings: &mut Vec<String>) -> DrawBorderSettings {

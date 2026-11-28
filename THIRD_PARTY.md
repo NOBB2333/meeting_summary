@@ -8,6 +8,7 @@
 - Optional speaker models: sherpa-onnx Pyannote segmentation 3.0 INT8 (archive includes CNRS MIT LICENSE), plus 3D-Speaker ERes2Net-base Chinese ONNX (3D-Speaker toolkit Apache-2.0; verify the specific weight/model-card terms before redistribution). Models are downloaded to local cache, never bundled with the app. Sources: https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/models.html and https://github.com/modelscope/3D-Speaker
 - windows-capture 2.0.1: MIT, https://github.com/NiiightmareXD/windows-capture
 - wasapi 0.25.0: MIT, https://github.com/HEnquist/wasapi-rs
+- trash 5.4.0 (macOS and Linux recycling): MIT, https://github.com/Byron/trash-rs; license: `LICENSES/trash-MIT.txt`.
 - ffmpeg-next / ffmpeg-sys-next 9.0.0: WTFPL, https://github.com/zmwangx/rust-ffmpeg
 - FFmpeg 9.0.2 shared distribution: https://www.gyan.dev/ffmpeg/builds/
 - macOS development builds: locally installed Homebrew FFmpeg (this machine: 8.0.1), with bundled dylib dependencies. Apple frameworks are supplied by macOS. The small Swift bridge is project source.

@@ -30,6 +30,420 @@ pub fn preview_source() -> Option<PathBuf> {
     args.next().map(PathBuf::from)
 }
 
+/// Exercise the real speaker controls in an isolated, synthetic workspace.
+pub fn speaker_interaction_check(
+    main: WindowHandle<gpui::base::Root>,
+    entity: Entity<Recorder>,
+    cx: &mut App,
+) {
+    let Some(path) = isolated_dir().filter(|_| std::env::args().any(|a| a == "--ui-speaker-check"))
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let result: Result<()> = async {
+            std::fs::create_dir_all(&path)?;
+            macro_rules! redraw {
+                () => {{
+                    cx.update_window(main.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                    cx.update_window(main.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                }};
+            }
+            for (width, height) in [(1400., 1000.), (620., 900.)] {
+                cx.update_window(main.into(), |_, window, cx| {
+                    window.resize(size(px(width), px(height)));
+                    entity.update(cx, |r, cx| {
+                        r.settings = false;
+                        r.transcription_tab = true;
+                        r.meeting_page = workspace::MeetingPage::Transcript;
+                        r.transcript = opencap_asr::Transcript {
+                            complete: true,
+                            segments: vec![opencap_asr::Segment {
+                                id: 1,
+                                revision: 1,
+                                start_ms: 0,
+                                end_ms: 1000,
+                                text: "合成会议文字".into(),
+                                finalized: true,
+                                correcting: false,
+                                review: None,
+                                extra: Default::default(),
+                            }],
+                            ..Default::default()
+                        };
+                        r.transcript_output = None;
+                        r.transcript_dirty = true;
+                        r.speaker_panel_open = false;
+                        r.speaker_panel_bounds.set(None);
+                        r.text_document = Some(cx.new(|cx| {
+                            text_document::TextDocument::new(path.join("preview.txt"), window, cx)
+                        }));
+                        cx.notify();
+                    });
+                })?;
+                redraw!();
+                futures_timer::Delay::new(Duration::from_millis(150)).await;
+                let toggle = entity
+                    .read_with(cx, |r, _| r.speaker_toggle_bounds.get())
+                    .ok_or_else(|| anyhow::anyhow!("speaker toggle not visible at width {width}"))?;
+                anyhow::ensure!(
+                    toggle.left() >= px(0.) && toggle.right() <= px(width),
+                    "speaker toggle escaped window: {toggle:?}"
+                );
+                cx.update_window(main.into(), |_, window, cx| {
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position: toggle.center(), click_count: 1,
+                        ..Default::default()
+                    }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left, position: toggle.center(), click_count: 1,
+                        ..Default::default()
+                    }), cx);
+                })?;
+                redraw!();
+                futures_timer::Delay::new(Duration::from_millis(150)).await;
+                anyhow::ensure!(entity.read_with(cx, |r, _| {
+                    r.speaker_panel_open && r.speaker_panel_bounds.get().is_some()
+                        && r.text_document.is_none()
+                }), "speaker panel did not replace the text preview at width {width}");
+                if width > 1000. {
+                    let analyze = entity.read_with(cx, |r, _| r.speaker_analyze_bounds.get())
+                        .ok_or_else(|| anyhow::anyhow!("speaker analyze button was not painted"))?;
+                    anyhow::ensure!(analyze.bottom() <= px(height), "speaker analyze button is outside viewport: {analyze:?}");
+                    cx.update_window(main.into(), |_, window, cx| {
+                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left, position: analyze.center(), click_count: 1,
+                            ..Default::default()
+                        }), cx);
+                        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left, position: analyze.center(), click_count: 1,
+                            ..Default::default()
+                        }), cx);
+                    })?;
+                    redraw!();
+                    anyhow::ensure!(entity.read_with(cx, |r, _| {
+                        r.speaker_task.is_none() && r.transcription_status.contains("已保存的会议逐字稿")
+                    }), "blocked analysis did not explain what to do");
+                }
+                let toggle = entity.read_with(cx, |r, _| r.speaker_toggle_bounds.get())
+                    .ok_or_else(|| anyhow::anyhow!("return button not painted"))?;
+                entity.update(cx, |r, _| r.speaker_panel_bounds.set(None));
+                cx.update_window(main.into(), |_, window, cx| {
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position: toggle.center(), click_count: 1,
+                        ..Default::default()
+                    }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left, position: toggle.center(), click_count: 1,
+                        ..Default::default()
+                    }), cx);
+                })?;
+                redraw!();
+                anyhow::ensure!(entity.read_with(cx, |r, _| {
+                    !r.speaker_panel_open && r.speaker_panel_bounds.get().is_none()
+                        && r.text_document.is_none()
+                }), "returning from speakers did not show the current transcript at width {width}");
+            }
+            let source = path.join("synthetic-source.wav");
+            std::fs::write(&source, b"synthetic placeholder")?;
+            let base = path.join("partial-meeting");
+            cx.update_window(main.into(), |_, window, cx| {
+                window.resize(size(px(1400.), px(1000.)));
+                entity.update(cx, |r, cx| {
+                    r.transcript.complete = false;
+                    r.transcript.source = Some(source.clone());
+                    r.transcript.gaps = vec![(1100, 1200)];
+                    r.transcript.segments[0].finalized = false;
+                    r.transcript.segments[0].extra.insert("terminal_unconfirmed".into(), true.into());
+                    r.transcript_output = Some(base.clone());
+                    r.transcript_disk_baseline = Some((base.clone(), "synthetic-baseline".into()));
+                    r.transcript_dirty = true;
+                    r.speaker_panel_open = true;
+                    r.partial_review_bounds.set(None);
+                    r.partial_retranscribe_bounds.set(None);
+                    cx.notify();
+                });
+            })?;
+            redraw!();
+            futures_timer::Delay::new(Duration::from_millis(150)).await;
+            anyhow::ensure!(entity.read_with(cx, |r, _| r.speaker_block_reason().is_none()),
+                "stopped partial transcript still blocks speaker analysis");
+            let review = entity.read_with(cx, |r, _| r.partial_review_bounds.get())
+                .ok_or_else(|| anyhow::anyhow!("partial sentence review action missing"))?;
+            anyhow::ensure!(entity.read_with(cx, |r, _| r.partial_retranscribe_bounds.get().is_some()),
+                "independent retranscription action missing");
+            cx.update_window(main.into(), |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position: review.center(), click_count: 1,
+                    ..Default::default()
+                }), cx);
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left, position: review.center(), click_count: 1,
+                    ..Default::default()
+                }), cx);
+            })?;
+            redraw!();
+            anyhow::ensure!(entity.read_with(cx, |r, _| !r.speaker_panel_open),
+                "review action did not return to the transcript");
+            std::fs::write(path.join("speaker-check.json"), serde_json::to_vec_pretty(
+                &serde_json::json!({"passed":true,"widths":[1400,620],"returns_to_current_transcript":true,"blocked_analysis_explained":true,"partial_analysis_allowed":true,"review_action_clickable":true,"retranscribe_action_visible":true})
+            )?)?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            let _ = std::fs::write(path.join("speaker-check-error.txt"), format!("{error:#}"));
+        }
+        cx.update(|cx| cx.quit());
+    }).detach();
+}
+
+/// Exercise the real recorder actions and recycle job with isolated fixtures.
+pub fn recording_changes_check(recorder: Entity<Recorder>, cx: &mut App) {
+    let Some(path) = isolated_dir().filter(|_| std::env::args().any(|a| a == "--ui-changes-check"))
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let result: Result<()> = async {
+            std::fs::create_dir_all(path.join("recording"))?;
+            let root = path.canonicalize()?;
+            let external = root.join("synthetic-original.wav");
+            std::fs::write(&external, b"external original")?;
+            let base =
+                opencap_core::create_meeting_base(&root.join("recording"), "synthetic recycle")?;
+            opencap_core::register_meeting_asset(
+                &base,
+                "source_media",
+                opencap_core::AssetOwnership::External,
+                &external,
+            )?;
+            let source = CaptureTarget::Region {
+                monitor: 0,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+            };
+            recorder.update(cx, |r, cx| {
+                r.config.target = source.clone();
+                r.config.audio_only = false;
+                r.config.show_recording_preview = false;
+                r.config.show_floating_controls = false;
+                r.config.border_mode = BorderMode::Never;
+                r.mode = 2;
+                r.toggle_record(cx);
+            });
+            let start = std::time::Instant::now();
+            loop {
+                let (state, message) =
+                    recorder.read_with(cx, |r, _| (r.stats.state, r.message.clone()));
+                if state == RecordingState::Recording {
+                    break;
+                }
+                anyhow::ensure!(
+                    state != RecordingState::Failed && start.elapsed() < Duration::from_secs(25),
+                    "录制启动失败：{message}"
+                );
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| {
+                r.confirm_recycle_meeting(base.clone(), cx);
+                r.change_mode(3);
+                cx.notify();
+            });
+            anyhow::ensure!(
+                recorder.read_with(cx, |r, _| r.recycle_confirm.is_none()),
+                "录制时允许了删除"
+            );
+            let start = std::time::Instant::now();
+            while !recorder.read_with(cx, |r, _| r.mode == 3 && r.video_switch_pending.is_none()) {
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "切换仅录音失败");
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| {
+                r.change_mode(0);
+                cx.notify();
+            });
+            anyhow::ensure!(
+                recorder.read_with(cx, |r, _| r.choosing_target && r.picker_mode == Some(0)),
+                "录制时无法选择画面"
+            );
+            recorder.update(cx, |r, cx| {
+                r.close_targets();
+                r.request_video_source(Some(source));
+                cx.notify();
+            });
+            let start = std::time::Instant::now();
+            while !recorder.read_with(cx, |r, _| r.mode == 2 && r.video_switch_pending.is_none()) {
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "切换区域画面失败"
+                );
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| {
+                r.toggle_pause();
+                cx.notify();
+            });
+            let start = std::time::Instant::now();
+            while recorder.read_with(cx, |r, _| r.stats.state != RecordingState::Paused) {
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(5), "暂停失败");
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| {
+                r.change_mode(3);
+                cx.notify();
+            });
+            futures_timer::Delay::new(Duration::from_millis(300)).await;
+            anyhow::ensure!(
+                recorder.read_with(cx, |r, _| r.mode == 2 && r.video_switch_pending.is_some()),
+                "暂停中的切换未等待恢复"
+            );
+            recorder.update(cx, |r, cx| {
+                r.toggle_pause();
+                cx.notify();
+            });
+            let start = std::time::Instant::now();
+            while !recorder.read_with(cx, |r, _| r.mode == 3 && r.video_switch_pending.is_none()) {
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "恢复后未切换画面"
+                );
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| r.toggle_record(cx));
+            let start = std::time::Instant::now();
+            loop {
+                let (state, active, scanning) = recorder.read_with(cx, |r, _| {
+                    (r.stats.state, r.active(), r.meeting_scan.is_some())
+                });
+                if state == RecordingState::Finished && !active && !scanning {
+                    break;
+                }
+                anyhow::ensure!(
+                    state != RecordingState::Failed && start.elapsed() < Duration::from_secs(30),
+                    "保存录制失败"
+                );
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            recorder.update(cx, |r, cx| {
+                r.confirm_recycle_meeting(base.clone(), cx);
+                r.start_recycle_meeting(cx);
+            });
+            let start = std::time::Instant::now();
+            while recorder.read_with(cx, |r, _| r.rename_job.is_some()) {
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "回收任务未结束");
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+            }
+            anyhow::ensure!(
+                !base.parent().unwrap().exists(),
+                "会议目录没有移入回收站：{}",
+                recorder.read_with(cx, |r, _| r.message.clone())
+            );
+            anyhow::ensure!(
+                std::fs::read(&external)? == b"external original",
+                "外部原件发生变化"
+            );
+            Ok(())
+        }
+        .await;
+        let name = if result.is_ok() {
+            "recording-changes-pass.txt"
+        } else {
+            "recording-changes-error.txt"
+        };
+        let text = result.map_or_else(|error| format!("{error:#}"), |_| "passed".into());
+        let _ = std::fs::write(path.join(name), text);
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
+/// Focused real-window check; unlike the full UI smoke test this does not
+/// capture the desktop, open audio devices, or create a recording.
+pub fn floating_lifecycle_check(recorder: Entity<Recorder>, cx: &mut App) {
+    let Some(path) =
+        isolated_dir().filter(|_| std::env::args().any(|a| a == "--ui-floating-check"))
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let result: Result<()> = async {
+            std::fs::create_dir_all(&path)?;
+            futures_timer::Delay::new(Duration::from_millis(500)).await;
+            anyhow::ensure!(
+                recorder.read_with(cx, |r, _| r.floating.is_none() && r.floating_hwnd == 0),
+                "A floating window exists while controls are disabled"
+            );
+            for finish_recording in [false, true] {
+                recorder.update(cx, |r, cx| {
+                    r.config.show_floating_controls = true;
+                    r.stats.state = RecordingState::Recording;
+                    r.sync_floating_controls(cx);
+                });
+                let start = std::time::Instant::now();
+                let hwnd = loop {
+                    let hwnd = recorder.read_with(cx, |r, _| r.floating_hwnd);
+                    if hwnd != 0 {
+                        break hwnd;
+                    }
+                    anyhow::ensure!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "Floating controls did not open"
+                    );
+                    futures_timer::Delay::new(Duration::from_millis(100)).await;
+                };
+                anyhow::ensure!(
+                    opencap_platform::native_window_visible(hwnd),
+                    "Floating controls are not visible"
+                );
+                let region = opencap_platform::window_region(hwnd)?;
+                if let CaptureTarget::Region { rect, .. } = region {
+                    anyhow::ensure!(
+                        rect.width > rect.height * 5 && rect.height <= 250,
+                        "Unexpected controls bounds: {rect:?}"
+                    );
+                }
+                recorder.update(cx, |r, cx| {
+                    if finish_recording {
+                        r.stats.state = RecordingState::Finished;
+                    } else {
+                        r.config.show_floating_controls = false;
+                    }
+                    r.sync_floating_controls(cx);
+                });
+                futures_timer::Delay::new(Duration::from_millis(600)).await;
+                anyhow::ensure!(
+                    recorder.read_with(cx, |r, _| r.floating.is_none() && r.floating_hwnd == 0),
+                    "Floating window handle was retained"
+                );
+                anyhow::ensure!(
+                    !opencap_platform::native_window_visible(hwnd),
+                    "Floating controls remain visible"
+                );
+                #[cfg(windows)]
+                anyhow::ensure!(
+                    opencap_platform::window_region(hwnd).is_err(),
+                    "Native floating window was hidden instead of destroyed"
+                );
+            }
+            Ok(())
+        }
+        .await;
+        let name = if result.is_ok() {
+            "floating-lifecycle-pass.txt"
+        } else {
+            "floating-lifecycle-error.txt"
+        };
+        let text = result.map_or_else(|error| format!("{error:#}"), |_| "passed".into());
+        let _ = std::fs::write(path.join(name), text);
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 /// Exercise the actual GPUI list, and record how many different rows it asked
 /// to lay out at each position. This is not an FPS or recording benchmark.
 pub fn scroll_benchmark(
@@ -231,6 +645,10 @@ pub fn run(
     let exercise_microphone = true;
     #[cfg(target_os = "macos")]
     let exercise_microphone = opencap_platform::microphone_permission_granted();
+    // Capture only our synthetic sample windows when validating recording
+    // controls; an opt-in muted run never opens microphone/system input.
+    let exercise_audio = !std::env::args().any(|arg| arg == "--ui-muted");
+    let exercise_microphone = exercise_microphone && exercise_audio;
     let mut sources = Vec::new();
     let mut sample_windows = Vec::new();
     for index in 0..23 {
@@ -309,7 +727,22 @@ pub fn run(
                 anyhow::ensure!(state!=RecordingState::Failed && start.elapsed()<Duration::from_secs(20),"UI start failed");
                 futures_timer::Delay::new(Duration::from_millis(100)).await;
             }
-            recorder.update(cx,|r,cx| { r.toggle_audio(AudioKind::System); if exercise_microphone { r.toggle_audio(AudioKind::Microphone); } cx.notify(); });
+            anyhow::ensure!(recorder.read_with(cx,|r,_|r.floating.is_none() && r.floating_hwnd==0),"Disabled floating controls created a window");
+            recorder.update(cx,|r,cx| { r.config.show_floating_controls=true; r.sync_floating_controls(cx); });
+            futures_timer::Delay::new(Duration::from_millis(500)).await;
+            let float_hwnd=recorder.read_with(cx,|r,_|r.floating_hwnd);
+            anyhow::ensure!(float_hwnd!=0 && opencap_platform::native_window_visible(float_hwnd),"Enabled floating controls were not shown");
+            let region = opencap_platform::window_region(float_hwnd)?;
+            if let CaptureTarget::Region { rect, .. } = region { anyhow::ensure!(rect.width > rect.height * 5 && rect.height <= 250,"Toolbar has incorrect size: {rect:?}"); }
+            recorder.update(cx,|r,cx| { r.config.show_floating_controls=false; r.sync_floating_controls(cx); });
+            futures_timer::Delay::new(Duration::from_millis(500)).await;
+            anyhow::ensure!(recorder.read_with(cx,|r,_|r.floating.is_none() && r.floating_hwnd==0),"Disabled floating controls were not destroyed");
+            anyhow::ensure!(!opencap_platform::native_window_visible(float_hwnd),"Floating controls remained visible after disabling");
+            recorder.update(cx,|r,cx| {
+                if exercise_audio { r.toggle_audio(AudioKind::System); }
+                if exercise_microphone { r.toggle_audio(AudioKind::Microphone); }
+                cx.notify();
+            });
             futures_timer::Delay::new(Duration::from_secs(2)).await;
             anyhow::ensure!(recorder.read_with(cx,|r,_|r.preview_image.is_some() && r.preview_pts>0),"Recording preview did not receive encoder frames");
             anyhow::ensure!(recorder.read_with(cx,|r,_|r.indicator.as_ref().is_some_and(|i|i.visible())),"Always-on border did not appear");
@@ -351,13 +784,6 @@ pub fn run(
             recorder.update(cx,|r,cx| { r.audio_picker=Some(AudioKind::System); r.page_scroll.set_offset(point(px(0.),px(-190.))); cx.notify(); });
             futures_timer::Delay::new(Duration::from_millis(300)).await;
             shot(hwnd,path.join("06-audio-picker")).await?;
-            let float_hwnd=recorder.read_with(cx,|r,_|r.floating_hwnd);
-            anyhow::ensure!(!opencap_platform::native_window_visible(float_hwnd),"Floating controls unexpectedly appeared by default");
-            recorder.update(cx,|r,cx| { r.config.show_floating_controls=true; opencap_platform::show_controls_without_activation(r.floating_hwnd,true); if let Some(w)=r.floating { let _=w.update(cx,|_,_,cx|cx.notify()); } });
-            futures_timer::Delay::new(Duration::from_millis(300)).await;
-            let region = opencap_platform::window_region(float_hwnd)?;
-            if let CaptureTarget::Region { rect, .. } = region { anyhow::ensure!(rect.width > rect.height * 5 && rect.height <= 250,"Toolbar has incorrect size: {rect:?}"); }
-            shot_target(region,path.join("07-floating-controls")).await?;
             // Optional preloaded real meeting: exercise the library, transcript,
             // internal player seek and search against an actual recording.
             let real = recorder.read_with(cx,|r,_| r.meetings.iter()
@@ -485,7 +911,7 @@ pub fn run(
                 shot(hwnd,path.join("14-library-grouped")).await?;
             }
             let stats=recorder.read_with(cx,|r,_|r.stats.clone());
-            std::fs::write(path.join("ui-smoke.json"),serde_json::to_vec_pretty(&serde_json::json!({"passed":true,"stats":stats,"microphone_exercised":exercise_microphone,"maximized_columns":wide_columns,"real_meeting_exercised":recorder.read_with(cx,|r,_|r.transcript_output.is_some()),"scenarios":["23 real native-window previews","responsive expanded grid and last target","compact scrolling","small-window settings","live encoder preview","minimized target hides border","timed and disabled borders","UI start/pause/resume/stop","live audio and device switch","real meeting open, player seek, short-word search"]}))?)?;
+            std::fs::write(path.join("ui-smoke.json"),serde_json::to_vec_pretty(&serde_json::json!({"passed":true,"stats":stats,"audio_exercised":exercise_audio,"microphone_exercised":exercise_microphone,"maximized_columns":wide_columns,"real_meeting_exercised":recorder.read_with(cx,|r,_|r.transcript_output.is_some()),"scenarios":["23 real native-window previews","responsive expanded grid and last target","compact scrolling","small-window settings","live encoder preview","minimized target hides border","timed and disabled borders","UI start/pause/resume/stop","live audio and device switch","real meeting open, player seek, short-word search"]}))?)?;
             Ok(())
         }.await;
         if let Err(e)=result { let _=std::fs::write(path.join("ui-smoke-error.txt"),format!("{e:#}")); }

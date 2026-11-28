@@ -19,7 +19,52 @@ pub struct FfmpegVideoEncoder {
     submit_time: crate::timing::TimingHistogram,
     drain_time: crate::timing::TimingHistogram,
 }
+
+/// An encoder before the first frame has no thread-bound scaling resources.
+/// It can be prepared on a worker and then moved to the recording thread.
+pub(crate) struct PreparedVideoEncoder {
+    inner: ff::encoder::video::Encoder,
+    name: String,
+    options: BTreeMap<String, String>,
+    gop_us: i64,
+}
+
+impl PreparedVideoEncoder {
+    pub(crate) fn activate(self) -> FfmpegVideoEncoder {
+        FfmpegVideoEncoder {
+            inner: self.inner,
+            name: self.name,
+            options: self.options,
+            scaler: None,
+            source_size: (0, 0),
+            scaled_frame: None,
+            canvas_frame: None,
+            canvas_layout: None,
+            next_keyframe: 0,
+            gop_us: self.gop_us,
+            convert_time: Default::default(),
+            submit_time: Default::default(),
+            drain_time: Default::default(),
+        }
+    }
+}
 impl FfmpegVideoEncoder {
+    pub(crate) fn into_prepared(self) -> Result<PreparedVideoEncoder> {
+        anyhow::ensure!(
+            self.scaler.is_none()
+                && self.scaled_frame.is_none()
+                && self.canvas_frame.is_none()
+                && self.next_keyframe == 0,
+            "不能跨线程移动已经使用的编码器"
+        );
+        Ok(PreparedVideoEncoder {
+            inner: self.inner,
+            name: self.name,
+            options: self.options,
+            gop_us: self.gop_us,
+        })
+    }
+
     pub fn new(name: &str, width: u32, height: u32, config: &RecordingConfig) -> Result<Self> {
         let codec = ff::encoder::find_by_name(name)
             .with_context(|| format!("Encoder {name} is not in this FFmpeg build"))?;

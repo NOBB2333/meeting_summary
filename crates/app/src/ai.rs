@@ -427,6 +427,10 @@ impl Recorder {
             self.ai.chat_reset = false;
         }
     }
+    pub(super) fn minutes_editing(&self) -> bool {
+        self.ai.editing
+    }
+
     pub(super) fn persist_minutes_draft(&mut self, cx: &App) -> bool {
         if !self.ai.editing {
             return false;

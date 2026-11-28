@@ -465,14 +465,7 @@ impl Recorder {
                         .min_w(px(112.))
                         .disabled(transitioning || (!active && self.recovering.is_some()))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if this.mode == 2
-                                && !matches!(this.config.target, CaptureTarget::Region { .. })
-                            {
-                                this.pick_region();
-                                cx.notify();
-                            } else {
-                                this.toggle_record(cx);
-                            }
+                            this.toggle_record(cx);
                         })),
                     ),
             )
@@ -561,7 +554,7 @@ impl Render for Recorder {
         self.sync_player_slider(window, cx);
         #[cfg(feature = "online-speaker")]
         let online_editable = self.online_speakers.as_ref().is_some_and(|controller| {
-            controller.applies_to(self.transcript_output.as_ref(), &self.transcript)
+            controller.owns_transcript_turns(self.transcript_output.as_ref(), &self.transcript)
         });
         #[cfg(not(feature = "online-speaker"))]
         let online_editable = false;
@@ -676,7 +669,7 @@ impl Render for Recorder {
                     | workspace::MeetingPage::Notes
             );
         let page_content = if bounded_document {
-            div().size_full().min_h(px(0.)).px_6().py_4().child(content)
+            div().size_full().min_h(px(0.)).px_4().py_2().child(content)
         } else {
             widgets::scrollable(
                 "page-scroll",
@@ -698,14 +691,18 @@ impl Render for Recorder {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.topbar(compact, cx))
-            .when(documents, |d| d.child(self.meeting_header(compact, cx)))
+            .when(!documents || compact, |d| d.child(self.topbar(compact, cx)))
+            .when(documents, |d| {
+                d.child(self.meeting_header(compact, width, cx))
+            })
             .when_some(self.task_banner(), |d, banner| d.child(banner))
             .child(div().flex_1().min_h(px(0.)).child(page_content));
         if let Some(notice) = self.notification(cx) {
             workspace = workspace.child(notice);
         }
-        workspace = workspace.child(self.recording_bar(compact, cx));
+        if !documents || self.active() {
+            workspace = workspace.child(self.recording_bar(compact, cx));
+        }
         div()
             .size_full()
             .bg(rgb(BG))

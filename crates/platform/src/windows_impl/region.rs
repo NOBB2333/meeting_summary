@@ -35,11 +35,15 @@ impl Drop for RegionSelection {
         }
     }
 }
-pub fn edit_region(monitor: usize, initial: Option<Rect>) -> Result<RegionSelection> {
+pub fn edit_region(
+    monitor: usize,
+    initial: Option<Rect>,
+    switching: bool,
+) -> Result<RegionSelection> {
     let (tx, events) = unbounded();
     let (ready_tx, ready_rx) = bounded(1);
     let worker = std::thread::spawn(move || {
-        if let Err(error) = run_editor(monitor, initial, tx, &ready_tx) {
+        if let Err(error) = run_editor(monitor, initial, switching, tx, &ready_tx) {
             let _ = ready_tx.try_send(Err(format!("{error:#}")));
         }
     });
@@ -60,6 +64,7 @@ struct Selection {
     height: i32,
     editing: bool,
     dragging: bool,
+    switching: bool,
 }
 impl Selection {
     fn toolbar(&self) -> RECT {
@@ -90,6 +95,7 @@ impl Selection {
 fn run_editor(
     monitor: usize,
     initial: Option<Rect>,
+    switching: bool,
     sender: Sender<RegionEvent>,
     ready: &Sender<Result<isize, String>>,
 ) -> Result<()> {
@@ -113,6 +119,7 @@ fn run_editor(
                 sender,
                 width: width as i32,
                 height: height as i32,
+                switching,
                 editing,
                 dragging: false,
             });
@@ -372,7 +379,13 @@ unsafe fn paint(hwnd: HWND, s: &Selection) {
                 dc,
                 start.left + 26,
                 start.top + 15,
-                &"开始录制".encode_utf16().collect::<Vec<_>>(),
+                &(if s.switching {
+                    "切换画面"
+                } else {
+                    "开始录制"
+                })
+                .encode_utf16()
+                .collect::<Vec<_>>(),
             );
             let _ = TextOutW(
                 dc,
@@ -385,9 +398,13 @@ unsafe fn paint(hwnd: HWND, s: &Selection) {
                 dc,
                 30,
                 30,
-                &"拖动框选 · 松开后可继续调整并开始录制 · Esc 取消"
-                    .encode_utf16()
-                    .collect::<Vec<_>>(),
+                &(if s.switching {
+                    "拖动框选 · 松开后可继续调整并切换画面 · Esc 取消"
+                } else {
+                    "拖动框选 · 松开后可继续调整并开始录制 · Esc 取消"
+                })
+                .encode_utf16()
+                .collect::<Vec<_>>(),
             );
         }
         let _ = BitBlt(screen, 0, 0, s.width, s.height, Some(dc), 0, 0, SRCCOPY);

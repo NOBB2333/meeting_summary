@@ -12,6 +12,13 @@ function Get-OpenCapVcRuntimeDirectory {
     if ($env:OPENCAP_VC_RUNTIME_DIR) {
         $candidates += $env:OPENCAP_VC_RUNTIME_DIR
     } else {
+        # A portable or non-registered Build Tools installation may not be
+        # discoverable by vswhere. Keep this machine-specific path out of Git.
+        $localHint = Join-Path (Split-Path -Parent $PSScriptRoot) '.deps/windows-vc-runtime-dir.txt'
+        if (Test-Path -LiteralPath $localHint -PathType Leaf) {
+            $runtimeDirectory = (Get-Content -LiteralPath $localHint -Raw).Trim()
+            if ($runtimeDirectory) { $candidates += $runtimeDirectory }
+        }
         if ($env:VCToolsRedistDir) {
             $candidates += @(Get-ChildItem "$env:VCToolsRedistDir/x64/Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
         }

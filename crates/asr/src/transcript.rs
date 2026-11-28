@@ -699,10 +699,16 @@ impl Transcript {
         if !unconfirmed.is_empty() {
             text.push_str("## 未定稿暂存文字\n\n以下为识别中断时保留的临时结果，未经确认，不作为纪要依据。\n\n");
             for s in unconfirmed {
+                let speaker = speakers.label(s.start_ms, s.end_ms);
                 text.push_str(&format!(
-                    "**段{} · {} · 未定稿**\n\n{}\n\n",
+                    "**段{} · {} · {} · 未定稿**\n\n{}\n\n",
                     s.id,
                     timestamp(s.start_ms, '.'),
+                    escape_markdown(if speaker.is_empty() {
+                        "说话人未分析"
+                    } else {
+                        &speaker
+                    }),
                     escape_markdown(&s.text)
                 ));
             }
@@ -974,16 +980,24 @@ impl Transcript {
             md.push_str("\n## 未定稿暂存文字\n\n以下为识别中断时保留的临时结果，未经确认，不作为纪要依据。\n\n");
             plain.push_str("未定稿暂存文字（识别中断时保留，未经确认，不作为纪要依据）\n\n");
             for s in unconfirmed {
+                let speaker = speakers.label(s.start_ms, s.end_ms);
+                let speaker = if speaker.is_empty() {
+                    "说话人未分析"
+                } else {
+                    &speaker
+                };
                 md.push_str(&format!(
-                    "- 段{} {} · 未定稿：{}\n",
+                    "- 段{} {} · {} · 未定稿：{}\n",
                     s.id,
                     timestamp(s.start_ms, '.'),
+                    escape_markdown(speaker),
                     escape_markdown(&s.text)
                 ));
                 plain.push_str(&format!(
-                    "段{} {} · 未定稿\n{}\n\n",
+                    "段{} {} · {} · 未定稿\n{}\n\n",
                     s.id,
                     timestamp(s.start_ms, '.'),
+                    speaker,
                     s.text
                 ));
             }
@@ -1391,6 +1405,67 @@ mod tests {
             serde_json::from_slice(&std::fs::read(base.with_extension("transcript.json")).unwrap())
                 .unwrap();
         assert!(saved.output_warnings.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn partial_transcript_keeps_speaker_labels_and_unconfirmed_status_on_sync() {
+        let root = std::env::temp_dir().join(format!(
+            "opencap-partial-speakers-{}",
+            opencap_core::new_stable_id()
+        ));
+        let base = root.join("meeting");
+        let mut confirmed = s(1, "确认文字", true);
+        confirmed.start_ms = 0;
+        confirmed.end_ms = 1000;
+        let mut pending = s(1, "暂存文字", false);
+        pending.id = 2;
+        pending.start_ms = 1000;
+        pending.end_ms = 2000;
+        pending
+            .extra
+            .insert("terminal_unconfirmed".into(), true.into());
+        let mut transcript = Transcript {
+            complete: false,
+            segments: vec![confirmed, pending],
+            speaker_turns: vec![
+                SpeakerTurn {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    speaker: 1,
+                    extra: Default::default(),
+                },
+                SpeakerTurn {
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    speaker: 2,
+                    extra: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        transcript.sync_outputs(&base);
+        assert!(transcript.output_warnings.is_empty());
+        let saved: Transcript =
+            serde_json::from_slice(&std::fs::read(base.with_extension("transcript.json")).unwrap())
+                .unwrap();
+        assert!(!saved.is_complete());
+        assert!(saved.segments[0].is_confirmed());
+        assert!(!saved.segments[1].is_confirmed());
+        assert_eq!(saved.speaker_count(), 2);
+        for ext in ["transcript.txt", "transcript.md"] {
+            let output = std::fs::read_to_string(base.with_extension(ext)).unwrap();
+            assert!(
+                output.contains("说话人 2")
+                    && output.contains("暂存文字")
+                    && output.contains("未定稿"),
+                "{ext}: {output}"
+            );
+        }
+        let subtitles = std::fs::read_to_string(base.with_extension("srt")).unwrap();
+        assert!(subtitles.contains("确认文字"));
+        assert!(!subtitles.contains("暂存文字"));
+        assert!(!base.with_extension("transcript.docx").exists());
+        assert!(saved.document_markdown().contains("说话人 2"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

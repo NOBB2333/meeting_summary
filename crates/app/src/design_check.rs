@@ -34,9 +34,20 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
                     r.transcript_new_document = true;
                     cx.notify();
                 });
+                let fixture_base = path.join("recording").join("ui-readability-fixture");
+                std::fs::create_dir_all(fixture_base.parent().unwrap())?;
+                let mut fixture = recorder.read_with(cx, |r, _| r.transcript.clone());
+                fixture.complete = true;
+                fixture.checkpoint(&fixture_base)?;
+                recorder.update(cx, |r, cx| { r.refresh_meetings(); cx.notify(); });
+                for _ in 0..50 {
+                    if recorder.read_with(cx, |r, _| !r.meetings.is_empty()) { break; }
+                    futures_timer::Delay::new(Duration::from_millis(100)).await;
+                }
             }
             let mut rendered = Vec::new();
-            for (width, height) in [(1440., 900.), (620., 700.)] {
+            let mut transcript_viewports = Vec::new();
+            for (width, height) in [(1280., 720.), (1920., 1080.), (620., 700.)] {
                 main.update(cx, |_, window, _| {
                     window.resize(size(px(width), px(height)))
                 })?;
@@ -91,6 +102,9 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
                     });
                     redraw!();
                     futures_timer::Delay::new(Duration::from_millis(300)).await;
+                    // Windows may deliver the DPI/resize callback after the
+                    // first draw. Measure a layout made with those new bounds.
+                    redraw!();
                     if page.starts_with("library-")
                         && std::env::args().any(|a| a == "--ui-design-require-meetings")
                     {
@@ -100,6 +114,7 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
                         );
                     }
                     if page.starts_with("transcript") {
+                        let actual_height = main.update(cx, |_, window, _| f32::from(window.viewport_size().height))?;
                         let viewport_height = recorder.read_with(cx, |r, cx| {
                             r.transcript_view
                                 .read(cx)
@@ -109,12 +124,86 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
                                 .height
                         });
                         anyhow::ensure!(
-                            viewport_height > px(0.),
-                            "transcript has no bounded viewport at {width}x{height}"
+                            viewport_height > px(actual_height * 0.55),
+                            "transcript viewport is too short at {width}x{height} (actual height {actual_height}): {viewport_height:?}"
                         );
+                        transcript_viewports.push(serde_json::json!({"requested_width":width,"requested_height":height,"actual_height":actual_height,"text_height":f32::from(viewport_height)}));
                     }
                     rendered.push(format!("{width}x{height}:{page}"));
                 }
+            }
+            let gain_slider = recorder.read_with(cx, |r, _| r.system_gain_slider.clone());
+            main.update(cx, |_, window, cx| {
+                // Exercise the rendered component and its subscription, rather
+                // than calling the application's event handler directly.
+                let slider = gain_slider;
+                let bounds = slider.read(cx).bounds();
+                anyhow::ensure!(bounds.size.width > px(0.), "gain slider was not laid out");
+                slider.update(cx, |state, cx| {
+                    state.update_value_by_position(Axis::Horizontal, point(bounds.left() + bounds.size.width * 0.375, bounds.center().y), false, window, cx);
+                    state.handle_release(cx);
+                });
+                Ok::<(), anyhow::Error>(())
+            })??;
+            futures_timer::Delay::new(Duration::from_millis(50)).await;
+            recorder.update(cx, |r, _| {
+                anyhow::ensure!((r.config.system_audio_gain - 1.75).abs() < 0.001, "gain did not update during drag");
+                Ok::<(), anyhow::Error>(())
+            })?;
+            #[cfg(feature = "internal-player")]
+            {
+                // A one-second silent WAV tests the real prepare/seek queue
+                // without recording devices, playback sound or user media.
+                let media = path.join("paused-player.wav");
+                let data_bytes = 16000u32 * 2;
+                let mut wav = Vec::new();
+                wav.extend_from_slice(b"RIFF"); wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+                wav.extend_from_slice(b"WAVEfmt "); wav.extend_from_slice(&16u32.to_le_bytes());
+                wav.extend_from_slice(&1u16.to_le_bytes()); wav.extend_from_slice(&1u16.to_le_bytes());
+                wav.extend_from_slice(&16000u32.to_le_bytes()); wav.extend_from_slice(&32000u32.to_le_bytes());
+                wav.extend_from_slice(&2u16.to_le_bytes()); wav.extend_from_slice(&16u16.to_le_bytes());
+                wav.extend_from_slice(b"data"); wav.extend_from_slice(&data_bytes.to_le_bytes());
+                wav.resize(44 + data_bytes as usize, 0);
+                std::fs::write(&media, wav)?;
+                recorder.update(cx, |r, cx| {
+                    let base = path.join("paused-player");
+                    r.settings = false; r.transcription_tab = true; r.meeting_page = workspace::MeetingPage::Transcript;
+                    r.config.playback_volume = 0.37;
+                    r.transcript.source = Some(media.clone()); r.transcript_output = Some(base.clone());
+                    r.prepare_internal_player(base, media.clone()); cx.notify();
+                });
+                main.update(cx, |_, window, _| window.resize(size(px(1280.), px(900.))))?;
+                for _ in 0..50 {
+                    if recorder.read_with(cx, |r, _| r.player_snapshot.as_ref().is_some_and(|s| s.duration_ms.is_some() && !s.position_pending)) { break; }
+                    futures_timer::Delay::new(Duration::from_millis(100)).await;
+                }
+                futures_timer::Delay::new(Duration::from_millis(250)).await;
+                redraw!();
+                recorder.update(cx, |r, _| {
+                    let snapshot = r.player.as_ref().ok_or_else(|| anyhow::anyhow!("prepared player missing"))?.snapshot();
+                    anyhow::ensure!(snapshot.state == opencap_media::PlaybackState::Paused && snapshot.position_ms == 0 && (snapshot.volume - 0.37).abs() < 0.001,
+                        "prepare did not preserve paused/zero/volume state: {snapshot:?}");
+                    Ok::<(), anyhow::Error>(())
+                })?;
+                let volume_slider = recorder.read_with(cx, |r, _| r.player_volume_slider.clone());
+                main.update(cx, |_, window, cx| {
+                    let slider = volume_slider;
+                    let bounds = slider.read(cx).bounds();
+                    anyhow::ensure!(bounds.size.width > px(0.), "volume slider was not laid out");
+                    slider.update(cx, |state, cx| {
+                        state.update_value_by_position(Axis::Horizontal, point(bounds.left() + bounds.size.width * 0.62, bounds.center().y), false, window, cx);
+                        state.handle_release(cx);
+                    });
+                    Ok::<(), anyhow::Error>(())
+                })??;
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+                recorder.update(cx, |r, _| {
+                    let snapshot = r.player.as_ref().unwrap().snapshot();
+                    anyhow::ensure!((r.config.playback_volume - 0.62).abs() < 0.001 && (snapshot.volume - 0.62).abs() < 0.001,
+                        "volume slider did not update the playback session");
+                    r.send_player(opencap_media::PlaybackCommand::Close);
+                    Ok::<(), anyhow::Error>(())
+                })?;
             }
             // Exercise the actual nested wheel handlers with synthetic text only.
             main.update(cx, |_, window, _| window.resize(size(px(1440.), px(600.))))?;
@@ -346,7 +435,7 @@ pub fn run(main: WindowHandle<gpui::base::Root>, recorder: Entity<Recorder>, cx:
             std::fs::write(
                 path.join("ui-design-check.json"),
                 serde_json::to_vec_pretty(
-                    &serde_json::json!({"passed": true, "rendered": rendered, "recording_scroll": {
+                    &serde_json::json!({"passed": true, "rendered": rendered, "transcript_viewports":transcript_viewports, "sliders_update_during_drag":true, "recording_scroll": {
                         "capture_scrolled": true, "target_picker_isolated": true,
                         "page_scrolls_at_edge": true, "collapse_expands_capture": true,
                         "sidebar_collapse_expands_capture": true, "second_screen_transcript_scrolled": true,

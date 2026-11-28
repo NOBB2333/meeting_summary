@@ -201,6 +201,7 @@ pub(super) struct TranscriptView {
     task_running: Option<bool>,
     speaker_turns: Vec<(u64, u64, u32, bool)>,
     speaker_names: Vec<(u32, String)>,
+    copied: bool,
     search_input: Option<Entity<InputState>>,
     search_subscription: Option<Subscription>,
     query: String,
@@ -276,6 +277,7 @@ impl TranscriptView {
             task_running: None,
             speaker_turns: Vec::new(),
             speaker_names: Vec::new(),
+            copied: false,
             search_input: None,
             search_subscription: None,
             query: String::new(),
@@ -461,12 +463,15 @@ impl TranscriptView {
                 .collect();
             self.playback_words.clear();
         }
-        #[cfg(feature = "internal-player")]
-        if new_document
+        let rows_changed = new_document
             || run_changed
             || self.rows.len() != rows.len()
-            || self.rows.iter().zip(&rows).any(|(old, new)| old != new)
-        {
+            || self.rows.iter().zip(&rows).any(|(old, new)| old != new);
+        if rows_changed {
+            self.copied = false;
+        }
+        #[cfg(feature = "internal-player")]
+        if rows_changed {
             self.rows_generation = self.rows_generation.saturating_add(1);
         }
         if new_document || self.rows.first().map(|r| r.id) != rows.first().map(|r| r.id) {
@@ -640,6 +645,33 @@ fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         .map(|(start, word)| start..start + word.len())
         .collect()
 }
+
+/// Copy the same speaker attribution shown beside each sentence, including
+/// uncertain and provisional labels. Live/recovery text remains marked.
+fn copy_transcript_rows(rows: &[Rc<Row>]) -> String {
+    rows.iter()
+        .map(|row| {
+            let status = if row.terminal_unconfirmed {
+                "[未定稿暂存文字] "
+            } else if !row.confirmed {
+                "[识别或复核中，尚未定稿] "
+            } else {
+                ""
+            };
+            if row.speaker.is_empty() {
+                format!("{status}{}", row.text)
+            } else {
+                let time = if row.end_ms > row.start_ms {
+                    opencap_asr::timestamp(row.start_ms, '.')
+                } else {
+                    "时间不可用".into()
+                };
+                format!("[{} · {time}] {status}{}", row.speaker, row.text)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn selectable_html(text: &str, query: &str, playback: &[std::ops::Range<usize>]) -> String {
     fn escape(text: &str) -> String {
         text.replace('&', "&amp;")
@@ -710,7 +742,6 @@ impl Render for TranscriptView {
         let compact = self.compact;
         let read_only = self.read_only;
         let query = self.query.clone();
-        let copy_rows = rows.clone();
         let selection_view = cx.entity().downgrade();
         #[cfg(feature = "internal-player")]
         let playback_active = self.playback_active.clone();
@@ -768,15 +799,13 @@ impl Render for TranscriptView {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(format!("逐字稿 · {} 句", rows.len())))
                     .child(
                         Input::new(self.search_input.as_ref().unwrap())
                             .flex_1()
                             .min_w(px(100.)),
                     )
-                    .child(label(if self.query.is_empty() {
-                        "搜索原文".into()
-                    } else {
-                        format!(
+                    .when(!self.query.is_empty(), |d| d.child(label(format!(
                             "{}/{}",
                             if self.matches.is_empty() {
                                 0
@@ -784,10 +813,9 @@ impl Render for TranscriptView {
                                 self.active_match + 1
                             },
                             self.matches.len()
-                        )
-                    }))
+                        ))))
                     .child(
-                        button("transcript-prev", "上一处", false)
+                        ui::icon_button("transcript-prev", gpui::component::IconName::ChevronUp, "上一处")
                             .ghost()
                             .disabled(self.matches.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -796,7 +824,7 @@ impl Render for TranscriptView {
                             })),
                     )
                     .child(
-                        button("transcript-next", "下一处", false)
+                        ui::icon_button("transcript-next", gpui::component::IconName::ChevronDown, "下一处")
                             .ghost()
                             .disabled(self.matches.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -804,19 +832,12 @@ impl Render for TranscriptView {
                                 cx.notify();
                             })),
                     )
-                    .child(button("copy-transcript", "复制全文", false).on_click(
-                        move |_, _, cx| {
-                            let text = copy_rows
-                                .iter()
-                                .map(|row| if row.terminal_unconfirmed {
-                                    format!("[未定稿暂存文字] {}", row.text)
-                                } else if !row.confirmed {
-                                    format!("[识别或复核中，尚未定稿] {}", row.text)
-                                } else { row.text.to_string() })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        },
+                    .child(button("copy-transcript", if self.copied { "已复制" } else { "复制全文" }, false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_transcript_rows(&this.rows)));
+                            this.copied = true;
+                            cx.notify();
+                        }),
                     )),
             ))
             .when(cfg!(feature = "internal-player"), |d| {
@@ -845,7 +866,7 @@ impl Render for TranscriptView {
                 }
                 d
             })
-            .child(
+            .when(self.live && !following, |d| d.child(
                 div()
                     .flex()
                     .flex_shrink_0()
@@ -879,7 +900,7 @@ impl Render for TranscriptView {
                                 cx.notify();
                             })),
                     ),
-            )
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1213,6 +1234,64 @@ mod tests {
         view.set_query("不存在".into());
         view.step_match(true);
         assert!(view.matches.is_empty());
+    }
+    #[test]
+    fn copying_tracks_speaker_analysis_names_ambiguity_and_unfinished_text() {
+        let mut transcript = live_transcript(5);
+        let mut view = TranscriptView::new();
+        view.update_rows(&transcript, true);
+        assert_eq!(
+            super::copy_transcript_rows(&view.rows),
+            (0..5)
+                .map(|id| format!("第 {id} 段会议内容"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let turn = |start_ms, end_ms, speaker| opencap_asr::SpeakerTurn {
+            extra: Default::default(),
+            start_ms,
+            end_ms,
+            speaker,
+        };
+        transcript.speaker_turns = vec![
+            turn(0, 900, 1),
+            turn(1000, 1900, 2),
+            turn(2000, 2500, 1),
+            turn(2500, 2900, 2),
+            turn(4000, 4900, 2),
+        ];
+        transcript.speaker_names.insert(
+            1,
+            opencap_asr::SpeakerName {
+                extra: Default::default(),
+                name: "张三".into(),
+                matched: false,
+                profile_id: None,
+            },
+        );
+        transcript.segments[4].finalized = false;
+        view.copied = true;
+        view.update_rows(&transcript, false);
+        assert!(!view.copied);
+        let copied = super::copy_transcript_rows(&view.rows);
+        assert!(copied.contains("[张三 · 00:00:00.000] 第 0 段会议内容"));
+        assert!(copied.contains("[说话人 2 · 00:00:01.000] 第 1 段会议内容"));
+        assert!(copied.contains("张三 / 说话人 2（多人／待核对）"));
+        assert!(copied.contains("[说话人未确定 · 00:00:03.000] 第 3 段会议内容"));
+        assert!(copied.contains("[识别或复核中，尚未定稿] 第 4 段会议内容"));
+
+        transcript.speaker_names.get_mut(&1).unwrap().name = "李四".into();
+        view.update_rows(&transcript, false);
+        let renamed = super::copy_transcript_rows(&view.rows);
+        assert!(renamed.contains("[李四 · 00:00:00.000]"));
+        assert!(!renamed.contains("张三"));
+        transcript.segments[4]
+            .extra
+            .insert("terminal_unconfirmed".into(), true.into());
+        view.update_rows(&transcript, false);
+        assert!(
+            super::copy_transcript_rows(&view.rows).contains("[未定稿暂存文字] 第 4 段会议内容")
+        );
     }
     #[test]
     fn background_sentence_correction_replaces_its_row_while_next_sentence_stays_visible() {

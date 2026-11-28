@@ -4,6 +4,7 @@ use opencap_media::{PlaybackCommand, PlaybackRange, PlaybackSession, PlaybackSta
 
 #[derive(Clone)]
 pub(super) enum PlayerRequest {
+    Prepare,
     Play,
     RetryCurrent,
     At(u64),
@@ -33,6 +34,30 @@ fn waveform_cache() -> PathBuf {
 }
 
 impl Recorder {
+    fn set_player_volume(&mut self, volume: f32, persist: bool, cx: &mut Context<Self>) {
+        self.config.playback_volume = volume.clamp(0., 1.);
+        self.send_player(PlaybackCommand::SetVolume(self.config.playback_volume));
+        if persist {
+            self.save();
+        }
+        cx.notify();
+    }
+    pub(super) fn player_volume_event(
+        &mut self,
+        event: &gpui::component::slider::SliderEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::component::slider::{SliderEvent, SliderValue};
+        let (value, released) = match event {
+            SliderEvent::Change(SliderValue::Single(value)) => (*value, false),
+            SliderEvent::Release(SliderValue::Single(value)) => (*value, true),
+            _ => return,
+        };
+        self.set_player_volume(value / 100., released, cx);
+    }
+    pub(super) fn prepare_internal_player(&mut self, base: PathBuf, media: PathBuf) {
+        self.open_internal_player_request(base, media, PlayerRequest::Prepare);
+    }
     pub(super) fn close_player_for_media_change(&mut self, base: &PathBuf) {
         if self
             .pending_player
@@ -284,6 +309,11 @@ impl Recorder {
     }
     pub(super) fn sync_player_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::component::slider::SliderValue;
+        let volume = self.config.playback_volume * 100.;
+        if self.player_volume_slider.read(cx).value() != SliderValue::Single(volume) {
+            self.player_volume_slider
+                .update(cx, |slider, cx| slider.set_value(volume, window, cx));
+        }
         if self.player_drag_preview.is_some() {
             return;
         }
@@ -338,6 +368,7 @@ impl Recorder {
             return;
         }
         let command = match &request {
+            PlayerRequest::Prepare => PlaybackCommand::Seek(0),
             PlayerRequest::Play => PlaybackCommand::Play,
             PlayerRequest::RetryCurrent => {
                 if self.transcript_output.as_ref() != Some(&base)
@@ -410,6 +441,10 @@ impl Recorder {
                 )
                 && !player.finished()
             {
+                if matches!(request, PlayerRequest::Prepare) {
+                    let _ = player.command(PlaybackCommand::Pause);
+                    let _ = player.command(PlaybackCommand::SetRange(None));
+                }
                 if let Err(error) = player.command(command) {
                     self.message = format!("无法播放：{error:#}");
                 } else {
@@ -427,6 +462,7 @@ impl Recorder {
             expected_fingerprint,
         ) {
             Ok(player) => {
+                let _ = player.command(PlaybackCommand::SetVolume(self.config.playback_volume));
                 if let Err(error) = player.command(command) {
                     self.message = format!("无法播放：{error:#}");
                     return;
@@ -1202,7 +1238,6 @@ impl Recorder {
         } else {
             None
         };
-        let volume = snapshot.volume;
         let retry_allowed = self
             .player_base
             .as_deref()
@@ -1238,8 +1273,8 @@ impl Recorder {
                     }
                     "left" => { this.send_player(PlaybackCommand::Seek(snapshot.position_ms.saturating_sub(10_000))); true }
                     "right" => { this.send_player(PlaybackCommand::Seek(snapshot.position_ms.saturating_add(10_000))); true }
-                    "up" => { this.send_player(PlaybackCommand::SetVolume((snapshot.volume + 0.1).min(1.))); true }
-                    "down" => { this.send_player(PlaybackCommand::SetVolume((snapshot.volume - 0.1).max(0.))); true }
+                    "up" => { this.set_player_volume(this.config.playback_volume + 0.1, true, cx); true }
+                    "down" => { this.set_player_volume(this.config.playback_volume - 0.1, true, cx); true }
                     _ => false,
                 };
                 if handled { cx.stop_propagation(); cx.notify(); }
@@ -1413,27 +1448,10 @@ impl Recorder {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        ui::icon_button("player-volume-down", gpui::assets::IconName::Volume1, "降低音量")
-                            .disabled(volume <= 0.)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_player(PlaybackCommand::SetVolume(
-                                    (volume - 0.1).max(0.),
-                                ));
-                                cx.notify();
-                            })),
-                    )
-                    .child(label(format!("{:.0}%", volume * 100.)))
-                    .child(
-                        ui::icon_button("player-volume-up", gpui::assets::IconName::Volume2, "提高音量")
-                            .disabled(volume >= 1.)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_player(PlaybackCommand::SetVolume(
-                                    (volume + 0.1).min(1.),
-                                ));
-                                cx.notify();
-                            })),
-                    )
+                    .child(div().flex().items_center().gap_2()
+                        .child(ui::icon(gpui::assets::IconName::Volume2).size(px(16.)))
+                        .child(gpui::component::slider::Slider::new(&self.player_volume_slider).w(px(160.)))
+                        .child(label(format!("{:.0}%", self.config.playback_volume * 100.))))
                     .children([0.75f32, 1.0, 1.25, 1.5, 2.0].into_iter().enumerate().map(
                         |(index, speed)| {
                             button(

@@ -101,15 +101,23 @@ impl Recorder {
                         .into_iter()
                         .enumerate()
                         .map(|(i, text)| {
-                            button(("mode", i), text, self.mode == i)
-                                .flex_1()
-                                .ghost()
-                                .when(self.mode == i, |b| b.bg(rgb(SOFT)).text_color(rgb(ACCENT)))
-                                .disabled(self.active())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            button(
+                                ("mode", i),
+                                text,
+                                self.picker_mode.unwrap_or(self.mode) == i,
+                            )
+                            .flex_1()
+                            .ghost()
+                            .when(self.picker_mode.unwrap_or(self.mode) == i, |b| {
+                                b.bg(rgb(SOFT)).text_color(rgb(ACCENT))
+                            })
+                            .disabled(!self.can_change_capture())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.change_mode(i);
                                     cx.notify();
-                                }))
+                                },
+                            ))
                         }),
                 ),
             )
@@ -133,14 +141,14 @@ impl Recorder {
                                 .child(div().min_w(px(0.)).truncate().child(target))
                                 .child(ui::badge("切换画面", ACCENT, SOFT)),
                         )
-                        .disabled(self.active())
+                        .disabled(!self.can_change_capture())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.choose_target();
                             cx.notify();
                         })),
                 )
             })
-            .when(self.config.audio_only, |d| {
+            .when(self.config.audio_only && !self.choosing_target, |d| {
                 d.child(
                     div()
                         .h(px(250.))
@@ -154,7 +162,9 @@ impl Recorder {
                         .flex_col()
                         .gap_3()
                         .child(div().text_lg().child("只记录会议声音"))
-                        .child(label("保存为 M4A，可同时录制系统声音和麦克风。"))
+                        .child(label(
+                            "不采集屏幕，可同时录制系统声音和麦克风；切换画面后保存为 MP4。",
+                        ))
                         .child(label("开启实时转录后，可在工作台查看文字。"))
                         .when(cfg!(target_os = "macos"), |d| {
                             d.child(label(
@@ -166,7 +176,7 @@ impl Recorder {
             .when(self.config.audio_only && self.active(), |d| {
                 d.child(self.recording_timeline())
             })
-            .when(self.mode == 2, |d| {
+            .when(self.mode == 2 && !self.choosing_target, |d| {
                 d.child(
                     button(
                         "region",
@@ -177,14 +187,14 @@ impl Recorder {
                         },
                         false,
                     )
-                    .disabled(self.active())
+                    .disabled(!self.can_change_capture())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_region();
                         cx.notify();
                     })),
                 )
             })
-            .when(!self.config.audio_only, |d| {
+            .when(!self.config.audio_only || self.choosing_target, |d| {
                 d.child(if self.choosing_target {
                     self.target_picker(capture_width - 40., cx)
                 } else {
@@ -328,7 +338,7 @@ impl Recorder {
             .targets
             .iter()
             .filter(|t| {
-                if self.mode == 1 {
+                if self.picker_mode.unwrap_or(self.mode) == 1 {
                     matches!(t.target, CaptureTarget::Window(_))
                 } else {
                     matches!(t.target, CaptureTarget::Monitor(_))
@@ -400,7 +410,16 @@ impl Recorder {
                         )))
                         .child(label(caption).truncate())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.active() {
+                            if this.active() && this.can_change_capture() {
+                                if this.picker_mode.unwrap_or(this.mode) == 2 {
+                                    if let CaptureTarget::Monitor(monitor) = target {
+                                        this.pick_region_on(monitor, None);
+                                    }
+                                } else {
+                                    this.close_targets();
+                                    this.request_video_source(Some(target.clone()));
+                                }
+                            } else if !this.active() {
                                 this.config.target = target.clone();
                                 this.close_targets();
                                 this.page_scroll.set_offset(point(px(0.), px(0.)));
@@ -590,7 +609,7 @@ impl Recorder {
                                             .text_color(rgb(MUTED)),
                                     )
                                     .child(label(if self.idle_preview_error.is_some() {
-                                        "无法获取预览画面，请检查屏幕录制权限和所选目标。"
+                                        "无法获取预览画面，请重新选择画面或检查屏幕录制权限。"
                                     } else if self.active() {
                                         "等待录制画面…"
                                     } else {
@@ -598,12 +617,29 @@ impl Recorder {
                                     }))
                                     .when_some(self.idle_preview_error.clone(), |d, error| {
                                         d.child(label(error)).child(
-                                            button("retry-idle-preview", "重新尝试", false)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.idle_preview.take();
-                                                    this.idle_preview_error = None;
-                                                    cx.notify();
-                                                })),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    button(
+                                                        "select-preview-target",
+                                                        "重新选择画面",
+                                                        false,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.choose_target();
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    button("retry-idle-preview", "重新尝试", false)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.idle_preview.take();
+                                                            this.idle_preview_error = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         )
                                     }),
                             )
