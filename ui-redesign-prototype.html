@@ -1,0 +1,1154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OpenCap 工作台界面重构设计稿（供前端/Rust GPUI 参照实现）</title>
+<style>
+  :root {
+    --bg: #f5f7fb;
+    --surface: #ffffff;
+    --surface-subtle: #f8fafd;
+    --surface-hover: #f1f5fb;
+    --text: #1e293b;
+    --muted: #64748b;
+    --border: #dce3ed;
+    --border-strong: #c2cedf;
+    --accent: #365edc;
+    --accent-hover: #2b50c6;
+    --accent-active: #2445ad;
+    --soft: #eaf0ff;
+    --soft-border: #c5d5ff;
+    --red: #d83b4c;
+    --red-hover: #c3293e;
+    --red-soft: #fdecee;
+    --success: #167553;
+    --success-soft: #e6f4ef;
+    --warning: #b45309;
+    --warning-soft: #fef3c7;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-menu: 0 10px 24px -4px rgba(15, 23, 42, 0.14), 0 4px 8px -2px rgba(15, 23, 42, 0.06);
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; }
+
+  /* Shell */
+  .shell { display: flex; height: 100vh; overflow: hidden; }
+  .sidebar { width: 208px; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 14px 10px; gap: 14px; user-select: none; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px; }
+  .brand-logo { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 13px; }
+  .brand-name { font-weight: 600; font-size: 15px; line-height: 1.2; }
+  .brand-tag { font-size: 11px; color: var(--muted); }
+  .nav-list { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  .nav-btn { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 11px; border: 1px solid transparent; border-radius: var(--radius-md); background: transparent; color: var(--muted); font-weight: 500; cursor: pointer; text-align: left; transition: background 140ms var(--ease-out), color 140ms var(--ease-out), transform 100ms var(--ease-out); }
+  .nav-btn:hover { background: var(--surface-subtle); color: var(--text); }
+  .nav-btn:active { transform: scale(0.985); }
+  .nav-btn.active { background: var(--soft); color: var(--accent); border-color: var(--soft-border); font-weight: 600; }
+  .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
+  .sidebar-bottom { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .blueprint-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 10px; border-radius: var(--radius-md); border: 1px dashed var(--accent); background: var(--soft); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; transition: background 140ms var(--ease-out); }
+  .blueprint-btn:hover { background: #dfe8ff; }
+
+  /* Workspace */
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar { height: 48px; flex-shrink: 0; background: var(--surface); border-bottom: 1px solid var(--border); padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .topbar-title { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .page { display: none; flex: 1; min-height: 0; overflow: hidden; }
+  .page.active { display: flex; flex-direction: column; }
+
+  /* Shared Controls */
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px 18px; box-shadow: var(--shadow-card); }
+  .card-title { font-size: 15px; font-weight: 600; color: var(--text); }
+  .card-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 130ms var(--ease-out), border-color 130ms var(--ease-out), transform 90ms var(--ease-out); }
+  .btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+  .btn:active { transform: scale(0.98); }
+  .btn.selected { background: var(--soft); color: var(--accent); border-color: var(--soft-border); font-weight: 600; }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
+  .btn.danger:hover { background: var(--red-hover); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--surface-hover); color: var(--text); }
+  .btn.sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
+  .icon-btn { width: 32px; height: 32px; padding: 0; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; position: relative; transition: all 130ms var(--ease-out); }
+  .icon-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
+  .icon-btn.active { background: var(--soft); color: var(--accent); border-color: var(--soft-border); }
+  .icon-btn[data-tip]:hover::after { content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); background: #1e293b; color: #fff; font-size: 11.5px; padding: 4px 8px; border-radius: 5px; white-space: nowrap; pointer-events: none; z-index: 50; box-shadow: 0 4px 10px rgba(0,0,0,0.16); }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 500; }
+  .pill.blue { background: var(--soft); color: var(--accent); }
+  .pill.green { background: var(--success-soft); color: var(--success); }
+  .pill.amber { background: var(--warning-soft); color: var(--warning); }
+  .pill.red { background: var(--red-soft); color: var(--red); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .input, .select { height: 34px; padding: 0 10px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13.5px; outline: none; transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out); }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(54, 94, 220, 0.12); }
+  .textarea { width: 100%; padding: 10px 12px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13.5px; line-height: 1.6; outline: none; resize: vertical; overflow-y: auto; }
+  .seg { display: inline-flex; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 2px; gap: 2px; }
+  .seg-btn { height: 26px; padding: 0 10px; border: none; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 500; cursor: pointer; transition: all 130ms var(--ease-out); }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--surface); color: var(--accent); font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+
+  /* ================= PAGE 1: RECORDING WORKBENCH ================= */
+  .rec-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.08fr 0.92fr; gap: 16px; padding: 18px 20px; overflow: hidden; }
+  .rec-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; padding-right: 2px; }
+  .target-bar { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 40px; padding: 0 12px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-subtle); cursor: pointer; transition: border-color 140ms, background 140ms; }
+  .target-bar:hover { border-color: var(--accent); background: var(--soft); }
+  .preview-box { height: 228px; border-radius: var(--radius-md); border: 1px solid var(--border); background: linear-gradient(135deg, #eef3fc 0%, #f8fafd 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--muted); position: relative; overflow: hidden; }
+  .preview-mock-win { width: 78%; height: 72%; background: #fff; border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 6px 18px rgba(15,23,42,0.06); display: flex; flex-direction: column; overflow: hidden; }
+  .preview-mock-bar { height: 22px; background: #f1f5fb; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; padding: 0 8px; }
+  .preview-mock-dot { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; }
+  .target-picker-panel { border: 1px solid var(--soft-border); background: var(--surface-subtle); border-radius: var(--radius-md); padding: 12px; display: flex; flex-direction: column; gap: 10px; animation: fadeSlide 160ms var(--ease-out); }
+  @keyframes fadeSlide { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+  .target-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; max-height: 236px; overflow-y: auto; padding-right: 2px; }
+  .target-tile { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-md); padding: 8px; cursor: pointer; text-align: left; transition: all 130ms var(--ease-out); }
+  .target-tile:hover { border-color: var(--accent); }
+  .target-tile.selected { border-color: var(--accent); background: var(--soft); box-shadow: 0 0 0 2px rgba(54,94,220,0.14); }
+  .target-thumb { height: 68px; border-radius: 5px; background: #e9eef8; display: grid; place-items: center; font-size: 12px; color: var(--muted); font-weight: 500; margin-bottom: 6px; }
+  .audio-meter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid #eef2f7; }
+  .audio-meter-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .meter-track { width: 110px; height: 6px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
+  .meter-fill { height: 100%; background: var(--success); border-radius: 99px; transition: width 180ms linear; }
+
+  /* Right Model Glance Card */
+  .engine-grid { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 10px; }
+  .engine-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--surface-subtle); border: 1px solid #e6ecf5; }
+  .engine-meta { min-width: 0; }
+  .engine-role { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+  .engine-name { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .transcript-stream { flex: 1; min-height: 180px; display: flex; flex-direction: column; gap: 10px; }
+  .utt { padding: 8px 10px; border-radius: var(--radius-md); background: var(--surface-subtle); border-left: 3px solid var(--accent); }
+  .utt-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
+
+  /* Bottom Recording Bar */
+  .rec-bar { height: 58px; flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border); padding: 0 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .rec-timer { font-size: 20px; font-weight: 700; letter-spacing: 0.02em; color: var(--text); }
+
+  /* ================= PAGE 2: MEETINGS LIBRARY ================= */
+  .lib-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 20px; gap: 12px; overflow: hidden; }
+  .lib-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .lib-split { flex: 1; min-height: 0; display: grid; grid-template-columns: 340px 1fr; gap: 14px; overflow: hidden; }
+  .lib-list-pane { min-height: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
+  .lib-list-head { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .lib-list-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .acc-header { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-radius: var(--radius-md); background: #f1f5fb; border: 1px solid #e2e8f0; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text); user-select: none; transition: background 130ms var(--ease-out); }
+  .acc-header:hover { background: #e6eefc; }
+  .acc-arrow { transition: transform 150ms var(--ease-out); display: inline-flex; }
+  .acc-header.collapsed .acc-arrow { transform: rotate(-90deg); }
+  .acc-body { display: flex; flex-direction: column; gap: 5px; padding-left: 4px; }
+  .acc-body.hidden { display: none; }
+  .m-item { padding: 10px 11px; border-radius: var(--radius-md); border: 1px solid transparent; background: var(--surface); cursor: pointer; transition: all 130ms var(--ease-out); }
+  .m-item:hover { background: var(--surface-subtle); border-color: var(--border); }
+  .m-item.selected { background: var(--soft); border-color: var(--soft-border); }
+  .m-item.missing { border: 1px dashed #e11d48; background: #fff8f9; }
+  .m-item.missing.selected { background: #ffeef1; }
+  .m-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .m-item-title { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .m-item-sub { font-size: 12px; color: var(--muted); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Right Detail Card */
+  .lib-detail { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  .action-dock { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--border); position: relative; }
+  .action-primary-group { display: flex; align-items: center; gap: 8px; }
+  .action-icon-group { display: flex; align-items: center; gap: 6px; position: relative; }
+  .dropdown-menu { position: absolute; right: 0; top: calc(100% + 6px); width: 176px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-menu); padding: 4px; display: none; flex-direction: column; z-index: 40; }
+  .dropdown-menu.open { display: flex; animation: fadeSlide 130ms var(--ease-out); }
+  .menu-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: none; background: transparent; border-radius: 5px; font-size: 13px; text-align: left; cursor: pointer; color: var(--text); }
+  .menu-item:hover { background: var(--surface-hover); }
+  .menu-item.danger { color: var(--red); }
+  .player-strip { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--surface-subtle); border: 1px solid var(--border); }
+
+  /* ================= PAGE 3: SETTINGS ================= */
+  .set-wrap { flex: 1; min-height: 0; display: grid; grid-template-columns: 204px 1fr; gap: 18px; padding: 18px 20px; overflow: hidden; }
+  .set-nav { display: flex; flex-direction: column; gap: 6px; }
+  .set-tab { padding: 10px 12px; border-radius: var(--radius-md); border: 1px solid transparent; background: transparent; text-align: left; cursor: pointer; transition: all 130ms var(--ease-out); }
+  .set-tab:hover { background: var(--surface); }
+  .set-tab.active { background: var(--surface); border-color: var(--soft-border); box-shadow: var(--shadow-card); }
+  .set-tab-title { font-weight: 600; font-size: 13.5px; color: var(--text); }
+  .set-tab.active .set-tab-title { color: var(--accent); }
+  .set-tab-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .set-body { min-height: 0; overflow-y: auto; padding-right: 4px; max-width: 960px; }
+  .set-pane { display: none; flex-direction: column; gap: 14px; }
+  .set-pane.active { display: flex; }
+  .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field-label { font-size: 12.5px; font-weight: 500; color: var(--text); display: flex; align-items: center; justify-content: space-between; }
+  .field-hint { font-size: 11.5px; color: var(--muted); font-weight: 400; }
+  .input-with-addon { display: flex; align-items: center; gap: 6px; }
+  .input-with-addon .input { flex: 1; min-width: 0; }
+
+  /* High-density Model Table */
+  .model-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+  .model-table th { text-align: left; font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+  .model-table td { padding: 8px 10px; border-bottom: 1px solid #eef2f7; vertical-align: middle; }
+  .model-table tr:last-child td { border-bottom: none; }
+  .model-table tr:hover td { background: #fafcff; }
+
+  /* Resizable Glossary Box */
+  .glossary-box { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: var(--surface); }
+  .glossary-bar { padding: 6px 10px; background: var(--surface-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .glossary-textarea { width: 100%; min-height: 176px; max-height: 520px; height: 200px; padding: 10px 12px; border: none; outline: none; resize: vertical; overflow-y: scroll; font-family: var(--font-mono); font-size: 13px; line-height: 1.65; background: var(--surface); }
+  .glossary-textarea.expanded { height: 380px; }
+
+  /* Blueprint Drawer for Implementing Agent */
+  .drawer-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.35); display: none; justify-content: flex-end; z-index: 100; }
+  .drawer-backdrop.open { display: flex; }
+  .drawer { width: min(560px, 92vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border); padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  .spec-block { background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; font-size: 12.5px; }
+  .spec-block h4 { font-size: 13px; color: var(--accent); margin-bottom: 6px; }
+  .spec-block ul { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+  code { font-family: var(--font-mono); font-size: 12px; background: #eef2f9; padding: 1px 5px; border-radius: 4px; color: #1e3a8a; }
+
+  /* Toast */
+  .toast { position: fixed; bottom: 72px; right: 24px; background: #1e293b; color: #fff; padding: 9px 14px; border-radius: var(--radius-md); font-size: 13px; box-shadow: var(--shadow-menu); opacity: 0; transform: translateY(8px); pointer-events: none; transition: all 180ms var(--ease-out); z-index: 90; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 920px) {
+    .rec-grid, .lib-split, .set-wrap { grid-template-columns: 1fr; overflow-y: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- 固定左侧主导航 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">OC</div>
+      <div>
+        <div class="brand-name">OpenCap</div>
+        <div class="brand-tag">桌面会议工作台 · v3 设计稿</div>
+      </div>
+    </div>
+
+    <nav class="nav-list" id="mainNav">
+      <button class="nav-btn active" data-page="record">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        录制工作台
+      </button>
+      <button class="nav-btn" data-page="meetings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        会议文件
+      </button>
+      <button class="nav-btn" data-page="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        全局设置
+      </button>
+    </nav>
+
+    <div class="sidebar-bottom">
+      <button class="blueprint-btn" id="openSpecBtn">
+        <span>📐 给开发 Agent 的规范</span>
+        <span>查看 →</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- 右侧主区域 -->
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-title">
+        <span id="topbarTitle">录制工作台</span>
+        <span class="pill green" id="topbarBadge"><span class="dot"></span> 引擎就绪</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="card-sub" style="margin:0;">可交互原稿 · 点击各页面控件体验重构后布局</span>
+      </div>
+    </header>
+
+    <!-- ==================== 1. 录制工作台首页 ==================== -->
+    <section class="page active" id="page-record">
+      <div class="rec-grid">
+        <!-- 左栏：采集画面与声音（锁定双栏比例，展开选择器不塌陷） -->
+        <div class="rec-col">
+          <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <div class="card-title">录制方式与画面</div>
+                <div class="card-sub">展开画面选择器时保持左栏内部切换，外层双栏结构固定不动</div>
+              </div>
+              <div class="seg" id="captureModeSeg">
+                <button class="seg-btn active" data-mode="screen">整个屏幕</button>
+                <button class="seg-btn" data-mode="window">应用窗口</button>
+                <button class="seg-btn" data-mode="region">指定区域</button>
+                <button class="seg-btn" data-mode="audio">仅录音</button>
+              </div>
+            </div>
+
+            <!-- 目标选择器触发条 -->
+            <div id="videoTargetArea" style="display:flex;flex-direction:column;gap:10px;">
+              <button class="target-bar" id="toggleTargetPickerBtn" type="button">
+                <span style="display:flex;align-items:center;gap:8px;font-weight:500;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                  <span id="selectedTargetText">主显示器 · 2560 × 1440</span>
+                </span>
+                <span class="pill blue" id="targetPickerToggleLabel">选择要录制的画面 ▾</span>
+              </button>
+
+              <!-- 内嵌画面选择器（点击后在左栏原位展开，绝不破坏左右分栏） -->
+              <div class="target-picker-panel" id="targetPickerPanel" style="display:none;">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <span style="font-size:12.5px;font-weight:600;">选择屏幕或窗口（单行最多 2 列，固定内部滚动）</span>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn sm" id="refreshTargetsBtn" type="button">刷新列表</button>
+                    <button class="btn sm primary" id="closeTargetPickerBtn" type="button">完成选择</button>
+                  </div>
+                </div>
+                <div class="target-grid" id="targetGrid">
+                  <button class="target-tile selected" data-target="主显示器 · 2560 × 1440" type="button">
+                    <div class="target-thumb">Display 1 · 2560×1440</div>
+                    <div style="font-weight:600;font-size:12.5px;">✓ 主显示器</div>
+                  </button>
+                  <button class="target-tile" data-target="外接显示器 · 1920 × 1080" type="button">
+                    <div class="target-thumb">Display 2 · 1920×1080</div>
+                    <div style="font-weight:600;font-size:12.5px;">外接显示器</div>
+                  </button>
+                  <button class="target-tile" data-target="腾讯会议 · 1440 × 900" type="button">
+                    <div class="target-thumb">窗口预览 · 腾讯会议</div>
+                    <div style="font-weight:600;font-size:12.5px;">腾讯会议</div>
+                  </button>
+                  <button class="target-tile" data-target="飞书会议 · 1280 × 800" type="button">
+                    <div class="target-thumb">窗口预览 · 飞书会议</div>
+                    <div style="font-weight:600;font-size:12.5px;">飞书会议</div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 默认画面预览 -->
+              <div class="preview-box" id="screenPreviewBox">
+                <div class="preview-mock-win">
+                  <div class="preview-mock-bar">
+                    <span class="preview-mock-dot"></span><span class="preview-mock-dot"></span><span class="preview-mock-dot"></span>
+                    <span style="font-size:11px;color:var(--muted);margin-left:4px;" id="previewWinCaption">主显示器 · 实时画面预览</span>
+                  </div>
+                  <div style="flex:1;display:grid;place-items:center;color:var(--muted);font-size:12.5px;">
+                    画面捕获就绪 · 1080p 30fps
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 仅录音模式占位 -->
+            <div id="audioOnlyBox" style="display:none;padding:24px 16px;border-radius:var(--radius-md);background:var(--surface-subtle);border:1px dashed var(--border-strong);text-align:center;">
+              <div style="font-weight:600;font-size:14px;">纯音频会议录制模式（保存为 M4A）</div>
+              <div class="card-sub">不采集屏幕画面，CPU/内存占用最低，可同时录制系统声音与麦克风</div>
+            </div>
+          </div>
+
+          <!-- 声音来源卡片 -->
+          <div class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+              <div>
+                <div class="card-title">声音输入</div>
+                <div class="card-sub">系统扬声器与麦克风独立开关与实时电平</div>
+              </div>
+              <span class="pill green">48 kHz · 降噪已开</span>
+            </div>
+            <div class="audio-meter-row">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button class="btn sm selected" id="sysAudioBtn" type="button">✓ 系统声音</button>
+                <span class="card-sub" style="margin:0;">默认输出设备</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="width:62%;"></div></div>
+            </div>
+            <div class="audio-meter-row">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button class="btn sm selected" id="micAudioBtn" type="button">✓ 麦克风</button>
+                <span class="card-sub" style="margin:0;">MacBook Pro 麦克风</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="width:44%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右栏：识别与 AI 模型速览 + 实时转写（高信息密度，一眼看清并快速切换） -->
+        <div class="rec-col">
+          <div class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <div class="card-title">当前模型配置速览</div>
+                <div class="card-sub">实时识别、句段复核与 AI 纪要模型一目了然，可直接快速切换</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn sm selected" id="quickLiveToggle" type="button">实时转写：开</button>
+                <button class="icon-btn" data-tip="前往识别与 AI 设置" onclick="switchPage('settings')" type="button">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="engine-grid">
+              <div class="engine-row">
+                <div class="engine-meta">
+                  <div class="engine-role">实时流式模型（低延迟上屏）</div>
+                  <div class="engine-name" id="liveModelDisplay">Paraformer 流式双语 · 已安装</div>
+                </div>
+                <select class="select" style="height:28px;font-size:12.5px;" onchange="document.getElementById('liveModelDisplay').textContent=this.value; showToast('已切换实时模型')">
+                  <option value="Paraformer 流式双语 · 已安装">Paraformer 流式（推荐）</option>
+                  <option value="Zipformer 轻量中文 · 已安装">Zipformer 轻量</option>
+                  <option value="仅用文件模型分段识别">禁用流式（逐句离线）</option>
+                </select>
+              </div>
+
+              <div class="engine-row">
+                <div class="engine-meta">
+                  <div class="engine-role">高精度复核 / 文件转写模型</div>
+                  <div class="engine-name" id="offlineModelDisplay">SenseVoice Small · 句段自动复核</div>
+                </div>
+                <select class="select" style="height:28px;font-size:12.5px;" onchange="document.getElementById('offlineModelDisplay').textContent=this.value; showToast('已切换复核模型')">
+                  <option value="SenseVoice Small · 句段自动复核">SenseVoice Small（中英日韩）</option>
+                  <option value="Whisper Large-v3-Turbo · 高精度">Whisper Large-v3-Turbo</option>
+                  <option value="关闭句段复核（仅保留流式）">关闭句段复核</option>
+                </select>
+              </div>
+
+              <div class="engine-row">
+                <div class="engine-meta">
+                  <div class="engine-role">纪要与智能纠错 AI（Anthropic 协议）</div>
+                  <div class="engine-name">claude-sonnet-4-6 · 凭据已配置</div>
+                </div>
+                <span class="pill green"><span class="dot"></span> 已连接</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 实时逐字稿预览卡片 -->
+          <div class="card transcript-stream" style="flex:1;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div>
+                <div class="card-title">实时转写预览</div>
+                <div class="card-sub">录制开始后文字实时流式输出，并自动应用全局专业词汇表</div>
+              </div>
+              <span class="pill blue">自动保存逐字稿</span>
+            </div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:8px;justify-content:center;padding:8px 0;">
+              <div class="utt">
+                <div class="utt-head"><span>示例 · 说话人 A</span><span class="tabular">00:01:12</span></div>
+                <div>今天我们先同步一下 Q4 迭代排期，重点确认 <strong>OpenCap</strong> 桌面端的本地搜索与界面重构验收节点。</div>
+              </div>
+              <div class="utt" style="border-left-color:var(--success);">
+                <div class="utt-head"><span>示例 · 说话人 B</span><span class="tabular">00:01:28</span></div>
+                <div>词法模糊搜索已经切到纯 Rust 实现，毫秒级响应，不依赖任何外部后台进程。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 固定底部录制控制栏 -->
+      <div class="rec-bar">
+        <div style="display:flex;align-items:center;gap:14px;">
+          <span class="rec-timer tabular" id="recTimer">00:00:00</span>
+          <span class="pill blue" id="recStatePill">待命 · 准备录制</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <button class="btn" id="pauseRecBtn" style="display:none;" type="button">暂停</button>
+          <button class="btn danger" id="startRecBtn" style="height:36px;padding:0 18px;font-weight:600;" type="button">● 开始录制</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. 会议文件库 ==================== -->
+    <section class="page" id="page-meetings">
+      <div class="lib-wrap">
+        <!-- 顶部搜索 + 模糊检索提示 + 导入 -->
+        <div class="lib-toolbar">
+          <div style="flex:1;min-width:220px;display:flex;align-items:center;gap:6px;">
+            <input class="input" id="meetingSearchInput" style="flex:1;" placeholder="搜索会议标题、逐字稿、纪要或笔记（支持 L1 本地模糊匹配与相关度排序）…" />
+            <button class="btn" id="clearSearchBtn" type="button">清空</button>
+          </div>
+          <button class="btn" onclick="showToast('筛选面板：按时间范围 / 时长 / 标签 / 说话人筛选')" type="button">筛选</button>
+          <button class="btn primary" onclick="showToast('打开系统文件选择器导入音频或视频')" type="button">+ 导入音视频</button>
+        </div>
+
+        <div class="lib-split">
+          <!-- 左侧：可切换 按月 / 按周 / 平铺 的百叶窗列表 -->
+          <div class="lib-list-pane">
+            <div class="lib-list-head">
+              <div class="seg" id="groupModeSeg" title="切换列表分组方式">
+                <button class="seg-btn active" data-group="month" type="button">按月</button>
+                <button class="seg-btn" data-group="week" type="button">按周</button>
+                <button class="seg-btn" data-group="flat" type="button">全部</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button class="icon-btn" id="toggleAllAccBtn" data-tip="全部展开 / 收起百叶窗" type="button">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
+                </button>
+                <button class="icon-btn" id="refreshMeetingsBtn" data-tip="重新扫描目录并清理已删除文件" type="button">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="lib-list-scroll" id="meetingListContainer"></div>
+          </div>
+
+          <!-- 右侧：简洁高辨识度会议详情卡（主次分明 + 纯 Icon 工具栏 + 更多菜单） -->
+          <div class="lib-detail" id="meetingDetailPane"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. 全局设置 ==================== -->
+    <section class="page" id="page-settings">
+      <div class="set-wrap">
+        <div class="set-nav" id="settingsNav">
+          <button class="set-tab active" data-stab="ai" type="button">
+            <div class="set-tab-title">AI 服务</div>
+            <div class="set-tab-desc">默认 Anthropic 协议与端点配置</div>
+          </button>
+          <button class="set-tab" data-stab="asr" type="button">
+            <div class="set-tab-title">识别模型与词表</div>
+            <div class="set-tab-desc">语言、高密度模型矩阵、全局词表</div>
+          </button>
+          <button class="set-tab" data-stab="tpl" type="button">
+            <div class="set-tab-title">纪要模板</div>
+            <div class="set-tab-desc">文体风格、结构指令与参考文件</div>
+          </button>
+          <button class="set-tab" data-stab="rec" type="button">
+            <div class="set-tab-title">录制偏好</div>
+            <div class="set-tab-desc">画质规格、存储路径与快捷键</div>
+          </button>
+        </div>
+
+        <div class="set-body">
+          <!-- 3.1 AI 服务（精简、默认 Anthropic、不区分 DeepSeek/Ollama、密钥与保存合并） -->
+          <div class="set-pane active" id="spane-ai">
+            <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div>
+                  <div class="card-title">AI 模型接口配置</div>
+                  <div class="card-sub">仅发送文字用于纪要与校正；本地服务直接填 <code>[http://127.0.0.1](http://127.0.0.1):端口</code> 即可，无需单独开关</div>
+                </div>
+                <div style="display:flex;gap:6px;" id="protocolGroup">
+                  <button class="btn selected" data-proto="anthropic" type="button">Anthropic Messages（默认）</button>
+                  <button class="btn" data-proto="responses" type="button">OpenAI Responses</button>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label class="field-label">服务根地址 <span class="field-hint" id="urlHint">不含 /messages</span></label>
+                  <input class="input" id="aiUrlInput" value="[https://api.anthropic.com/v1](https://api.anthropic.com/v1)" placeholder="[https://api.anthropic.com/v1](https://api.anthropic.com/v1) 或 [http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1)" />
+                </div>
+                <div class="field">
+                  <label class="field-label">模型名称 <span class="field-hint">填写服务端支持的具体模型 ID</span></label>
+                  <input class="input" id="aiModelInput" value="claude-sonnet-4-6" placeholder="例如 claude-sonnet-4-6 / gpt-5.4 / qwen3" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label">
+                  <span>API Key（存入系统安全凭据库）</span>
+                  <span class="field-hint" id="keyStatusHint">已保存到系统凭据库 · 本地地址可留空</span>
+                </label>
+                <div class="input-with-addon">
+                  <input class="input" id="aiKeyInput" type="password" value="sk-ant-api03-••••••••••••••••" placeholder="输入新密钥，或留空沿用已保存密钥" />
+                  <button class="icon-btn" id="toggleKeyMaskBtn" data-tip="显示 / 隐藏密钥" type="button">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                  <button class="icon-btn" onclick="showToast('已从系统凭据库读取并验证密钥')" data-tip="重新读取已存密钥" type="button">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 合并后的底部单行操作栏 -->
+              <div style="display:flex;align-items:center;justify-content:space-between;padding-top:10px;border-top:1px solid var(--border);">
+                <span class="card-sub" style="margin:0;" id="aiSaveFeedback">配置与密钥在点击“保存配置”时一并原子写入</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <button class="btn ghost" onclick="document.getElementById('aiKeyInput').value=''; document.getElementById('keyStatusHint').textContent='已清除密钥'; showToast('已清除当前端点密钥')" type="button">清除密钥</button>
+                  <button class="btn primary" onclick="document.getElementById('aiSaveFeedback').textContent='✓ 已保存配置与系统凭据'; showToast('AI 服务配置已保存')" type="button">保存配置</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3.2 识别模型与全局词表（合并原两处页面 + 高密度表格 + 可拉大滚动专业词汇表） -->
+          <div class="set-pane" id="spane-asr">
+            <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div>
+                  <div class="card-title">识别语言与工作模式</div>
+                  <div class="card-sub">全软件统一语言设置，消除重复配置项</div>
+                </div>
+                <div class="seg" id="langSeg">
+                  <button class="seg-btn active" type="button">自动检测</button>
+                  <button class="seg-btn" type="button">中文</button>
+                  <button class="seg-btn" type="button">英文</button>
+                  <button class="seg-btn" type="button">中英混合</button>
+                  <button class="seg-btn" type="button">日语 / 韩语</button>
+                </div>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:8px;border-top:1px solid #eef2f7;">
+                <span style="font-size:13px;font-weight:500;">默认转写策略</span>
+                <div class="seg" id="asrModeSeg">
+                  <button class="seg-btn active" type="button">实时流式 + 句段复核（推荐）</button>
+                  <button class="seg-btn" type="button">轻量实时（低 CPU）</button>
+                  <button class="seg-btn" type="button">仅录音后整文件转写</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 高信息密度模型列表（一行一模型，状态与操作紧凑对齐） -->
+            <div class="card" style="padding:14px 16px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                <div class="card-title">本地语音识别模型矩阵</div>
+                <span class="card-sub" style="margin:0;">模型目录：<code>~/Library/Application Support/OpenCap/models</code></span>
+              </div>
+              <table class="model-table">
+                <thead>
+                  <tr>
+                    <th>模型名称</th>
+                    <th>定位与语种</th>
+                    <th>体积</th>
+                    <th>当前状态</th>
+                    <th style="text-align:right;">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Paraformer 流式双语</strong></td>
+                    <td class="card-sub">实时低延迟上屏 · 中英</td>
+                    <td class="tabular">226 MB</td>
+                    <td><span class="pill blue">实时使用中</span></td>
+                    <td style="text-align:right;"><button class="btn sm ghost" onclick="showToast('已在实时通道启用')" type="button">已激活</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>SenseVoice Small</strong></td>
+                    <td class="card-sub">高精度复核与文件识别 · 多语种</td>
+                    <td class="tabular">240 MB</td>
+                    <td><span class="pill green">复核使用中</span></td>
+                    <td style="text-align:right;"><button class="btn sm ghost" onclick="showToast('已用于句段复核与文件识别')" type="button">已激活</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Whisper Large-v3-Turbo</strong></td>
+                    <td class="card-sub">英文/多语专业会议离线识别</td>
+                    <td class="tabular">1.54 GB</td>
+                    <td><span class="pill amber">未下载</span></td>
+                    <td style="text-align:right;"><button class="btn sm primary" onclick="showToast('开始后台下载 Whisper Large-v3-Turbo…')" type="button">下载模型</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Zipformer 轻量中文</strong></td>
+                    <td class="card-sub">老旧设备低负载实时识别</td>
+                    <td class="tabular">78 MB</td>
+                    <td><span class="pill green">已就绪</span></td>
+                    <td style="text-align:right;"><button class="btn sm" onclick="showToast('已切换实时模型为 Zipformer')" type="button">设为实时</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>CAM++ 说话人分离</strong></td>
+                    <td class="card-sub">区分不同参会人声纹</td>
+                    <td class="tabular">28 MB</td>
+                    <td><span class="pill green">已就绪</span></td>
+                    <td style="text-align:right;"><button class="btn sm selected" onclick="this.classList.toggle('selected'); showToast('已切换说话人分离开关')" type="button">✓ 自动区分</button></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- 可自适应放大 + 带滚动条的全局专业词汇表 -->
+            <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div>
+                  <div class="card-title">全局专业词汇表与热词替换</div>
+                  <div class="card-sub">支持拖动右下角自由拉高，超出高度自动显示纵向滚动条；所有会议自动生效</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <button class="btn sm" id="expandVocabBtn" type="button">↕ 展开大编辑框</button>
+                  <button class="btn sm primary" onclick="showToast('全局专业词汇表已保存')" type="button">保存词表</button>
+                </div>
+              </div>
+
+              <div class="glossary-box">
+                <div class="glossary-bar">
+                  <span class="card-sub" style="margin:0;">格式：每行一条（支持 <code>误识别词 =&gt; 标准词</code> 或直接写专有名词/人名）</span>
+                  <span class="pill blue tabular" id="vocabLineCount">共 12 条词条</span>
+                </div>
+                <textarea class="glossary-textarea" id="vocabTextarea">欧盆盖 => OpenCap
+安斯罗匹克 => Anthropic
+克劳德 => Claude
+帕拉福默 => Paraformer
+森斯沃伊斯 => SenseVoice
+统信 UOS
+麒麟 KylinOS
+达梦数据库
+华为昇腾 Ascend
+向量化检索 Embedding
+词法模糊匹配
+张伟（产品负责人）</textarea>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3.3 纪要模板（清爽分组） -->
+          <div class="set-pane" id="spane-tpl">
+            <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div>
+                  <div class="card-title">全局纪要模板</div>
+                  <div class="card-sub">默认应用于所有新生成的会议纪要，单场会议仍可在对话中微调</div>
+                </div>
+                <div class="seg" id="tplStyleSeg">
+                  <button class="seg-btn active" type="button">标准会议纪要</button>
+                  <button class="seg-btn" type="button">精简阅读摘要</button>
+                  <button class="seg-btn" type="button">待办行动清单</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label">全局结构与写作指令 <span class="field-hint">可拖动调整高度</span></label>
+                <textarea class="textarea" style="min-height:110px;">按议题分段总结核心讨论结论，单独列出“会议议定事项”与“待办跟进（含负责人与截止时间）”。未知信息严禁编造，保持客观精炼。</textarea>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
+                <div style="display:flex;gap:8px;">
+                  <button class="btn sm selected" onclick="this.classList.toggle('selected')" type="button">✓ 附带逐字稿时间引用</button>
+                  <button class="btn sm" onclick="showToast('选择历史 Word / Markdown 作为排版风格参考')" type="button">+ 历史参考范文（0/5）</button>
+                </div>
+                <button class="btn primary" onclick="showToast('全局纪要模板已保存')" type="button">保存全局模板</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3.4 录制偏好 -->
+          <div class="set-pane" id="spane-rec">
+            <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="card-title">音画与存储偏好</div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label class="field-label">视频画质规格</label>
+                  <select class="select"><option>平衡（1080p · 30fps · 推荐）</option><option>高清（原屏分辨率 · 30fps）</option><option>省流（720p · 15fps）</option></select>
+                </div>
+                <div class="field">
+                  <label class="field-label">全局快捷键（开始/停止）</label>
+                  <input class="input" value="Ctrl + Alt + F9" readonly />
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label">默认会议存储目录</label>
+                <div class="input-with-addon">
+                  <input class="input" value="~/Movies/OpenCap" readonly />
+                  <button class="btn" onclick="showToast('打开目录选择器')" type="button">更改目录</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- 给其他开发 Agent 的结构与代码映射说明抽屉 -->
+<div class="drawer-backdrop" id="specDrawer">
+  <div class="drawer">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <div style="font-size:16px;font-weight:700;">📐 给开发 Agent 的实现映射规范</div>
+      <button class="btn sm" id="closeSpecBtn" type="button">关闭</button>
+    </div>
+    <p class="card-sub">让执行开发的 Agent 严格按照本 HTML 的组件层级与以下 Rust 文件落点改造 GPUI 界面：</p>
+
+    <div class="spec-block">
+      <h4>1. 录制工作台首页（<code>crates/app/src/recording.rs</code> &amp; <code>transcription.rs</code>）</h4>
+      <ul>
+        <li><strong>固定双栏骨架</strong>：外层 <code>h_resizable</code> 始终保持左右双栏，点击「选择要录制的画面」时，在左侧 <code>screen</code> 卡片内部原位渲染 <code>target_picker</code>（内部固定高度滚动），禁止撑开或切换为上下布局。</li>
+        <li><strong>右侧模型速览</strong>：重构 <code>recording_models_summary</code>，紧凑展示「实时模型 / 复核模型 / 纪要 AI 模型」三行状态与快捷下拉切换，删除孤立冗余按钮。</li>
+      </ul>
+    </div>
+
+    <div class="spec-block">
+      <h4>2. 会议文件库（<code>crates/app/src/workspace.rs</code>）</h4>
+      <ul>
+        <li><strong>左侧百叶窗分组</strong>：列表顶部提供分段器切换 <code>按月 / 按周 / 全部</code>（不设按日）及一键全部折叠/展开图标；支持折叠状态持久化。</li>
+        <li><strong>磁盘丢失检测</strong>：扫描 <code>discover_paths_cached</code> 时若音视频及 <code>transcript.json</code> 均已从磁盘删除，非受管测试记录直接清理；受管/历史记录标红为 <code>文件已丢失</code> 并提供「移除无效记录」按钮。</li>
+        <li><strong>右侧操作降噪</strong>：底部主操作区仅留 2 个文字按钮（打开逐字稿、播放媒体）；重命名、导出音频、重新转写、打开目录改为纯 Icon + Tooltip；修改文件名、旧版迁移等收进「更多 ⋯」弹层。</li>
+      </ul>
+    </div>
+
+    <div class="spec-block">
+      <h4>3. 全局设置重组（<code>crates/app/src/settings.rs</code> &amp; <code>ai/settings.rs</code>）</h4>
+      <ul>
+        <li><strong>AI 服务</strong>：默认选中 <code>AiProvider::Anthropic</code>；移除 DeepSeek/Ollama 特殊分支，统一为「协议 + 根地址 + 模型名 + API Key」；载入密钥收进输入框右侧图标按钮，底部合并为单一「保存配置」与「清除密钥」。</li>
+        <li><strong>识别模型与词表合并</strong>：合并「词汇与语言」与「识别模型」为同一设置页；语言偏好全局唯一；模型列表改为高密度表格行；全局专业词汇表改为最小高度 180px、可纵向拖拽/一键展开、带独立 <code>vertical_scrollbar</code> 的编辑框。</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+  // Toast helper
+  let toastTimer;
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  // Main Navigation
+  const pageMeta = {
+    record: ['录制工作台', '引擎就绪', 'green'],
+    meetings: ['会议文件', 'L1 模糊搜索已就绪', 'blue'],
+    settings: ['全局设置', '配置全局生效', 'blue']
+  };
+  function switchPage(page) {
+    document.querySelectorAll('#mainNav .nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+    document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
+    const [title, badge, cls] = pageMeta[page];
+    document.getElementById('topbarTitle').textContent = title;
+    const badgeEl = document.getElementById('topbarBadge');
+    badgeEl.className = 'pill ' + cls;
+    badgeEl.innerHTML = '<span class="dot"></span> ' + badge;
+  }
+  document.querySelectorAll('#mainNav .nav-btn').forEach(btn => {
+    btn.addEventListener('click', () => switchPage(btn.dataset.page));
+  });
+
+  // Blueprint Spec Drawer
+  const specDrawer = document.getElementById('specDrawer');
+  document.getElementById('openSpecBtn').addEventListener('click', () => specDrawer.classList.add('open'));
+  document.getElementById('closeSpecBtn').addEventListener('click', () => specDrawer.classList.remove('open'));
+  specDrawer.addEventListener('click', e => { if (e.target === specDrawer) specDrawer.classList.remove('open'); });
+
+  // Recording Page Interactions
+  const pickerPanel = document.getElementById('targetPickerPanel');
+  const togglePickerBtn = document.getElementById('toggleTargetPickerBtn');
+  const pickerLabel = document.getElementById('targetPickerToggleLabel');
+  function setPickerOpen(open) {
+    pickerPanel.style.display = open ? 'flex' : 'none';
+    pickerLabel.textContent = open ? '收起画面列表 ▴' : '选择要录制的画面 ▾';
+  }
+  togglePickerBtn.addEventListener('click', () => setPickerOpen(pickerPanel.style.display === 'none'));
+  document.getElementById('closeTargetPickerBtn').addEventListener('click', () => setPickerOpen(false));
+  document.getElementById('refreshTargetsBtn').addEventListener('click', () => showToast('已刷新可用显示器与窗口列表'));
+
+  document.querySelectorAll('#targetGrid .target-tile').forEach(tile => {
+    tile.addEventListener('click', () => {
+      document.querySelectorAll('#targetGrid .target-tile').forEach(t => {
+        t.classList.remove('selected');
+        t.querySelector('div:last-child').textContent = t.dataset.target.split(' · ')[0];
+      });
+      tile.classList.add('selected');
+      tile.querySelector('div:last-child').textContent = '✓ ' + tile.dataset.target.split(' · ')[0];
+      document.getElementById('selectedTargetText').textContent = tile.dataset.target;
+      document.getElementById('previewWinCaption').textContent = tile.dataset.target + ' · 实时画面预览';
+      setPickerOpen(false);
+      showToast('已切换录制画面：' + tile.dataset.target);
+    });
+  });
+
+  document.querySelectorAll('#captureModeSeg .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#captureModeSeg .seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const isAudio = btn.dataset.mode === 'audio';
+      document.getElementById('videoTargetArea').style.display = isAudio ? 'none' : 'flex';
+      document.getElementById('audioOnlyBox').style.display = isAudio ? 'block' : 'none';
+      if (btn.dataset.mode === 'window') setPickerOpen(true);
+    });
+  });
+
+  ['sysAudioBtn', 'micAudioBtn'].forEach(id => {
+    const el = document.getElementById(id);
+    el.addEventListener('click', () => {
+      const on = el.classList.toggle('selected');
+      el.textContent = (on ? '✓ ' : '') + el.textContent.replace(/^✓\s*/, '');
+    });
+  });
+
+  const quickLiveToggle = document.getElementById('quickLiveToggle');
+  quickLiveToggle.addEventListener('click', () => {
+    const on = quickLiveToggle.classList.toggle('selected');
+    quickLiveToggle.textContent = on ? '实时转写：开' : '实时转写：关';
+  });
+
+  // Mock Recording Timer
+  let recSeconds = 0, recTimer = null;
+  const startRecBtn = document.getElementById('startRecBtn');
+  const pauseRecBtn = document.getElementById('pauseRecBtn');
+  const recStatePill = document.getElementById('recStatePill');
+  function fmtTime(s) {
+    const h = String(Math.floor(s / 3600)).padStart(2, '0');
+    const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+    const sec = String(s % 60).padStart(2, '0');
+    return `${h}:${m}:${sec}`;
+  }
+  startRecBtn.addEventListener('click', () => {
+    if (!recTimer) {
+      recTimer = setInterval(() => { recSeconds++; document.getElementById('recTimer').textContent = fmtTime(recSeconds); }, 1000);
+      startRecBtn.textContent = '■ 停止并保存';
+      pauseRecBtn.style.display = 'inline-flex';
+      recStatePill.className = 'pill red';
+      recStatePill.textContent = '● 正在录制与实时转写';
+    } else {
+      clearInterval(recTimer); recTimer = null; recSeconds = 0;
+      document.getElementById('recTimer').textContent = '00:00:00';
+      startRecBtn.textContent = '● 开始录制';
+      pauseRecBtn.style.display = 'none';
+      recStatePill.className = 'pill green';
+      recStatePill.textContent = '已保存至会议文件库';
+      showToast('录制已停止，文件与逐字稿已自动归档');
+    }
+  });
+
+  // Meetings Library Data & Accordion Rendering
+  let meetingsData = [
+    { id: 1, title: 'Q4 客户端架构与搜索方案评审', month: '2026年11月', week: '2026年第46周 (11/09–11/15)', date: '2026-11-15 09:00', dur: '48分钟', size: '186 MB', model: 'SenseVoice Small', missing: false, summary: '确认采用纯 Rust L1 模糊检索替代重型本地模型；界面重构重点解决设置页冗余、会议列表百叶窗分组及首页双栏稳定性。', excerpt: '议定事项：1. 默认启用 Anthropic Messages 协议；2. 会议文件支持按月/按周百叶窗折叠。' },
+    { id: 2, title: '客户需求沟通 · 金融合规专场', month: '2026年11月', week: '2026年第46周 (11/09–11/15)', date: '2026-11-12 14:30', dur: '62分钟', size: '240 MB', model: 'Paraformer + 复核', missing: false, summary: '客户要求所有会议音频与索引完全保留在本地磁盘，不依赖外部守护进程，支持内网私有端点接入。', excerpt: '客户反馈：本地端点只需填写内网 IP 与端口，无需额外配置开关。' },
+    { id: 3, title: '历史测试录制_20261103（已从磁盘删除示例）', month: '2026年11月', week: '2026年第45周 (11/02–11/08)', date: '2026-11-03 16:10', dur: '05分钟', size: '未知', model: 'Paraformer', missing: true, summary: '检测到该会议关联的媒体与逐字稿文件已不在原磁盘路径中（可能已被手动清理或移动）。', excerpt: '路径：~/Movies/OpenCap/test_20261103.mp4（磁盘不存在）' },
+    { id: 4, title: '10月产品月度复盘与路线图', month: '2026年10月', week: '2026年第44周 (10/26–11/01)', date: '2026-10-29 10:00', dur: '75分钟', size: '312 MB', model: 'SenseVoice Small', missing: false, summary: '回顾 10 月版本稳定性指标，规划 11 月工作台交互体验升级与导出一键同步能力。', excerpt: '核心结论：减少无效文字按钮，高频操作图标化，低频维护操作收纳入更多菜单。' }
+  ];
+  let selectedMeetingId = 1;
+  let groupMode = 'month';
+  let collapsedGroups = new Set();
+
+  function renderMeetings() {
+    const query = document.getElementById('meetingSearchInput').value.trim().toLowerCase();
+    const filtered = meetingsData.filter(m => !query || (m.title + m.summary + m.excerpt).toLowerCase().includes(query));
+    if (!filtered.some(m => m.id === selectedMeetingId) && filtered.length) selectedMeetingId = filtered[0].id;
+
+    const container = document.getElementById('meetingListContainer');
+    container.innerHTML = '';
+
+    const makeItem = (m) => {
+      const div = document.createElement('div');
+      div.className = 'm-item' + (m.id === selectedMeetingId ? ' selected' : '') + (m.missing ? ' missing' : '');
+      div.innerHTML = `
+        <div class="m-item-top">
+          <div class="m-item-title">${m.title}</div>
+          ${m.missing ? '<span class="pill red">文件已丢失</span>' : `<span class="card-sub tabular" style="margin:0;flex-shrink:0;">${m.dur}</span>`}
+        </div>
+        <div class="m-item-sub">${m.date} · ${m.missing ? '磁盘中未找到原文件' : m.model}</div>
+      `;
+      div.onclick = () => { selectedMeetingId = m.id; renderMeetings(); };
+      return div;
+    };
+
+    if (groupMode === 'flat' || query) {
+      filtered.forEach(m => container.appendChild(makeItem(m)));
+    } else {
+      const groups = new Map();
+      filtered.forEach(m => {
+        const key = groupMode === 'month' ? m.month : m.week;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(m);
+      });
+      groups.forEach((items, label) => {
+        const isCollapsed = collapsedGroups.has(label);
+        const hdr = document.createElement('div');
+        hdr.className = 'acc-header' + (isCollapsed ? ' collapsed' : '');
+        hdr.innerHTML = `
+          <span style="display:flex;align-items:center;gap:6px;">
+            <span class="acc-arrow">▾</span>
+            <span>${label}</span>
+          </span>
+          <span class="pill blue tabular">${items.length} 场</span>
+        `;
+        const body = document.createElement('div');
+        body.className = 'acc-body' + (isCollapsed ? ' hidden' : '');
+        items.forEach(m => body.appendChild(makeItem(m)));
+        hdr.onclick = () => {
+          if (collapsedGroups.has(label)) collapsedGroups.delete(label); else collapsedGroups.add(label);
+          renderMeetings();
+        };
+        container.appendChild(hdr);
+        container.appendChild(body);
+      });
+    }
+    renderMeetingDetail();
+  }
+
+  function renderMeetingDetail() {
+    const pane = document.getElementById('meetingDetailPane');
+    const m = meetingsData.find(x => x.id === selectedMeetingId);
+    if (!m) { pane.innerHTML = '<div class="card">暂无匹配的会议记录</div>'; return; }
+
+    if (m.missing) {
+      pane.innerHTML = `
+        <div class="card" style="border-color:#fda4af;background:#fffafb;display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div class="card-title">${m.title}</div>
+            <span class="pill red">磁盘文件已丢失</span>
+          </div>
+          <p style="color:var(--text);font-size:13.5px;">${m.summary}</p>
+          <div class="spec-block" style="background:#fff;">${m.excerpt}</div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn primary" onclick="showToast('打开文件定位对话框重新关联')" type="button">重新定位文件…</button>
+            <button class="btn danger" onclick="removeMeeting(${m.id})" type="button">从列表中移除无效记录</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    pane.innerHTML = `
+      <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;">
+          <div>
+            <div style="font-size:17px;font-weight:700;">${m.title}</div>
+            <div class="card-sub tabular" style="margin-top:4px;">${m.date} · 时长 ${m.dur} · 体积 ${m.size} · 识别引擎：${m.model}</div>
+          </div>
+          <span class="pill green">文件完整</span>
+        </div>
+
+        <div style="padding:12px;border-radius:var(--radius-md);background:var(--surface-subtle);border:1px solid #e6ecf5;">
+          <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">纪要摘要</div>
+          <div style="font-size:13.5px;">${m.summary}</div>
+        </div>
+
+        <div style="padding:12px;border-radius:var(--radius-md);background:#fafcff;border:1px solid #e6ecf5;">
+          <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">关键片段</div>
+          <div style="font-size:13px;color:var(--text);">${m.excerpt}</div>
+        </div>
+
+        <!-- 精简后的底部操作栏：左侧仅2个主按钮，右侧纯 Icon + Tooltip + 更多菜单 -->
+        <div class="action-dock">
+          <div class="action-primary-group">
+            <button class="btn primary" onclick="showToast('进入逐字稿与 AI 纪要工作区')" type="button">打开逐字稿与纪要</button>
+            <button class="btn" id="togglePlayerBtn" onclick="const p=document.getElementById('inlinePlayer'); p.style.display=p.style.display==='none'?'flex':'none'" type="button">▶ 播放原音</button>
+          </div>
+
+          <div class="action-icon-group">
+            <button class="icon-btn" data-tip="修改显示名称" onclick="showToast('编辑会议标题')" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
+            <button class="icon-btn" data-tip="导出独立音频 (M4A)" onclick="showToast('正在导出 M4A 音频文件…')" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+            <button class="icon-btn" data-tip="用当前模型重新转写" onclick="showToast('已加入重新转写队列')" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            </button>
+            <button class="icon-btn" data-tip="在访达 / 资源管理器中打开" onclick="showToast('已打开所在文件夹')" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            </button>
+            <button class="icon-btn" data-tip="更多维护操作" onclick="event.stopPropagation(); document.getElementById('moreDropMenu').classList.toggle('open')" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+            </button>
+            <div class="dropdown-menu" id="moreDropMenu">
+              <button class="menu-item" onclick="showToast('同步修改磁盘文件名')" type="button">修改名称与磁盘文件名</button>
+              <button class="menu-item" onclick="showToast('重设会议时间标签')" type="button">编辑会议时间标签</button>
+              <button class="menu-item danger" onclick="removeMeeting(${m.id})" type="button">移除此记录</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="player-strip" id="inlinePlayer" style="display:none;">
+          <button class="btn sm primary" type="button">❚❚</button>
+          <span class="tabular" style="font-size:12px;">04:18 / ${m.dur}</span>
+          <div style="flex:1;height:5px;background:#dce3ed;border-radius:99px;overflow:hidden;"><div style="width:24%;height:100%;background:var(--accent);"></div></div>
+          <span class="pill blue">1.0×</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function removeMeeting(id) {
+    meetingsData = meetingsData.filter(x => x.id !== id);
+    renderMeetings();
+    showToast('已清理该会议记录');
+  }
+
+  document.addEventListener('click', () => {
+    const menu = document.getElementById('moreDropMenu');
+    if (menu) menu.classList.remove('open');
+  });
+
+  document.querySelectorAll('#groupModeSeg .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#groupModeSeg .seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      groupMode = btn.dataset.group;
+      collapsedGroups.clear();
+      renderMeetings();
+    });
+  });
+
+  document.getElementById('toggleAllAccBtn').addEventListener('click', () => {
+    if (collapsedGroups.size > 0) {
+      collapsedGroups.clear();
+    } else {
+      meetingsData.forEach(m => collapsedGroups.add(groupMode === 'month' ? m.month : m.week));
+    }
+    renderMeetings();
+  });
+
+  document.getElementById('refreshMeetingsBtn').addEventListener('click', () => {
+    renderMeetings();
+    showToast('已重新扫描目录并检测磁盘缺失状态');
+  });
+  document.getElementById('meetingSearchInput').addEventListener('input', renderMeetings);
+  document.getElementById('clearSearchBtn').addEventListener('click', () => {
+    document.getElementById('meetingSearchInput').value = '';
+    renderMeetings();
+  });
+
+  // Settings Interactions
+  document.querySelectorAll('#settingsNav .set-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('#settingsNav .set-tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      document.querySelectorAll('.set-pane').forEach(p => p.classList.remove('active'));
+      document.getElementById('spane-' + tab.dataset.stab).classList.add('active');
+    });
+  });
+
+  document.querySelectorAll('#protocolGroup .btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#protocolGroup .btn').forEach(b => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      const isAnth = btn.dataset.proto === 'anthropic';
+      document.getElementById('aiUrlInput').value = isAnth ? '[https://api.anthropic.com/v1](https://api.anthropic.com/v1)' : '[https://api.openai.com/v1](https://api.openai.com/v1)';
+      document.getElementById('aiModelInput').value = isAnth ? 'claude-sonnet-4-6' : 'gpt-5.4';
+      document.getElementById('urlHint').textContent = isAnth ? '不含 /messages' : '不含 /responses';
+    });
+  });
+
+  document.getElementById('aiUrlInput').addEventListener('input', e => {
+    const v = e.target.value.trim();
+    const isLocal = v.includes('127.0.0.1') || v.includes('localhost');
+    document.getElementById('keyStatusHint').textContent = isLocal
+      ? '检测到本地端点 · API Key 可直接留空'
+      : '已保存到系统凭据库 · 本地地址可留空';
+  });
+
+  document.getElementById('toggleKeyMaskBtn').addEventListener('click', () => {
+    const inp = document.getElementById('aiKeyInput');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+
+  ['langSeg', 'asrModeSeg', 'tplStyleSeg'].forEach(id => {
+    document.querySelectorAll(`#${id} .seg-btn`).forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll(`#${id} .seg-btn`).forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
+    });
+  });
+
+  // Glossary Line Counter & Expand Toggle
+  const vocabTextarea = document.getElementById('vocabTextarea');
+  const vocabLineCount = document.getElementById('vocabLineCount');
+  function updateVocabCount() {
+    const lines = vocabTextarea.value.split('\n').filter(l => l.trim().length > 0).length;
+    vocabLineCount.textContent = `共 ${lines} 条词条`;
+  }
+  vocabTextarea.addEventListener('input', updateVocabCount);
+  document.getElementById('expandVocabBtn').addEventListener('click', function() {
+    const exp = vocabTextarea.classList.toggle('expanded');
+    this.textContent = exp ? '↕ 恢复默认高度' : '↕ 展开大编辑框';
+  });
+
+  renderMeetings();
+</script>
+</body>
+</html>
