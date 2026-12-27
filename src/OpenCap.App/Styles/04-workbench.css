@@ -139,14 +139,64 @@
   display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px;
 }
 .oc-player-deck {
+  height: 100%; width: 100%; min-height: 0;
+  padding: 10px 18px;
+  background: var(--oc-surface-1); border-bottom: 1px solid var(--oc-border);
+  display: flex; flex-direction: column; gap: 8px;
+  overflow: hidden;
+}
+.oc-player-deck-compact {
   flex-shrink: 0; padding: 10px 18px;
   background: var(--oc-surface-1); border-bottom: 1px solid var(--oc-border);
   display: flex; flex-direction: column; gap: 8px;
 }
 .oc-video-stage {
-  height: 196px; flex-shrink: 0; border-radius: var(--oc-r-md);
+  flex: 1; min-height: 120px; width: 100%; border-radius: var(--oc-r-md);
   background: var(--oc-stage-bg); overflow: hidden;
   display: flex; align-items: center; justify-content: center;
+}
+.oc-subtitle-bar {
+  flex-shrink: 0; min-height: 36px; padding: 6px 14px;
+  border-radius: var(--oc-r-sm);
+  background: var(--oc-stage-bg); color: var(--oc-stage-fg);
+  border: 1px solid var(--oc-stage-pill-border);
+  display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 8px;
+}
+.oc-subtitle-text {
+  font-size: 14px; font-weight: 550; line-height: 1.4;
+  color: var(--oc-stage-fg); text-align: center;
+  white-space: normal; word-break: break-word;
+}
+.oc-subtitle-speaker {
+  font-size: 11.5px; font-weight: 650; padding: 1px 8px;
+  border-radius: var(--oc-r-pill);
+  background: var(--oc-stage-pill-bg); color: var(--oc-stage-fg);
+  border: 1px solid var(--oc-stage-pill-border);
+  white-space: nowrap; flex-shrink: 0;
+}
+.oc-studio-lower {
+  flex: 1; width: 100%; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-ts-chip-bar {
+  flex-shrink: 0; padding: 6px 12px;
+  border-bottom: 1px solid var(--oc-border-subtle);
+  background: var(--oc-surface-0);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.oc-ts-chip {
+  display: inline-flex; flex-direction: row; align-items: center; gap: 4px;
+  padding: 3px 8px; border-radius: var(--oc-r-pill);
+  background: var(--arc-accent-subtle); color: var(--arc-accent);
+  border: 1px solid var(--oc-border-subtle);
+  font-size: 11.5px; font-weight: 600; cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--oc-dur-fast) var(--oc-ease-out),
+              transform var(--oc-dur-press) var(--oc-ease-out);
+}
+.oc-ts-chip:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  .oc-ts-chip:hover { border-color: var(--arc-accent); }
 }
 .oc-waveform-canvas {
   width: 100%; height: 42px; border-radius: var(--oc-r-sm);

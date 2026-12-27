@@ -59,7 +59,7 @@ public static class SimpleExporter
         return sb.ToString();
     }
 
-    private static string BuildSrt(List<SimpleSegment> segs)
+    public static string BuildSrt(IReadOnlyList<SimpleSegment> segs)
     {
         var sb = new StringBuilder();
         for (int i = 0; i < segs.Count; i++)
@@ -80,7 +80,7 @@ public static class SimpleExporter
         return $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2},{ts.Milliseconds:D3}";
     }
 
-    private static void WriteAtomic(string path, string text)
+    internal static void WriteAtomic(string path, string text)
     {
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);

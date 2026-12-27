@@ -195,7 +195,45 @@ public sealed class MeetingStore
 
     public void SaveMeta(MeetingMeta meta) => WriteAtomic(Path.Combine(meta.FolderPath, "meeting.json"), JsonSerializer.Serialize(meta, SimpleJsonContext.Utf8.MeetingMeta));
     public void SaveTranscript(MeetingMeta meta, IReadOnlyList<SimpleSegment> segments)
-        => WriteAtomic(Path.Combine(meta.FolderPath, "transcript.json"), JsonSerializer.Serialize(segments as List<SimpleSegment> ?? segments.ToList(), SimpleJsonContext.Utf8.ListSimpleSegment));
+    {
+        List<SimpleSegment> list = segments as List<SimpleSegment> ?? segments.ToList();
+        WriteAtomic(Path.Combine(meta.FolderPath, "transcript.json"), JsonSerializer.Serialize(list, SimpleJsonContext.Utf8.ListSimpleSegment));
+        SyncSidecarSrt(meta, list);
+    }
+
+    public static string GetSidecarSrtPath(MeetingMeta meta)
+    {
+        string srtName = !string.IsNullOrWhiteSpace(meta.MediaFileName)
+            ? Path.ChangeExtension(meta.MediaFileName, ".srt")
+            : "transcript.srt";
+        return Path.Combine(meta.FolderPath, srtName);
+    }
+
+    public static bool EnsureSidecarSrt(MeetingMeta meta, IReadOnlyList<SimpleSegment> segments)
+    {
+        if (string.IsNullOrWhiteSpace(meta.FolderPath)) return false;
+        string srtPath = GetSidecarSrtPath(meta);
+        if (File.Exists(srtPath)) return true;
+        return SyncSidecarSrt(meta, segments);
+    }
+
+    private static bool SyncSidecarSrt(MeetingMeta meta, IReadOnlyList<SimpleSegment> segments)
+    {
+        if (string.IsNullOrWhiteSpace(meta.FolderPath)) return false;
+        string srtPath = GetSidecarSrtPath(meta);
+        List<SimpleSegment> active = segments.Where(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text)).ToList();
+        if (active.Count == 0)
+        {
+            if (File.Exists(srtPath)) try { File.Delete(srtPath); } catch { }
+            return false;
+        }
+        try
+        {
+            SimpleExporter.WriteAtomic(srtPath, SimpleExporter.BuildSrt(active));
+            return true;
+        }
+        catch { return false; }
+    }
     public void SaveSummary(MeetingMeta meta, string markdown) => WriteAtomic(Path.Combine(meta.FolderPath, "summary.md"), markdown);
     public void SaveNotes(MeetingMeta meta, string notes) => WriteAtomic(Path.Combine(meta.FolderPath, "notes.txt"), notes);
 

@@ -4,7 +4,23 @@
 >
 > **项目分支说明**：本仓库主分支 (`main`) 为 **C# / `.NET 11` / `AwAUI 0.3.25` 深度重构版（v3.0+）**；原 Rust + GPUI 版本完整保留在 [`rust`](https://github.com/NOBB2333/meeting_summary/tree/rust) 分支。
 
-![录制工作台（浅色）](docs/screenshots/record-workbench-light.png)
+## 界面预览
+
+| 录制工作台（浅色） | 录制工作台（深色） |
+| :---: | :---: |
+| ![录制工作台（浅色）](docs/screenshots/record-workbench-light.png) | ![录制工作台（深色）](docs/screenshots/record-workbench-dark.png) |
+
+| 会议与剪辑（可调高播放区 + 实时字幕 + 文字快剪） | AI 纪要与对话（点击时间点回跳原声） |
+| :---: | :---: |
+| ![会议与剪辑与文字快剪](docs/screenshots/library-text-trim.png) | ![AI 纪要与对话](docs/screenshots/library-ai-summary.png) |
+
+| 批量文件转写（可选自动入库） | 本地模型中心 |
+| :---: | :---: |
+| ![批量文件转写](docs/screenshots/file-transcribe.png) | ![模型中心](docs/screenshots/settings-models.png) |
+
+| 本地声纹音色库（从会议选人入库） | 关于与版本更新（update.json） |
+| :---: | :---: |
+| ![音色库](docs/screenshots/settings-voiceprints.png) | ![关于与更新](docs/screenshots/settings-about.png) |
 
 ---
 
@@ -23,8 +39,13 @@
    - **覆盖 2024–2026 主流离线模型**：`FireRedASR2 AED / CTC`、`Qwen3-ASR 0.6B`、`FunASR-Nano`、`Whisper Large-v3 Turbo`、`Paraformer (INT8/FP32)`、`SenseVoice (INT8/FP32)`、`Zipformer` 流式与 `CAM++` / `ERes2Net` 声纹分离。
    - **6 大转写渠道热切换**：本地旗舰、本地流式、OpenAI 兼容（Whisper）、阿里百炼 DashScope、火山引擎豆包 ASR v3 / 本地桥接、Deepgram Nova-3（密钥存系统安全凭据库）。
 4. **会议与剪辑工作室**
-   - 内置 **`AwAUI.Media 0.3.25`** 跨平台原生音视频播放器（Windows Media Foundation / macOS AVFoundation / Linux GStreamer）+ 交互式波形条 + 点击句段跳播。
-   - 语气词自动标记、文字勾选快剪、多段音视频拼接、中英双语 SRT 生成、流式 AI 纪要与 `AwA.Arc.Chat` 会议问答，支持导出 `TXT` / `MD` / `SRT` / `JSON` / `DOCX`。
+   - 内置 **`AwAUI.Media 0.3.25`** 跨平台原生音视频播放器（Windows Media Foundation / macOS AVFoundation / Linux GStreamer），支持**垂直拖拽分隔条自由调整视频画面高度**、播放区下方**实时字幕条**（带开关，规避原生视图遮挡）与交互式波形条。
+   - **实时播放高亮与全文点击跳播**：逐字稿随回放进度实时高亮并自动跟随滚动，点击任意时间戳或正文句段直接跳播对应画面。
+   - **自动生成同名 `.srt` 字幕**：保存转写时同步输出排除已剪除句段的 `.srt` 文件，VLC / IINA / PotPlayer 等外部播放器打开原视频即可自动挂载字幕。
+   - **AI 纪要时间点直跳**：生成的结构化纪要保留 `[mm:ss]` 时间点并自动提取为可点击跳转标签；配合语气词标记、文字快剪、多段拼接、双语字幕与 `AwA.Arc.Chat` 多轮问答，支持导出 `TXT` / `MD` / `SRT` / `JSON` / `DOCX`。
+5. **本地声纹音色库与版本自动检测**
+   - 支持从历史会议已标好的说话人一键批量入库、麦克风 5 秒录入或音视频导入，后续录制与转写自动认人。
+   - 内置基于 GitHub Releases `update.json` 的**关于与版本更新**检查（支持稳定版 / 预览版通道切换与 SHA-256 校验）。
 
 ---
 
@@ -45,7 +66,7 @@ OpenCap.slnx
 │   ├── OpenCap.Core/         # NativeAOT 存储、SQLite FTS 检索、商业契约、插件槽位与设置
 │   └── OpenCap.AI/           # 多厂商流式 LLM 纪要、校对、翻译与会议问答客户端
 └── tests/
-    └── OpenCap.Tests/        # xUnit v3 单元测试（28 用例：存储/检索/导出/AEC/DSP/VAD/回声防护/渠道）
+    └── OpenCap.Tests/        # xUnit v3 单元测试（34 用例：存储/SRT 自动生成/检索/导出/音色库/更新清单/AEC/DSP/VAD/回声防护/渠道）
 ```
 
 ---

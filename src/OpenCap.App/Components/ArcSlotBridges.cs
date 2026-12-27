@@ -55,6 +55,65 @@ public sealed partial class SplitPanels : Component
 }
 
 /// <summary>
+/// Conditional vertical split container for <c>LibraryPage</c>: renders a draggable
+/// <see cref="ResizablePanels"/> when video is visible, and collapses cleanly to stacked
+/// natural height for audio-only or hidden-video playback without duplicating child markup.
+/// </summary>
+public sealed partial class LibraryPlayerSplit : Component
+{
+    public bool SplitEnabled { get; set; }
+    public double Ratio { get; set; } = 0.50;
+    public double MinRatio { get; set; } = 0.22;
+    public double MaxRatio { get; set; } = 0.78;
+    public Action<double>? RatioChanged { get; set; }
+    public string? Class { get; set; }
+    public NodeList Children { get; set; } = [];
+
+    protected override bool PropsEqual(Component other) => false;
+
+    protected override void AdoptProps(Component other)
+    {
+        var o = (LibraryPlayerSplit)other;
+        SplitEnabled = o.SplitEnabled;
+        Ratio = o.Ratio;
+        MinRatio = o.MinRatio;
+        MaxRatio = o.MaxRatio;
+        RatioChanged = o.RatioChanged;
+        Class = o.Class;
+        Children = o.Children;
+    }
+
+    protected override Node Build()
+    {
+        Node top = Children.Count > 0 ? Children[0] : new Div();
+        Node bottom = Children.Count > 1 ? Children[1] : new Div();
+        if (!SplitEnabled)
+        {
+            return new Div
+            {
+                Class = string.IsNullOrWhiteSpace(Class)
+                    ? "flex flex-col flex-1 min-h-0 overflow-hidden"
+                    : $"flex flex-col overflow-hidden {Class}",
+                Children = Children.Count > 1 ? [top, bottom] : [top]
+            };
+        }
+
+        return new ResizablePanels
+        {
+            Vertical = true,
+            InitialRatio = Ratio,
+            Ratio = Ratio,
+            MinRatio = MinRatio,
+            MaxRatio = MaxRatio,
+            RatioChanged = RatioChanged,
+            Class = Class,
+            First = top,
+            Second = bottom
+        };
+    }
+}
+
+/// <summary>
 /// Declarative trigger adapter over <see cref="DropdownMenu"/> for <c>.awaui</c> markup.
 /// </summary>
 public sealed partial class MenuDropdownButton : Component

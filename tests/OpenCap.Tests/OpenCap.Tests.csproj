@@ -6,10 +6,10 @@
     <IsTestingPlatformApplication>false</IsTestingPlatformApplication>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
-  <!-- Ensure xunit.v3 apphost inherits the active SDK's NetCoreRoot even if shell DOTNET_ROOT points to an older SDK -->
-  <PropertyGroup Condition="'$(NetCoreRoot)' != '' and '$(VSTestCLIRunSettings)' == ''">
+  <!-- Ensure local xunit.v3 apphost inherits the active SDK's NetCoreRoot when shell DOTNET_ROOT points to an older SDK; never inject DOTNET_ROOT_{ARCH} keys that collide with VSTest -->
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' != 'true' and '$(CI)' != 'true' and '$(NetCoreRoot)' != '' and '$(VSTestCLIRunSettings)' == ''">
     <_OpenCapNetCoreRoot>$([System.IO.Path]::TrimEndingDirectorySeparator('$(NetCoreRoot)'))</_OpenCapNetCoreRoot>
-    <VSTestCLIRunSettings>RunConfiguration.EnvironmentVariables.DOTNET_ROOT=$(_OpenCapNetCoreRoot);RunConfiguration.EnvironmentVariables.DOTNET_ROOT_ARM64=$(_OpenCapNetCoreRoot);RunConfiguration.EnvironmentVariables.DOTNET_ROOT_X64=$(_OpenCapNetCoreRoot)</VSTestCLIRunSettings>
+    <VSTestCLIRunSettings Condition="'$(DOTNET_ROOT)' != '$(_OpenCapNetCoreRoot)'">RunConfiguration.EnvironmentVariables.DOTNET_ROOT=$(_OpenCapNetCoreRoot)</VSTestCLIRunSettings>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

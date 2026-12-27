@@ -62,7 +62,13 @@ public sealed partial class VirtualizedTranscriptEditor : Component
 
     public VirtualizedTranscriptEditor()
     {
-        _itemKey = static item => ((SimpleSegment)item!).Id;
+        _itemKey = item =>
+        {
+            SimpleSegment s = (SimpleSegment)item!;
+            int playing = !string.IsNullOrEmpty(ActiveSegmentId) && ActiveSegmentId == s.Id ? 1 : 0;
+            int editing = !string.IsNullOrEmpty(EditingSegmentId) && EditingSegmentId == s.Id ? 1 : 0;
+            return $"{s.Id}|{playing}|{editing}|{(s.Deleted ? 1 : 0)}";
+        };
         _estimateSize = static item =>
         {
             SimpleSegment s = (SimpleSegment)item!;
@@ -145,7 +151,12 @@ public sealed partial class VirtualizedTranscriptEditor : Component
         }
         else
         {
-            centerChildren.Add(new Text(seg.Text) { Class = "oc-tx-text" });
+            centerChildren.Add(new Text(seg.Text)
+            {
+                Class = "oc-tx-text oc-tx-text-seek",
+                Role = Role.Button,
+                OnClick = _ => OnSeekToSegment?.Invoke(seg)
+            });
         }
 
         var rowChildren = new List<Node>
@@ -199,8 +210,10 @@ public sealed partial class VirtualizedTranscriptEditor : Component
             }
             if (idx >= 0)
             {
-                double estY = Math.Max(0, idx * 64.0 - 96.0);
-                UiDispatcher.Post(() => _scroll.JumpTo(0, estY));
+                double estY = 0;
+                for (int i = 0; i < idx; i++) estY += _estimateSize(Segments[i]) + 6.0;
+                double targetY = Math.Max(0, estY - 96.0);
+                UiDispatcher.Post(() => _scroll.JumpTo(0, targetY));
             }
         }
 

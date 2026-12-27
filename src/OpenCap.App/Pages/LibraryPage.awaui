@@ -110,110 +110,148 @@
                         </div>
                     </div>
 
-                    <!-- Native Cross-Platform AwAUI.Media Player & Interactive Waveform Deck -->
-                    @if (hasMedia)
-                    {
-                        <div class="oc-player-deck">
-                            <div class="@(hasVideo && _showVideo.Value ? "oc-video-stage" : "hidden")">
-                                <Video Controller="@_media"
-                                       Source="@_mediaSource.Value"
-                                       Stretch="VideoStretch.Uniform"
-                                       ShowControls="false"
-                                       SuppressNativeView="@(_modalOpen.Value || !hasVideo || !_showVideo.Value)"
-                                       Class="w-full h-full"
-                                       OnStateChanged="@OnMediaStateChanged"
-                                       OnPositionChanged="@OnMediaPositionChanged"
-                                       OnDurationChanged="@OnMediaDurationChanged"
-                                       OnError="@OnMediaError" />
-                            </div>
+                    bool showVideoStage = hasMedia && hasVideo && _showVideo.Value;
+                    SimpleSegment? activeSubtitle = ResolveActiveSegment(detail, posSec);
 
-                            <InteractiveWaveformLeaf Media="@_media"
-                                                     Peaks="@_waveformPeaks.Value"
-                                                     DurationSeconds="@durSec"
-                                                     DeletedRanges="@deletedRanges"
-                                                     LoopStartSeconds="@_loopStartSec.Value"
-                                                     LoopEndSeconds="@_loopEndSec.Value"
-                                                     IsDark="@State.IsDark.Value"
-                                                     Revision="@_rev.Value"
-                                                     OnSeek="@SeekToSeconds" />
-
-                            <div class="oc-row-wrap">
-                                <div class="oc-row-tight">
-                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(-5))">
-                                        <Icon Document="@ArcIcons.RotateCcw" Size="13px" />
-                                        <text>-5s</text>
-                                    </Button>
-                                    <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => TogglePlayPause())">
-                                        <Icon Document="@(isPlaying ? ArcIcons.Pause : ArcIcons.Play)" Size="13px" />
-                                        <text>@(isPlaying ? "暂停" : "播放")</text>
-                                    </Button>
-                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(5))">
-                                        <Icon Document="@ArcIcons.RotateCw" Size="13px" />
-                                        <text>+5s</text>
-                                    </Button>
+                    <!-- Resizable Vertical Split: Drag divider down for a larger video screen, up for more transcript -->
+                    <LibraryPlayerSplit SplitEnabled="@showVideoStage"
+                                        Ratio="@_playerSplitRatio.Value"
+                                        MinRatio="0.22"
+                                        MaxRatio="0.78"
+                                        RatioChanged="@(v => _playerSplitRatio.Value = v)"
+                                        Class="flex-1 min-h-0">
+                        @if (hasMedia)
+                        {
+                            <div class="@(showVideoStage ? "oc-player-deck" : "oc-player-deck-compact")">
+                                <div class="@(showVideoStage ? "oc-video-stage" : "hidden")">
+                                    <Video Controller="@_media"
+                                           Source="@_mediaSource.Value"
+                                           Stretch="VideoStretch.Uniform"
+                                           ShowControls="false"
+                                           SuppressNativeView="@(_modalOpen.Value || !showVideoStage)"
+                                           Class="w-full h-full"
+                                           OnStateChanged="@OnMediaStateChanged"
+                                           OnPositionChanged="@OnMediaPositionChanged"
+                                           OnDurationChanged="@OnMediaDurationChanged"
+                                           OnError="@OnMediaError" />
                                 </div>
 
-                                <text class="oc-mono text-xs oc-nowrap">@($"{FormatSec(posSec)} / {FormatSec(durSec)}")</text>
-
-                                <div class="oc-row-tight">
-                                    <Button Variant="@(_loopStartSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointA())">
-                                        <text>@(_loopStartSec.Value.HasValue ? $"A {FormatSec(_loopStartSec.Value.Value)}" : "设 A")</text>
-                                    </Button>
-                                    <Button Variant="@(_loopEndSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointB())">
-                                        <text>@(_loopEndSec.Value.HasValue ? $"B {FormatSec(_loopEndSec.Value.Value)}" : "设 B")</text>
-                                    </Button>
-                                    <Button Variant="@(_loopEnabled.Value ? ButtonVariant.Primary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => ToggleLoop())">
-                                        <text>@(_loopEnabled.Value ? "循环开" : "循环")</text>
-                                    </Button>
-                                </div>
-
-                                <div class="oc-grow"></div>
-
-                                <Select Size="ControlSize.Small"
-                                        Options="@_speedOptions"
-                                        Value="@_speedValue.Value"
-                                        ValueChanged="@OnSpeedChanged"
-                                        Class="w-20" />
-
-                                <div class="oc-row-tight w-28">
-                                    <Icon Document="@ArcIcons.Volume2" Size="13px" Class="shrink-0" />
-                                    <Slider Min="0" Max="100" Step="2" Value="@_volume.Value" ValueChanged="@OnVolumeChanged" Class="flex-1" />
-                                </div>
-
-                                <Switch Label="跟随字幕" Checked="@_followPlayback.Value" CheckedChanged="@(v => _followPlayback.Value = v)" />
-
-                                @if (hasVideo)
+                                @if (_showSubtitles.Value && segs.Count > 0)
                                 {
-                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showVideo.Value = !_showVideo.Value)">
-                                        <Icon Document="@(_showVideo.Value ? ArcIcons.EyeOff : ArcIcons.Eye)" Size="13px" />
-                                        <text>@(_showVideo.Value ? "隐画面" : "显画面")</text>
-                                    </Button>
+                                    <div class="oc-subtitle-bar">
+                                        @if (activeSubtitle is not null)
+                                        {
+                                            @if (!string.IsNullOrWhiteSpace(activeSubtitle.Speaker))
+                                            {
+                                                <text class="oc-subtitle-speaker">@activeSubtitle.Speaker</text>
+                                            }
+                                            <text class="oc-subtitle-text">@activeSubtitle.Text</text>
+                                        }
+                                        else
+                                        {
+                                            <text class="oc-caption">播放至此位置暂无字幕（可拖拽上方分隔线自由放大画面）</text>
+                                        }
+                                    </div>
                                 }
+
+                                <InteractiveWaveformLeaf Media="@_media"
+                                                         Peaks="@_waveformPeaks.Value"
+                                                         DurationSeconds="@durSec"
+                                                         DeletedRanges="@deletedRanges"
+                                                         LoopStartSeconds="@_loopStartSec.Value"
+                                                         LoopEndSeconds="@_loopEndSec.Value"
+                                                         IsDark="@State.IsDark.Value"
+                                                         Revision="@_rev.Value"
+                                                         OnSeek="@SeekToSeconds" />
+
+                                <div class="oc-row-wrap gap-x-2 gap-y-1">
+                                    <div class="oc-row-tight">
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(-5))">
+                                            <Icon Document="@ArcIcons.RotateCcw" Size="12px" />
+                                            <text>-5s</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => TogglePlayPause())">
+                                            <Icon Document="@(isPlaying ? ArcIcons.Pause : ArcIcons.Play)" Size="12px" />
+                                            <text>@(isPlaying ? "暂停" : "播放")</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(5))">
+                                            <Icon Document="@ArcIcons.RotateCw" Size="12px" />
+                                            <text>+5s</text>
+                                        </Button>
+                                    </div>
+
+                                    <text class="oc-mono text-xs oc-nowrap">@($"{FormatSec(posSec)}/{FormatSec(durSec)}")</text>
+
+                                    <div class="oc-row-tight">
+                                        <Button Variant="@(_loopStartSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointA())">
+                                            <text>@(_loopStartSec.Value.HasValue ? $"A {FormatSec(_loopStartSec.Value.Value)}" : "A")</text>
+                                        </Button>
+                                        <Button Variant="@(_loopEndSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointB())">
+                                            <text>@(_loopEndSec.Value.HasValue ? $"B {FormatSec(_loopEndSec.Value.Value)}" : "B")</text>
+                                        </Button>
+                                        <Button Variant="@(_loopEnabled.Value ? ButtonVariant.Primary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => ToggleLoop())">
+                                            <text>@(_loopEnabled.Value ? "循环开" : "循环")</text>
+                                        </Button>
+                                    </div>
+
+                                    <div class="oc-grow"></div>
+
+                                    <Select Size="ControlSize.Small"
+                                            Options="@_speedOptions"
+                                            Value="@_speedValue.Value"
+                                            ValueChanged="@OnSpeedChanged"
+                                            Class="w-20" />
+
+                                    <div class="oc-row-tight w-24">
+                                        <Icon Document="@ArcIcons.Volume2" Size="12px" Class="shrink-0" />
+                                        <Slider Min="0" Max="100" Step="2" Value="@_volume.Value" ValueChanged="@OnVolumeChanged" Class="flex-1" />
+                                    </div>
+                                </div>
                             </div>
-                        </div>
-                    }
+                        }
 
-                    <!-- Clean Two-Row Studio Tabs & Contextual Action Toolbar (zero right-edge clipping!) -->
-                    <div class="oc-studio-tabs">
-                        <SegmentedControl Size="ControlSize.Small"
-                                          Options="@_studioTabs"
-                                          Value="@tab"
-                                          ValueChanged="@(v => { _tab.Value = v; _rev.Value++; })" />
+                        <div class="oc-studio-lower">
+                            <!-- Clean Studio Tabs & Compact Display Controls (single crisp row, zero wrapping!) -->
+                            <div class="oc-studio-tabs">
+                                <SegmentedControl Size="ControlSize.Small"
+                                                  Options="@_studioTabs"
+                                                  Value="@tab"
+                                                  ValueChanged="@(v => { _tab.Value = v; _rev.Value++; })" />
 
-                        <div class="oc-row-tight shrink-0">
-                            @if (busy)
-                            {
-                                <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => _cts?.Cancel())">
-                                    <Icon Document="@ArcIcons.X" Size="12px" />
-                                    <text>取消</text>
-                                </Button>
-                            }
-                            @if (!string.IsNullOrWhiteSpace(_status.Value) && tab != "transcript")
-                            {
-                                <text class="oc-caption oc-truncate max-w-64">@_status.Value</text>
-                            }
-                        </div>
-                    </div>
+                                <div class="oc-row-tight shrink-0">
+                                    @if (hasMedia)
+                                    {
+                                        <Button Variant="@(_showSubtitles.Value ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => { _showSubtitles.Value = !_showSubtitles.Value; _rev.Value++; })">
+                                            <text>字幕</text>
+                                        </Button>
+                                        <Button Variant="@(_followPlayback.Value ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => { _followPlayback.Value = !_followPlayback.Value; _rev.Value++; })">
+                                            <text>跟随</text>
+                                        </Button>
+                                        @if (hasVideo)
+                                        {
+                                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => { _showVideo.Value = !_showVideo.Value; _rev.Value++; })">
+                                                <Icon Document="@(_showVideo.Value ? ArcIcons.EyeOff : ArcIcons.Eye)" Size="12px" />
+                                                <text>@(_showVideo.Value ? "隐画" : "显画")</text>
+                                            </Button>
+                                        }
+                                    }
+                                    @if (_hasSidecarSrt.Value && segs.Count > 0)
+                                    {
+                                        <Badge Variant="BadgeVariant.Outline">.srt</Badge>
+                                    }
+                                    @if (busy)
+                                    {
+                                        <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => _cts?.Cancel())">
+                                            <Icon Document="@ArcIcons.X" Size="12px" />
+                                            <text>取消</text>
+                                        </Button>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(_status.Value) && tab != "transcript")
+                                    {
+                                        <text class="oc-caption oc-truncate max-w-44">@_status.Value</text>
+                                    }
+                                </div>
+                            </div>
 
                     @if (tab == "transcript")
                     {
@@ -350,21 +388,49 @@
                                     }
                                     else
                                     {
-                                        <div class="oc-scroll p-4">
-                                            @if (hasSummary)
+                                        List<TimestampJump> summaryJumps = hasSummary
+                                            ? ExtractTimestampJumps(detail.SummaryMarkdown, durSec)
+                                            : [];
+                                        <div class="flex flex-col flex-1 min-h-0">
+                                            @if (summaryJumps.Count > 0)
                                             {
-                                                <Markdown Text="@detail.SummaryMarkdown" />
-                                            }
-                                            else
-                                            {
-                                                <div class="oc-empty">
-                                                    <div class="oc-icon-box">
-                                                        <Icon Document="@ArcIcons.Sparkles" Size="20px" />
+                                                <div class="oc-ts-chip-bar">
+                                                    <div class="oc-row-wrap gap-1.5">
+                                                        <text class="oc-caption oc-nowrap">跳至：</text>
+                                                        @foreach (TimestampJump jmp in summaryJumps)
+                                                        {
+                                                            double targetSec = jmp.Seconds;
+                                                            <div @key="jmp.Key"
+                                                                 class="oc-ts-chip"
+                                                                 role="button"
+                                                                 @onclick="@(_ => JumpToTimestamp(targetSec))">
+                                                                <Icon Document="@ArcIcons.Play" Size="10px" />
+                                                                <text class="oc-mono">@jmp.Label</text>
+                                                                @if (!string.IsNullOrWhiteSpace(jmp.Snippet))
+                                                                {
+                                                                    <text>@jmp.Snippet</text>
+                                                                }
+                                                            </div>
+                                                        }
                                                     </div>
-                                                    <text class="oc-h2">尚未生成会议纪要</text>
-                                                    <text class="oc-caption">点击左上角「生成纪要」，或在右侧与 AI 就本场会议多轮对话。仅发送纯文字逐字稿，绝不上传音视频。</text>
                                                 </div>
                                             }
+                                            <div class="oc-scroll p-4">
+                                                @if (hasSummary)
+                                                {
+                                                    <Markdown Text="@detail.SummaryMarkdown" />
+                                                }
+                                                else
+                                                {
+                                                    <div class="oc-empty">
+                                                        <div class="oc-icon-box">
+                                                            <Icon Document="@ArcIcons.Sparkles" Size="20px" />
+                                                        </div>
+                                                        <text class="oc-h2">尚未生成会议纪要</text>
+                                                        <text class="oc-caption">点击左上角「生成纪要」，每条结论会自动带 [mm:ss] 时间点，点击即可回跳对应画面。</text>
+                                                    </div>
+                                                }
+                                            </div>
                                         </div>
                                     }
                                 </div>
@@ -399,6 +465,31 @@
                                                 MessageFormat="ChatMessageFormat.Markdown"
                                                 Class="flex-1 min-h-0"
                                                 OnSendRequested="@(e => HandleChatSend(detail, e))" />
+                                    @{
+                                        string latestAiReply = _chatMessages.Value.LastOrDefault(m => m.AuthorId == "ai" && m.Status == ChatMessageStatus.Sent)?.Text ?? "";
+                                        List<TimestampJump> chatJumps = !string.IsNullOrWhiteSpace(latestAiReply)
+                                            ? ExtractTimestampJumps(latestAiReply, durSec)
+                                            : [];
+                                    }
+                                    @if (chatJumps.Count > 0)
+                                    {
+                                        <div class="oc-ts-chip-bar border-t border-border-subtle border-b-0">
+                                            <div class="oc-row-wrap gap-1.5">
+                                                <text class="oc-caption">回答引用时间点：</text>
+                                                @foreach (TimestampJump jmp in chatJumps)
+                                                {
+                                                    double targetSec = jmp.Seconds;
+                                                    <div @key="@("chat-" + jmp.Key)"
+                                                         class="oc-ts-chip"
+                                                         role="button"
+                                                         @onclick="@(_ => JumpToTimestamp(targetSec))">
+                                                        <Icon Document="@ArcIcons.Play" Size="10px" />
+                                                        <text class="oc-mono">@jmp.Label</text>
+                                                    </div>
+                                                }
+                                            </div>
+                                        </div>
+                                    }
                                 </div>
                             </SplitPanels>
                         }
@@ -592,6 +683,8 @@
                             </div>
                         }
                     </div>
+                        </div>
+                    </LibraryPlayerSplit>
                 }
         </div>
     </SplitPanels>
@@ -617,6 +710,9 @@
     private readonly State<string> _speedValue = new("1.0");
     private readonly State<double> _volume = new(100);
     private readonly State<bool> _followPlayback = new(true);
+    private readonly State<bool> _showSubtitles = new(true);
+    private readonly State<double> _playerSplitRatio = new(0.40);
+    private readonly State<bool> _hasSidecarSrt = new(false);
     private readonly State<bool> _showVideo = new(true);
     private readonly State<bool> _modalOpen = new(false);
     private readonly State<float[]> _waveformPeaks = new([]);
@@ -709,6 +805,7 @@
         _ = Task.Run(async () =>
         {
             MeetingDetail loadedDetail = State.Store.LoadDetail(meta);
+            bool hasSrt = MeetingStore.EnsureSidecarSrt(meta, loadedDetail.Segments);
             bool hasSnap = State.Store.LoadCorrectionSnapshot(meta) is not null;
             string mediaPath = meta.MediaPath;
             bool hasFile = !string.IsNullOrWhiteSpace(mediaPath) && File.Exists(mediaPath);
@@ -725,7 +822,8 @@
                 {
                     _status.Value = "";
                     _editingSegId.Value = "";
-                    _activeSegId.Value = "";
+                    _activeSegId.Value = ResolveActiveSegment(loadedDetail, 0)?.Id ?? "";
+                    _hasSidecarSrt.Value = hasSrt;
                     _isPlaying.Value = false;
                     _positionSec.Value = 0;
                     _durationSec.Value = meta.DurationSeconds;
@@ -874,26 +972,21 @@
         }
 
         long now = Environment.TickCount64;
-        if (now - _lastPosTickMs < 180) return;
+        if (now - _lastPosTickMs < 140) return;
         _lastPosTickMs = now;
 
-        string activeSeg = "";
-        if (_detail is { Segments.Count: > 0 } d)
-        {
-            long posMs = (long)(sec * 1000);
-            foreach (SimpleSegment s in d.Segments)
-            {
-                long end = s.EndMs > s.StartMs ? s.EndMs : s.StartMs + 2500;
-                if (posMs >= s.StartMs && posMs <= end) { activeSeg = s.Id; break; }
-            }
-        }
+        SimpleSegment? activeSeg = ResolveActiveSegment(_detail, sec);
+        string activeSegId = activeSeg?.Id ?? "";
 
         UiDispatcher.Post(() =>
         {
             _positionSec.Value = sec;
             if (e.Duration.TotalSeconds > 0.1) _durationSec.Value = e.Duration.TotalSeconds;
-            if (!string.IsNullOrEmpty(activeSeg) && _activeSegId.Peek() != activeSeg)
-                _activeSegId.Value = activeSeg;
+            if (_activeSegId.Peek() != activeSegId)
+            {
+                _activeSegId.Value = activeSegId;
+                _rev.Value++;
+            }
         });
     }
 
@@ -919,16 +1012,131 @@
         double clamped = Math.Max(0, seconds);
         try { _media.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
         _positionSec.Value = clamped;
+        SimpleSegment? seg = ResolveActiveSegment(_detail, clamped);
+        _activeSegId.Value = seg?.Id ?? "";
+        _rev.Value++;
     }
 
     private void SeekRelative(double deltaSeconds)
         => SeekToSeconds(Math.Max(0, _media.Position.TotalSeconds + deltaSeconds));
 
     private void SeekToSegment(SimpleSegment seg)
+        => JumpToTimestamp(seg.StartMs / 1000.0, preferSegId: seg.Id, startPlayback: true);
+
+    private void JumpToTimestamp(double seconds, string? preferSegId = null, bool startPlayback = true)
     {
-        SeekToSeconds(seg.StartMs / 1000.0);
-        _activeSegId.Value = seg.Id;
-        if (!_isPlaying.Value) TogglePlayPause();
+        double clamped = Math.Max(0, seconds);
+        try { _media.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
+        _positionSec.Value = clamped;
+        SimpleSegment? seg = null;
+        if (!string.IsNullOrEmpty(preferSegId) && _detail is not null)
+            seg = _detail.Segments.FirstOrDefault(s => s.Id == preferSegId);
+        seg ??= ResolveActiveSegment(_detail, clamped);
+        if (seg is null && _detail is { Segments.Count: > 0 } d)
+        {
+            long targetMs = (long)(clamped * 1000);
+            seg = d.Segments.OrderBy(s => Math.Abs(s.StartMs - targetMs)).FirstOrDefault();
+        }
+        _activeSegId.Value = seg?.Id ?? "";
+        _followPlayback.Value = true;
+        if (startPlayback && _hasMedia.Value && !_isPlaying.Value)
+        {
+            try { _media.Play(); } catch { }
+        }
+        _rev.Value++;
+    }
+
+    private static SimpleSegment? ResolveActiveSegment(MeetingDetail? detail, double posSec)
+    {
+        if (detail is not { Segments.Count: > 0 } d) return null;
+        long posMs = (long)(Math.Max(0, posSec) * 1000);
+        SimpleSegment? near = null;
+        for (int i = 0; i < d.Segments.Count; i++)
+        {
+            SimpleSegment s = d.Segments[i];
+            long end = s.EndMs > s.StartMs ? s.EndMs : s.StartMs + 2500;
+            if (posMs >= s.StartMs && posMs <= end)
+                return s;
+            if (posMs >= s.StartMs && posMs <= end + 450)
+                near = s;
+        }
+        if (near is not null) return near;
+        if (posMs <= 600 && d.Segments[0].StartMs <= 1200)
+            return d.Segments[0];
+        return null;
+    }
+
+    private sealed record TimestampJump(string Key, double Seconds, string Label, string Snippet);
+
+    private static readonly System.Text.RegularExpressions.Regex _bracketTsRegex =
+        new(@"\[(?<ts>\d{1,2}:\d{2}(?::\d{2})?)\]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex _bareTsRegex =
+        new(@"(?<!\d)(?<ts>\d{1,2}:\d{2}(?::\d{2})?)(?!\d)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static List<TimestampJump> ExtractTimestampJumps(string markdown, double maxDurationSeconds)
+    {
+        var results = new List<TimestampJump>();
+        if (string.IsNullOrWhiteSpace(markdown)) return results;
+
+        var matches = _bracketTsRegex.Matches(markdown);
+        bool usedBareFallback = false;
+        if (matches.Count == 0)
+        {
+            matches = _bareTsRegex.Matches(markdown);
+            usedBareFallback = true;
+        }
+
+        var seenSecs = new HashSet<int>();
+        foreach (System.Text.RegularExpressions.Match m in matches)
+        {
+            string raw = m.Groups["ts"].Value;
+            if (!TryParseTimestampSeconds(raw, out double sec)) continue;
+            if (usedBareFallback && maxDurationSeconds > 0 && sec > maxDurationSeconds + 2) continue;
+
+            int bucket = (int)Math.Round(sec);
+            if (!seenSecs.Add(bucket)) continue;
+
+            // Extract short context snippet from the containing line
+            int lineStart = markdown.LastIndexOf('\n', Math.Max(0, m.Index - 1));
+            lineStart = lineStart < 0 ? 0 : lineStart + 1;
+            int lineEnd = markdown.IndexOf('\n', m.Index);
+            lineEnd = lineEnd < 0 ? markdown.Length : lineEnd;
+            string line = markdown[lineStart..lineEnd];
+            string cleaned = _bracketTsRegex.Replace(line, " ")
+                .Replace("#", "").Replace("*", "").Replace("`", "").Replace(">", "").Trim();
+            cleaned = cleaned.TrimStart('-', '•', '·', ' ', '：', ':');
+            if (usedBareFallback) cleaned = cleaned.Replace(raw, "").Trim();
+            if (cleaned.Length > 8) cleaned = cleaned[..8] + "…";
+
+            results.Add(new TimestampJump($"{bucket}:{raw}", sec, SimpleSegment.FormatTime((long)(sec * 1000)), cleaned));
+            if (results.Count >= 24) break;
+        }
+        return results;
+    }
+
+    private static bool TryParseTimestampSeconds(string raw, out double seconds)
+    {
+        seconds = 0;
+        string[] parts = raw.Split(':');
+        if (parts.Length == 2
+            && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int m)
+            && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int s)
+            && s is >= 0 and < 60)
+        {
+            seconds = m * 60 + s;
+            return true;
+        }
+        if (parts.Length == 3
+            && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int h)
+            && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int m2)
+            && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int s2)
+            && m2 is >= 0 and < 60 && s2 is >= 0 and < 60)
+        {
+            seconds = h * 3600 + m2 * 60 + s2;
+            return true;
+        }
+        return false;
     }
 
     private void SetLoopPointA()
@@ -1003,6 +1211,7 @@
     {
         seg.Deleted = !keep;
         State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
         _rev.Value++;
     }
 
@@ -1017,6 +1226,7 @@
     {
         seg.Text = _segTextDraft.Value.Trim();
         State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
         _editingSegId.Value = "";
         _rev.Value++;
     }
@@ -1218,8 +1428,8 @@
             string transcript = BuildSpeakerTranscriptText(detail.Segments);
             if (transcript.Length > 90_000) transcript = transcript[..90_000];
             string sysPrompt = string.IsNullOrWhiteSpace(State.Settings.AiTemplate)
-                ? "你是专业会议纪要助手。请根据会议逐字稿输出结构化 Markdown 会议纪要：包含【会议概要】、【核心议题与结论】、【行动项与负责人】、【风险与待跟进】。"
-                : $"你是专业会议纪要助手，请严格按以下模板生成 Markdown 纪要：\n{State.Settings.AiTemplate}";
+                ? "你是专业会议纪要助手。请根据会议逐字稿输出结构化 Markdown 会议纪要：包含【会议概要】、【核心议题与结论】、【行动项与负责人】、【风险与待跟进】。每条核心议题、关键结论和行动项务必附上对应逐字稿的时间戳（格式严格为 [mm:ss] 或 [hh:mm:ss]，例如 [02:15]），便于点击跳转回看视频原声。"
+                : $"你是专业会议纪要助手，请严格按以下模板生成 Markdown 纪要（并在每条要点尽量保留 [mm:ss] 逐字稿时间戳）：\n{State.Settings.AiTemplate}";
 
             var client = new AiStreamClient();
             AiProtocol proto = prof.Protocol.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)

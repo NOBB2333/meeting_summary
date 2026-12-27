@@ -92,6 +92,8 @@
   width: 50px; flex-shrink: 0; padding-top: 2px; cursor: pointer;
 }
 .oc-tx-text { font-size: 13.5px; line-height: 1.55; color: var(--arc-foreground); white-space: normal; word-break: break-word; }
+.oc-tx-text-seek { cursor: pointer; }
+.oc-tx-text-seek:hover { color: var(--arc-accent); }
 .oc-tx-text-interim { font-size: 13.5px; line-height: 1.55; color: var(--arc-text-muted); white-space: normal; word-break: break-word; }
 .oc-tx-draft-diff {
   font-size: 11.5px; line-height: 1.45; color: var(--arc-text-muted);

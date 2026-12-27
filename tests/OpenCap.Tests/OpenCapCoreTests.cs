@@ -54,6 +54,37 @@ public sealed class OpenCapCoreTests : IDisposable
     }
 
     [Fact]
+    public void MeetingStore_AutoWrites_Sidecar_Srt_Excluding_Deleted_Segments()
+    {
+        var store = new MeetingStore(Path.Combine(_tempDir, "library_srt"));
+        string tempMedia = Path.Combine(_tempDir, "clip.mp4");
+        File.WriteAllBytes(tempMedia, [0, 1, 2, 3]);
+        MeetingMeta meta = store.CreateMeeting("字幕测试", sourceMediaPath: tempMedia, copyMedia: true, durationSeconds: 12);
+
+        store.SaveTranscript(meta,
+        [
+            new() { StartMs = 500, EndMs = 2800, Speaker = "张三", Text = "大家好，欢迎参加评审。" },
+            new() { StartMs = 3000, EndMs = 4500, Speaker = "李四", Text = "这句已剪除。", Deleted = true },
+            new() { StartMs = 5000, EndMs = 7400, Speaker = "", Text = "我们先看结论。" }
+        ]);
+
+        string expectedSrt = Path.Combine(meta.FolderPath, "recording.srt");
+        Assert.Equal(expectedSrt, MeetingStore.GetSidecarSrtPath(meta));
+        Assert.True(File.Exists(expectedSrt));
+        string srt = File.ReadAllText(expectedSrt);
+        Assert.Contains("00:00:00,500 --> 00:00:02,800", srt);
+        Assert.Contains("张三: 大家好，欢迎参加评审。", srt);
+        Assert.DoesNotContain("这句已剪除", srt);
+        Assert.Contains("00:00:05,000 --> 00:00:07,400", srt);
+        Assert.Contains("我们先看结论。", srt);
+
+        // Meeting without media file falls back to transcript.srt
+        MeetingMeta audioLess = store.CreateMeeting("纯文本测试");
+        store.SaveTranscript(audioLess, [new() { StartMs = 0, EndMs = 1500, Text = "纯文字句段" }]);
+        Assert.True(File.Exists(Path.Combine(audioLess.FolderPath, "transcript.srt")));
+    }
+
+    [Fact]
     public void MeetingSearchIndex_Finds_Chinese_Substrings()
     {
         var store = new MeetingStore(Path.Combine(_tempDir, "lib_search"));
