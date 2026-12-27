@@ -1,12 +1,20 @@
-using OpenCap.Core.Recording;
 using System.Collections.Concurrent;
+using OpenCap.Core.Recording;
+using OpenCap.Core.Simple;
 using OpenCap.Media;
 using SherpaOnnx;
 
 namespace OpenCap.Speech;
 
-public sealed record LiveSentenceOptions(InstalledOfflineModel Model, string Language = "auto",
-    bool PunctuationRequested = false, InstalledPunctuationModel? PunctuationModel = null);
+public sealed record LiveSentenceOptions(
+    InstalledOfflineModel Model,
+    string Language = "auto",
+    bool PunctuationRequested = false,
+    InstalledPunctuationModel? PunctuationModel = null,
+    string Hotwords = "",
+    VadProfile VadProfile = VadProfile.MeetingRobust,
+    bool PreferTenVad = true,
+    IReadOnlyList<(string Wrong, string Correct)>? Glossary = null);
 
 /// <summary>
 /// A bounded live 16 kHz VAD plus offline recognizer. It emits only actual VAD segments,
@@ -14,7 +22,6 @@ public sealed record LiveSentenceOptions(InstalledOfflineModel Model, string Lan
 /// </summary>
 public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
 {
-    private const int VadWindow = 512;
     private readonly object _producer = new();
     private readonly BoundedPlanarAudioQueue _queue = new();
     private readonly float[] _left = new float[BoundedPlanarAudioQueue.MaximumFramesPerBlock];
@@ -27,19 +34,22 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
     private readonly OfflineModelIdentity _identity;
     private readonly LiveSentenceOptions _options;
     private readonly OfflineRecognizer _recognizer;
+    private readonly VadSelection _vadSelection;
     private readonly VoiceActivityDetector _vad;
     private readonly VerifiedOfflinePunctuationSession? _punctuation;
+    private readonly GlossaryPostProcessor _glossary;
     private readonly IProgress<LiveTranscriptionUpdate>? _progress;
     private long _end = -1;
     private Exception? _recordingError;
     private int _completed, _cancelled, _workerFinished;
 
     private LiveSentenceTranscriber(string directory, OfflineModelKind kind, OfflineModelIdentity identity,
-        LiveSentenceOptions options, OfflineRecognizer recognizer, VoiceActivityDetector vad,
+        LiveSentenceOptions options, OfflineRecognizer recognizer, VadSelection vadSelection, VoiceActivityDetector vad,
         VerifiedOfflinePunctuationSession? punctuation, IProgress<LiveTranscriptionUpdate>? progress)
     {
-        (_modelDirectory, _kind, _identity, _options, _recognizer, _vad, _punctuation, _progress)
-            = (directory, kind, identity, options, recognizer, vad, punctuation, progress);
+        (_modelDirectory, _kind, _identity, _options, _recognizer, _vadSelection, _vad, _punctuation, _progress)
+            = (directory, kind, identity, options, recognizer, vadSelection, vad, punctuation, progress);
+        _glossary = new GlossaryPostProcessor(options.Glossary);
         try { _ = Task.Factory.StartNew(Consume, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default); }
         catch { _queue.Dispose(); _cancellation.Dispose(); throw; }
     }
@@ -53,7 +63,7 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
         OfflineModelRuntime.HasNativePunctuation(_kind) ? "model_native" : _punctuation is not null ? "ct_transformer"
             : _options.PunctuationRequested ? "unavailable" : "disabled",
         _punctuation is null ? null : OfflinePunctuation.ModelHash, _identity.TokensSha256,
-        OfflineModelValidation.VadSha256, false);
+        _vadSelection.VadSha256, false);
 
     public static Task<LiveSentenceTranscriber> CreateAsync(LiveSentenceOptions options,
         IProgress<LiveTranscriptionUpdate>? progress = null, CancellationToken cancellationToken = default)
@@ -71,19 +81,10 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
             try
             {
                 OfflineRecognizerConfig config = OfflineModelRuntime.CreateConfig(directory, kind, options.Language,
-                    OfflineModelRuntime.ResolveThreads(kind, null, strictSingleThread: false));
-                var vadConfig = new VadModelConfig();
-                vadConfig.SileroVad.Model = Path.Combine(directory, "silero_vad.onnx");
-                vadConfig.SileroVad.Threshold = 0.5f;
-                vadConfig.SileroVad.MinSilenceDuration = 0.5f;
-                vadConfig.SileroVad.MinSpeechDuration = 0.25f;
-                vadConfig.SileroVad.MaxSpeechDuration = 15f;
-                vadConfig.SileroVad.WindowSize = VadWindow;
-                vadConfig.SampleRate = 16_000;
-                vadConfig.NumThreads = 1;
-                vadConfig.Provider = "cpu";
+                    OfflineModelRuntime.ResolveThreads(kind, null, strictSingleThread: false), options.Hotwords);
+                VadSelection vadSelection = VadModelFactory.Create(directory, options.VadProfile, options.PreferTenVad, cancellationToken: cancellationToken);
                 recognizer = new OfflineRecognizer(config);
-                vad = new VoiceActivityDetector(vadConfig, 30);
+                vad = VadModelFactory.CreateDetector(vadSelection, 30);
                 if (!OfflineModelRuntime.HasNativePunctuation(kind) && options.PunctuationRequested && options.PunctuationModel is not null)
                 {
                     try { punctuation = new VerifiedOfflinePunctuationSession(options.PunctuationModel.Directory, cancellationToken); }
@@ -93,7 +94,7 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
                 if (OfflineModelValidation.Verify(directory, includeVad: true, cancellationToken) != kind)
                     throw new IOException("逐句模型在加载期间发生变化。");
                 cancellationToken.ThrowIfCancellationRequested();
-                var session = new LiveSentenceTranscriber(directory, kind, identity, options, recognizer, vad, punctuation, progress);
+                var session = new LiveSentenceTranscriber(directory, kind, identity, options, recognizer, vadSelection, vad, punctuation, progress);
                 recognizer = null; vad = null; punctuation = null;
                 return session;
             }
@@ -150,9 +151,11 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
     {
         var segments = new List<LiveTranscriptionUpdate>();
         var gaps = new List<AudioGapRange>();
+        int vadWindow = _vadSelection.WindowSize;
         float[] input = new float[BoundedPlanarAudioQueue.MaximumFramesPerBlock * 2];
         float[] converted = new float[BoundedPlanarAudioQueue.MaximumFramesPerBlock + 512];
-        float[] window = new float[VadWindow];
+        float[] window = new float[vadWindow];
+        var history = new SpeechHistoryRing();
         StreamingPcmResampler? converter = null;
         long expected = 0, origin = 0, fed = 0, missing = 0, gapCount = 0, nextId = 1;
         int pending = 0;
@@ -172,29 +175,38 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
                 int real = (int)Math.Min(speech.Samples.Length, Math.Max(0, fed - speech.Start));
                 if (real > 0)
                 {
-                    float[] samples = real == speech.Samples.Length ? speech.Samples : speech.Samples[..real];
-                    try
+                    float[] samples = history.ExtractPaddedSegment(
+                        speech.Start,
+                        speech.Samples.AsSpan(0, real),
+                        out long paddedStart,
+                        out long paddedEnd);
+                    if (samples.Length > 0)
                     {
-                        using var stream = _recognizer.CreateStream();
-                        stream.AcceptWaveform(16_000, samples);
-                        _recognizer.Decode(stream);
-                        if (Volatile.Read(ref _cancelled) != 0) throw new OperationCanceledException();
-                        string text = stream.Result.Text.Trim();
-                        if (text.Length > 20_000) throw new InvalidDataException("逐句识别结果过长。");
-                        if (text.Length > 0)
+                        try
                         {
-                            if (_punctuation is not null) text = _punctuation.Restore(text, _cancellation.Token);
-                            long start = Math.Min(expected, checked(origin + (long)speech.Start * 3));
-                            long end = Math.Min(expected, checked(origin + ((long)speech.Start + real) * 3));
-                            if (end <= start) throw new InvalidDataException("逐句识别的时间范围无法确认。");
-                            var update = new LiveTranscriptionUpdate(nextId++, 1, start, end, text, confirmed,
-                                confirmed ? "逐句识别定稿，模型待最终核验" : "输入中断，句段未完整确认");
-                            segments.Add(update);
-                            _recoverySegments[update.Id] = update;
-                            _progress?.Report(update);
+                            using var stream = _recognizer.CreateStream();
+                            stream.AcceptWaveform(16_000, samples);
+                            _recognizer.Decode(stream);
+                            if (Volatile.Read(ref _cancelled) != 0) throw new OperationCanceledException();
+                            string text = stream.Result.Text.Trim();
+                            if (text.Length > 20_000) throw new InvalidDataException("逐句识别结果过长。");
+                            if (text.Length > 0)
+                            {
+                                if (_punctuation is not null) text = _punctuation.Restore(text, _cancellation.Token);
+                                text = _glossary.Process(text);
+                                long start = Math.Min(expected, checked(origin + paddedStart * 3));
+                                long end = Math.Min(expected, checked(origin + paddedEnd * 3));
+                                if (end <= start) end = Math.Min(expected, start + 1);
+                                if (end <= start) throw new InvalidDataException("逐句识别的时间范围无法确认。");
+                                var update = new LiveTranscriptionUpdate(nextId++, 1, start, end, text, confirmed,
+                                    confirmed ? "逐句识别定稿，模型待最终核验" : "输入中断，句段未完整确认");
+                                segments.Add(update);
+                                _recoverySegments[update.Id] = update;
+                                _progress?.Report(update);
+                            }
                         }
+                        finally { Array.Clear(samples); }
                     }
-                    finally { Array.Clear(samples); }
                 }
                 _vad.Pop();
             }
@@ -205,10 +217,12 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
             int offset = 0;
             while (offset < samples.Length)
             {
-                int count = Math.Min(VadWindow - pending, samples.Length - offset);
-                samples.Slice(offset, count).CopyTo(window.AsSpan(pending));
+                int count = Math.Min(vadWindow - pending, samples.Length - offset);
+                ReadOnlySpan<float> slice = samples.Slice(offset, count);
+                history.Push(slice);
+                slice.CopyTo(window.AsSpan(pending));
                 pending += count; offset += count; fed = checked(fed + count);
-                if (pending == VadWindow)
+                if (pending == vadWindow)
                 {
                     _vad.AcceptWaveform(window);
                     pending = 0;
@@ -224,11 +238,12 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
             while ((count = converter.Flush(converted)) > 0) Feed(converted.AsSpan(0, count), complete);
             if (pending > 0)
             {
-                Array.Clear(window, pending, VadWindow - pending);
+                Array.Clear(window, pending, vadWindow - pending);
                 _vad.AcceptWaveform(window); pending = 0;
                 Drain(complete);
             }
             _vad.Flush(); Drain(complete); _vad.Reset();
+            history.Reset();
             converter.Dispose(); converter = null; fed = 0;
             Array.Clear(window);
         }
@@ -303,10 +318,11 @@ public sealed class LiveSentenceTranscriber : ILiveTranscriptionSession
                 _cancellation.Dispose();
                 Array.Clear(_left); Array.Clear(_right);
             }
+            history.Clear();
             Array.Clear(input); Array.Clear(converted); Array.Clear(window);
             var run = new RecordedLiveSentenceRun(_options.Language, OfflineModelRuntime.SupportsLanguageHint(_kind) ? _options.Language : "model_default",
                 _options.PunctuationRequested, punctuationEffective, _punctuation is null ? null : OfflinePunctuation.ModelHash,
-                _identity.TokensSha256, OfflineModelValidation.VadSha256, filesVerified);
+                _identity.TokensSha256, _vadSelection.VadSha256, filesVerified);
             _completion.TrySetResult(new LiveTranscriptionResult(_identity.ModelId, _identity.Sha256, segments.ToArray(), gaps.ToArray(),
                 gapCount, missing, dropped, expected, Volatile.Read(ref _cancelled) != 0, error,
                 RequestedMode: "sentence", EffectiveMode: "sentence", SentenceRun: run));

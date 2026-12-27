@@ -39,7 +39,7 @@ public static class OnlineFileTranscriber
         HotwordSelection hotwords = HotwordVocabulary.Read(identity, options.Hotwords, cancellationToken);
         if (options.ExpectedAcceptedHotwords is { } expected && !expected.SequenceEqual(hotwords.Accepted, StringComparer.Ordinal))
             throw new InvalidDataException("当前模型接受的热词与原识别记录不一致。 ");
-        using var native = new NativeOnlineRecognizer(identity, hotwords);
+        using var native = new ManagedOnlineRecognizer(identity, hotwords, rule3MinUtteranceLength: float.MaxValue, numThreads: 1);
         using VerifiedOfflinePunctuationSession? punctuation = options.PunctuationRequested
             ? new VerifiedOfflinePunctuationSession(options.PunctuationModelDirectory
                 ?? throw new InvalidDataException("Zipformer 自动标点需要先安装并选择中英标点模型。"), cancellationToken)
@@ -84,7 +84,7 @@ internal interface IOnlineFileRecognizer
     void NewStream();
 }
 
-internal sealed class OnlineFileNativeAdapter(NativeOnlineRecognizer recognizer) : IOnlineFileRecognizer
+internal sealed class OnlineFileNativeAdapter(ManagedOnlineRecognizer recognizer) : IOnlineFileRecognizer
 {
     public bool IsEndpoint => recognizer.IsEndpoint;
     public string Text => recognizer.Text;

@@ -1,8 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <IsTestingPlatformApplication>false</IsTestingPlatformApplication>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <!-- Ensure xunit.v3 apphost inherits the active SDK's NetCoreRoot even if shell DOTNET_ROOT points to an older SDK -->
+  <PropertyGroup Condition="'$(NetCoreRoot)' != '' and '$(VSTestCLIRunSettings)' == ''">
+    <_OpenCapNetCoreRoot>$([System.IO.Path]::TrimEndingDirectorySeparator('$(NetCoreRoot)'))</_OpenCapNetCoreRoot>
+    <VSTestCLIRunSettings>RunConfiguration.EnvironmentVariables.DOTNET_ROOT=$(_OpenCapNetCoreRoot);RunConfiguration.EnvironmentVariables.DOTNET_ROOT_ARM64=$(_OpenCapNetCoreRoot);RunConfiguration.EnvironmentVariables.DOTNET_ROOT_X64=$(_OpenCapNetCoreRoot)</VSTestCLIRunSettings>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
@@ -12,5 +19,8 @@
   <ItemGroup>
     <ProjectReference Include="../../src/OpenCap.Core/OpenCap.Core.csproj" />
     <ProjectReference Include="../../src/OpenCap.Media/OpenCap.Media.csproj" />
+    <ProjectReference Include="../../src/OpenCap.Platform/OpenCap.Platform.csproj" />
+    <ProjectReference Include="../../src/OpenCap.Speech/OpenCap.Speech.csproj" />
+    <ProjectReference Include="../../src/OpenCap.AI/OpenCap.AI.csproj" />
   </ItemGroup>
 </Project>

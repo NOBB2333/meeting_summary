@@ -16,7 +16,8 @@ namespace OpenCap.Speech;
 public sealed record LiveReviewOptions(InstalledOfflineModel Model, string EvidencePath, string Language = "auto",
     bool PunctuationRequested = false, InstalledPunctuationModel? PunctuationModel = null,
     long EvidenceQuotaBytes = 2L * 1024 * 1024 * 1024, string? MediaDestination = null, string? SourceName = null,
-    string? StreamingModelId = null, string? StreamingModelSha256 = null, string RequestedRecognitionMode = "online");
+    string? StreamingModelId = null, string? StreamingModelSha256 = null, string RequestedRecognitionMode = "online",
+    SharedOfflineInferenceScheduler? SharedScheduler = null);
 
 public sealed record LiveTranscriptionOptions(LiveReviewOptions? Review = null, bool PunctuationRequested = false,
     InstalledPunctuationModel? PunctuationModel = null, string Hotwords = "");
@@ -46,16 +47,18 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
     private FileStream _evidence;
     private readonly FileStream _journal;
     private readonly string _journalPath;
-    private readonly OfflineReviewModel _model;
+    private readonly OfflineReviewModel? _model;
+    private readonly SharedOfflineInferenceScheduler? _sharedScheduler;
     private readonly Task<LiveReviewFinalization> _completion;
     private readonly long _quota;
     private string _currentPath;
     private int _closed;
 
-    private LiveSentenceReviewWorker(OfflineReviewModel model, FileStream evidence, FileStream journal,
-        string evidencePath, LiveReviewOptions options)
+    private LiveSentenceReviewWorker(OfflineReviewModel? model, SharedOfflineInferenceScheduler? sharedScheduler,
+        FileStream evidence, FileStream journal, string evidencePath, LiveReviewOptions options)
     {
         _model = model;
+        _sharedScheduler = sharedScheduler;
         _evidence = evidence;
         _journal = journal;
         _journalPath = evidencePath + ".journal.jsonl";
@@ -75,12 +78,12 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                 json.WriteString("requested_mode", options.RequestedRecognitionMode);
                 json.WriteString("requested_language", options.Language);
                 json.WriteBoolean("punctuation_requested", options.PunctuationRequested);
-                json.WriteString("review_punctuation_effective", model.PunctuationEffective);
-                json.WriteString("streaming_punctuation_effective", model.StreamingPunctuationEffective);
-                json.WriteString("punctuation_model_sha256", model.PunctuationModelSha256);
-                json.WriteString("model_id", model.Identity.ModelId);
-                json.WriteString("model_sha256", model.Identity.Sha256);
-                json.WriteString("tokens_sha256", model.Identity.TokensSha256);
+                json.WriteString("review_punctuation_effective", PunctuationEffective);
+                json.WriteString("streaming_punctuation_effective", StreamingPunctuationEffective);
+                json.WriteString("punctuation_model_sha256", PunctuationModelSha256);
+                json.WriteString("model_id", Identity.ModelId);
+                json.WriteString("model_sha256", Identity.Sha256);
+                json.WriteString("tokens_sha256", Identity.TokensSha256);
                 json.WriteNumber("pcm_sample_rate", 16_000);
                 json.WriteNumber("quota_bytes", _quota);
             });
@@ -90,11 +93,13 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
     }
 
     public string EvidencePath { get; }
-    public OfflineModelIdentity Identity => _model.Identity;
-    public string PunctuationEffective => _model.PunctuationEffective;
-    public string? PunctuationModelSha256 => _model.PunctuationModelSha256;
-    public string StreamingPunctuationEffective => _model.StreamingPunctuationEffective;
-    public string PunctuateOnline(string text) => _model.PunctuateOnline(text, _cancellation.Token);
+    public OfflineModelIdentity Identity => _sharedScheduler?.Identity ?? _model!.Identity;
+    public string PunctuationEffective => _sharedScheduler?.PunctuationEffective ?? _model!.PunctuationEffective;
+    public string? PunctuationModelSha256 => _sharedScheduler?.PunctuationModelSha256 ?? _model!.PunctuationModelSha256;
+    public string StreamingPunctuationEffective => _sharedScheduler?.StreamingPunctuationEffective ?? _model!.StreamingPunctuationEffective;
+    public string PunctuateOnline(string text) => _sharedScheduler is not null
+        ? _sharedScheduler.PunctuateText(text, _cancellation.Token)
+        : _model!.PunctuateOnline(text, _cancellation.Token);
     public Task<LiveReviewFinalization> Completion => _completion;
 
     public static Task<LiveSentenceReviewWorker> CreateAsync(LiveReviewOptions options, CancellationToken token)
@@ -111,11 +116,12 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
             FileStream? journal = null;
             try
             {
-                model = new OfflineReviewModel(options, token);
+                if (options.SharedScheduler is null)
+                    model = new OfflineReviewModel(options, token);
                 token.ThrowIfCancellationRequested();
                 evidence = CreatePrivateFile(ChunkPath(path, 0));
                 journal = CreatePrivateFile(path + ".journal.jsonl");
-                var result = new LiveSentenceReviewWorker(model, evidence, journal, path, options);
+                var result = new LiveSentenceReviewWorker(model, options.SharedScheduler, evidence, journal, path, options);
                 model = null; evidence = null; journal = null;
                 return result;
             }
@@ -270,7 +276,18 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                     totalBytes = checked(totalBytes + size);
                     savedOffset = offset; savedHash = pcmHash; savedFile = Path.GetFileName(_currentPath);
                     JournalInput(job, savedFile, offset, pcmHash);
-                    string text = _model.Recognize(job.Samples, _cancellation.Token);
+                    string text;
+                    if (_sharedScheduler is not null)
+                    {
+                        float[] copy = job.Samples.ToArray();
+                        text = _sharedScheduler.RecognizeAsync(copy, _cancellation.Token).GetAwaiter().GetResult();
+                        if (string.IsNullOrWhiteSpace(text) || text.Length > 20_000)
+                            throw new InvalidDataException("复核未返回有效文字。");
+                    }
+                    else
+                    {
+                        text = _model!.Recognize(job.Samples, _cancellation.Token);
+                    }
                     _cancellation.Token.ThrowIfCancellationRequested();
                     JournalResult(job, text, null);
                     _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, text, null, offset, job.Samples.Length, pcmHash,
@@ -295,7 +312,7 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
             }
             CloseChunk();
             if (!_cancellation.IsCancellationRequested && failure is null)
-                _model.VerifyAfterUse(_cancellation.Token);
+                _model?.VerifyAfterUse(_cancellation.Token);
             AppendJournal(json =>
             {
                 json.WriteString("kind", "worker_finished");
@@ -330,7 +347,7 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
             }
             try { _journal.Dispose(); } catch (Exception error) { failure ??= error.Message; }
             expectedEvidence.Dispose();
-            try { _model.Dispose(); } catch (Exception error) { failure ??= error.Message; }
+            try { _model?.Dispose(); } catch (Exception error) { failure ??= error.Message; }
         }
         return new LiveReviewFinalization(failure is null && !_cancellation.IsCancellationRequested,
             files.ToArray(), failure ?? (_cancellation.IsCancellationRequested ? "复核已取消，候选结果未核验。" : null), journalEvidence);
@@ -401,13 +418,24 @@ internal sealed class OfflineReviewModel : IDisposable
         token.ThrowIfCancellationRequested();
         _weights.VerifyUnchanged(); _tokens?.VerifyUnchanged();
         using var stream = _recognizer.CreateStream();
-        stream.AcceptWaveform(16_000, samples);
+        if (_kind == OfflineModelKind.FireRedAsr2Ctc)
+        {
+            const int pad = 3_200; // 200 ms @ 16 kHz
+            float[] padded = new float[samples.Length + pad * 2];
+            samples.CopyTo(padded, pad);
+            stream.AcceptWaveform(16_000, padded);
+            Array.Clear(padded);
+        }
+        else
+        {
+            stream.AcceptWaveform(16_000, samples);
+        }
         _recognizer.Decode(stream);
         token.ThrowIfCancellationRequested();
-        string text = stream.Result.Text.Trim();
+        string text = SharedOfflineInferenceScheduler.StripControlTokens((stream.Result.Text ?? "").Trim());
         if (string.IsNullOrWhiteSpace(text) || text.Length > 20_000) throw new InvalidDataException("复核未返回有效文字。");
         if (_punctuation is not null && !OfflineModelRuntime.HasNativePunctuation(_kind))
-            lock (_punctuationGate) text = _punctuation.Restore(text, token);
+            lock (_punctuationGate) text = SharedOfflineInferenceScheduler.StripControlTokens(_punctuation.Restore(text, token));
         _weights.VerifyUnchanged(); _tokens?.VerifyUnchanged();
         return text;
     }

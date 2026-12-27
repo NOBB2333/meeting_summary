@@ -2,28 +2,49 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <AssemblyName>OpenCap</AssemblyName>
-    <ApplicationIcon>Assets\opencap.ico</ApplicationIcon>
+    <RootNamespace>OpenCap.App</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- Prevent Fluent AwAUI.Controls tag collisions so <Button>/<Select>/<Tabs>/<Switch> resolve to AwA.Arc -->
+    <AwAUIMarkupBuiltInNamespaces>none</AwAUIMarkupBuiltInNamespaces>
+    <DefineConstants Condition="'$(OpenCapTargetOS)' == 'Windows' or '$(OpenCapTargetOS)' == 'All'">$(DefineConstants);OPENCAP_WINDOWS</DefineConstants>
+    <DefineConstants Condition="'$(OpenCapTargetOS)' == 'macOS' or '$(OpenCapTargetOS)' == 'All'">$(DefineConstants);OPENCAP_MACOS</DefineConstants>
+    <ApplicationIcon Condition="'$(OpenCapTargetOS)' == 'Windows'">Assets/opencap.ico</ApplicationIcon>
   </PropertyGroup>
+
   <ItemGroup>
-    <EmbeddedResource Include="Assets\opencap.png" LogicalName="OpenCap.App.Assets.opencap.png" />
-    <EmbeddedResource Include="Assets\opencap-recording.png" LogicalName="OpenCap.App.Assets.opencap-recording.png" />
-    <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Tailwind v4 build-time entry stylesheet (auto-registered via [ModuleInitializer]) -->
+    <AwAUITailwindStylesheet Include="Styles/app.css" />
+    <!-- Modular OKLCH token, shell, component & workbench CSS (excluding Tailwind entry) -->
+    <AwAUIGlobalStylesheet Include="Styles/*.css" Exclude="Styles/app.css" />
   </ItemGroup>
+
   <ItemGroup>
-    <PackageReference Include="AwAUI.Desktop" />
-    <PackageReference Include="AwAUI.Desktop.Windows" />
-    <PackageReference Include="AwAUI.UI" />
+    <EmbeddedResource Include="Assets/opencap.png" LogicalName="OpenCap.App.Assets.opencap.png" />
+    <EmbeddedResource Include="Assets/opencap-recording.png" LogicalName="OpenCap.App.Assets.opencap-recording.png" />
+    <Content Include="Assets/**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AwAUI.Desktop.App" />
+    <PackageReference Include="AwAUI.Markup" />
+    <PackageReference Include="AwAUI.Tailwind" />
+    <PackageReference Include="AwAUI.Controls" />
     <PackageReference Include="AwAUI.Icons.Lucide" />
+    <PackageReference Include="AwAUI.Media" />
+    <PackageReference Include="AwAUI.Media.Desktop" />
     <PackageReference Include="AwAUI.Arc" />
     <PackageReference Include="AwAUI.Arc.Themes.Corners" />
     <PackageReference Include="AwAUI.Arc.Markdown" />
     <PackageReference Include="AwAUI.Arc.StreamMark" />
+    <PackageReference Include="AwAUI.Arc.Chat" />
+    <PackageReference Include="AwAUI.DevTools" Condition="'$(Configuration)' == 'Debug'" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
     <ProjectReference Include="../OpenCap.Media/OpenCap.Media.csproj" />
     <ProjectReference Include="../OpenCap.Platform/OpenCap.Platform.csproj" />
-    <ProjectReference Include="../OpenCap.Platform.Windows/OpenCap.Platform.Windows.csproj" />
     <ProjectReference Include="../OpenCap.Speech/OpenCap.Speech.csproj" />
     <ProjectReference Include="../OpenCap.AI/OpenCap.AI.csproj" />
   </ItemGroup>

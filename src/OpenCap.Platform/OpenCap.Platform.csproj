@@ -1,7 +1,46 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup>
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <_MacBridgeEnabled Condition="$([MSBuild]::IsOSPlatform('OSX')) and ('$(OpenCapTargetOS)' == '' or '$(OpenCapTargetOS)' == 'macOS' or '$(OpenCapTargetOS)' == 'All')">true</_MacBridgeEnabled>
+    <_MacBridgeArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">x86_64</_MacBridgeArch>
+    <_MacBridgeArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_MacBridgeArch>
+    <_MacBridgeArch Condition="'$(_MacBridgeArch)' == '' and '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'">x86_64</_MacBridgeArch>
+    <_MacBridgeArch Condition="'$(_MacBridgeArch)' == ''">arm64</_MacBridgeArch>
+    <_MacBridgeTarget>$(_MacBridgeArch)-apple-macos13.0</_MacBridgeTarget>
+    <_MacBridgeSource>$(MSBuildProjectDirectory)/MacOS/Native/OpenCapMacBridge.swift</_MacBridgeSource>
+    <_MacBridgeDylib>$(IntermediateOutputPath)libopencap_macos.dylib</_MacBridgeDylib>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
     <ProjectReference Include="../OpenCap.Media/OpenCap.Media.csproj" />
   </ItemGroup>
+
+  <!-- Compile only the target OS backend (zero cross-OS code bloat, NativeAOT trim-clean) -->
+  <ItemGroup>
+    <Compile Remove="Windows/**" Condition="'$(OpenCapTargetOS)' != 'Windows' and '$(OpenCapTargetOS)' != 'All'" />
+    <Compile Remove="MacOS/**" Condition="'$(OpenCapTargetOS)' != 'macOS' and '$(OpenCapTargetOS)' != 'All'" />
+    <None Include="MacOS/Native/OpenCapMacBridge.swift" />
+  </ItemGroup>
+
+  <Target Name="BuildMacNativeBridge"
+          Condition="'$(_MacBridgeEnabled)' == 'true'"
+          Inputs="$(_MacBridgeSource)"
+          Outputs="$(_MacBridgeDylib)">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="swiftc -emit-library -O -parse-as-library -target $(_MacBridgeTarget) -Xlinker -install_name -Xlinker @rpath/libopencap_macos.dylib -framework AppKit -framework ScreenCaptureKit -framework AVFoundation -framework AudioToolbox -framework CoreAudio -framework CoreMedia -framework CoreVideo &quot;$(_MacBridgeSource)&quot; -o &quot;$(_MacBridgeDylib)&quot;" />
+  </Target>
+
+  <Target Name="IncludeMacNativeBridge"
+          Condition="'$(_MacBridgeEnabled)' == 'true'"
+          DependsOnTargets="BuildMacNativeBridge"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems">
+    <ItemGroup>
+      <ContentWithTargetPath Include="$(_MacBridgeDylib)"
+                             TargetPath="libopencap_macos.dylib"
+                             CopyToOutputDirectory="PreserveNewest"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

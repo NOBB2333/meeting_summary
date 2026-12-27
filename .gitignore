@@ -11,3 +11,4 @@ artifacts/
 dist/
 release/
 TestResults/
+src/**/*.dylib

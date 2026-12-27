@@ -66,21 +66,29 @@ public static class InstalledOfflineModelCatalog
     [
         new(OfflineModelKind.FireRedAsr2, "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26", "FireRedASR2 AED 高精中文", false,
             new("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2",
-                838_589_068, "43015b3f1643a5688b48e8ed323473d38b798c4ec291471fe00df1bcfc4f1c", ["encoder.int8.onnx"], Vad)),
+                838_589_068, "43015b3f1643a5688b4821e8ed323473d38b798c4ec291471fe00df1bcfc4f1c", ["encoder.int8.onnx"], Vad)),
         new(OfflineModelKind.FireRedAsr2Ctc, "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25", "FireRedASR2 CTC 快速高精中文", false,
             new("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
                 520_516_278, "1da8b737ecc5e29f36759a4460c754863e7c919a4ba325aea187331fbfc83274", ["model.int8.onnx"], Vad)),
+        new(OfflineModelKind.Qwen3Asr, "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", "Qwen3-ASR 0.6B 多语大模型 (原生标点/热词)", true,
+            new("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+                878_702_423, "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96", ["encoder.int8.onnx"], Vad)),
         new(OfflineModelKind.FunAsrNano, "sherpa-onnx-funasr-nano-int8-2025-12-30", "FunASR-Nano 大模型 (支持热词/方言)", true,
             new("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-funasr-nano-int8-2025-12-30.tar.bz2",
-                841_730_611, "eb43d7ccc2e86b243f6a03b7df361033dda66db9523d1a92bf6aca2b50c9476b", ["encoder_adaptor.int8.onnx"], Vad))
+                841_730_611, "eb43d7ccc2e86b243f6a03b7df361033dda66db9523d1a92bf6aca2b50c9476b", ["encoder_adaptor.int8.onnx"], Vad)),
+        new(OfflineModelKind.WhisperTurbo, "sherpa-onnx-whisper-turbo", "Whisper Large-v3 Turbo (多语言/英文强项)", true,
+            new("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-turbo.tar.bz2",
+                563_790_207, "", ["turbo-encoder.int8.onnx", "turbo-encoder.onnx"], Vad))
     ];
 
     private static readonly (OfflineModelKind Kind, string Directory, string Name, string PrimaryFile)[] Models =
     [
         (OfflineModelKind.FireRedAsr2, "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26", "FireRedASR2 AED 高精中文", "encoder.int8.onnx"),
+        (OfflineModelKind.Qwen3Asr, "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", "Qwen3-ASR 0.6B 多语大模型", "encoder.int8.onnx"),
         (OfflineModelKind.FireRedAsr2Ctc, "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25", "FireRedASR2 CTC 快速高精中文", "model.int8.onnx"),
         (OfflineModelKind.FireRedAsrLarge, "sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16", "FireRedASR-AED-L 中文大模型", "encoder.int8.onnx"),
         (OfflineModelKind.FunAsrNano, "sherpa-onnx-funasr-nano-int8-2025-12-30", "FunASR-Nano 大模型", "encoder_adaptor.int8.onnx"),
+        (OfflineModelKind.WhisperTurbo, "sherpa-onnx-whisper-turbo", "Whisper Large-v3 Turbo", "turbo-encoder.int8.onnx"),
         (OfflineModelKind.SenseVoiceFp32, "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-fp32", "SenseVoice 全精度 (FP32)", "model.onnx"),
         (OfflineModelKind.ParaformerLargeFp32, "sherpa-onnx-paraformer-zh-fp32", "FunASR Paraformer 全精度 (FP32)", "model.onnx"),
         (OfflineModelKind.SenseVoice, "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", "SenseVoice 多语言 (INT8)", "model.int8.onnx"),
@@ -150,10 +158,18 @@ public static class InstalledOfflineModelCatalog
                 foreach ((OfflineModelKind kind, string directory, string name, string primary) in Models)
                 {
                     string path = Path.GetFullPath(Path.Combine(root, directory));
-                    bool hasVad = File.Exists(Path.Combine(path, "silero_vad.onnx"));
-                    bool hasTokens = kind == OfflineModelKind.FunAsrNano || File.Exists(Path.Combine(path, "tokens.txt"));
-                    if (seen.Contains(path) || !File.Exists(Path.Combine(path, primary))
-                        || !hasTokens || (requireVad && !hasVad)) continue;
+                    bool hasPrimary = File.Exists(Path.Combine(path, primary))
+                        || (kind == OfflineModelKind.WhisperTurbo && File.Exists(Path.Combine(path, "turbo-encoder.onnx")));
+                    bool hasVad = File.Exists(Path.Combine(path, "silero_vad.onnx"))
+                        || AuxiliaryModelCatalog.FindTenVadPath(path) is not null
+                        || AuxiliaryModelCatalog.FindSileroVadPath(path) is not null;
+                    bool hasTokens = kind switch
+                    {
+                        OfflineModelKind.FunAsrNano or OfflineModelKind.Qwen3Asr => true,
+                        OfflineModelKind.WhisperTurbo => File.Exists(Path.Combine(path, "turbo-tokens.txt")) || File.Exists(Path.Combine(path, "tokens.txt")),
+                        _ => File.Exists(Path.Combine(path, "tokens.txt"))
+                    };
+                    if (seen.Contains(path) || !hasPrimary || !hasTokens || (requireVad && !hasVad)) continue;
                     seen.Add(path);
                     found.Add(new InstalledOfflineModel($"{name} · {label}（启动时校验{(hasVad ? "" : "；缺少 VAD，仅可复核")}）", path, kind));
                 }

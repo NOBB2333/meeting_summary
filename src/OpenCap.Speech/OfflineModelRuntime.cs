@@ -7,10 +7,12 @@ namespace OpenCap.Speech;
 internal static class OfflineModelRuntime
 {
     internal static bool HasNativePunctuation(OfflineModelKind kind)
-        => kind is OfflineModelKind.SenseVoice or OfflineModelKind.SenseVoiceFp32 or OfflineModelKind.FunAsrNano;
+        => kind is OfflineModelKind.SenseVoice or OfflineModelKind.SenseVoiceFp32
+            or OfflineModelKind.FunAsrNano or OfflineModelKind.Qwen3Asr or OfflineModelKind.WhisperTurbo;
 
     internal static bool SupportsLanguageHint(OfflineModelKind kind)
-        => kind is OfflineModelKind.SenseVoice or OfflineModelKind.SenseVoiceFp32 or OfflineModelKind.FunAsrNano;
+        => kind is OfflineModelKind.SenseVoice or OfflineModelKind.SenseVoiceFp32
+            or OfflineModelKind.FunAsrNano or OfflineModelKind.WhisperTurbo;
 
     internal static string PrimaryWeightPath(string directory, OfflineModelKind kind) => kind switch
     {
@@ -19,16 +21,20 @@ internal static class OfflineModelRuntime
             => Path.Combine(directory, "model.int8.onnx"),
         OfflineModelKind.SenseVoiceFp32 or OfflineModelKind.ParaformerLargeFp32
             => Path.Combine(directory, "model.onnx"),
-        OfflineModelKind.FireRedAsrLarge or OfflineModelKind.FireRedAsr2
+        OfflineModelKind.FireRedAsrLarge or OfflineModelKind.FireRedAsr2 or OfflineModelKind.Qwen3Asr
             => Path.Combine(directory, "encoder.int8.onnx"),
         OfflineModelKind.FunAsrNano
             => Path.Combine(directory, "encoder_adaptor.int8.onnx"),
+        OfflineModelKind.WhisperTurbo
+            => ResolveWhisperFile(directory, "turbo-encoder.int8.onnx", "turbo-encoder.onnx"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
     internal static string? TokensPath(string directory, OfflineModelKind kind) => kind switch
     {
         OfflineModelKind.FunAsrNano => ResolveFunAsrTokenizer(directory),
+        OfflineModelKind.Qwen3Asr => ResolveQwen3Tokenizer(directory),
+        OfflineModelKind.WhisperTurbo => ResolveWhisperFile(directory, "turbo-tokens.txt", "tokens.txt"),
         _ => Path.Combine(directory, "tokens.txt")
     };
 
@@ -41,6 +47,7 @@ internal static class OfflineModelRuntime
             OfflineModelKind.SenseVoiceFp32 or OfflineModelKind.ParaformerLargeFp32
                 or OfflineModelKind.FireRedAsrLarge or OfflineModelKind.FireRedAsr2
                 or OfflineModelKind.FireRedAsr2Ctc or OfflineModelKind.FunAsrNano
+                or OfflineModelKind.Qwen3Asr or OfflineModelKind.WhisperTurbo
                 => Math.Clamp(Environment.ProcessorCount / 2, 2, 8),
             _ => Math.Clamp(Environment.ProcessorCount / 2, 1, 4)
         };
@@ -85,9 +92,25 @@ internal static class OfflineModelRuntime
                 config.ModelConfig.FunAsrNano.LLM = Path.Combine(directory, "llm.int8.onnx");
                 config.ModelConfig.FunAsrNano.Embedding = Path.Combine(directory, "embedding.int8.onnx");
                 config.ModelConfig.FunAsrNano.Tokenizer = ResolveFunAsrTokenizer(directory);
-                config.ModelConfig.FunAsrNano.Language = language == "auto" ? "中文" : language == "zh" ? "中文" : "英文";
+                config.ModelConfig.FunAsrNano.Language = language == "auto" ? "" : language == "zh" ? "中文" : "英文";
                 config.ModelConfig.FunAsrNano.Itn = 1;
                 if (!string.IsNullOrWhiteSpace(hotwords)) config.ModelConfig.FunAsrNano.Hotwords = hotwords.Trim();
+                break;
+            case OfflineModelKind.Qwen3Asr:
+                config.ModelConfig.Qwen3Asr.ConvFrontend = Path.Combine(directory, "conv_frontend.onnx");
+                config.ModelConfig.Qwen3Asr.Encoder = primary;
+                config.ModelConfig.Qwen3Asr.Decoder = File.Exists(Path.Combine(directory, "decoder.int8.onnx"))
+                    ? Path.Combine(directory, "decoder.int8.onnx")
+                    : Path.Combine(directory, "decoder.onnx");
+                config.ModelConfig.Qwen3Asr.Tokenizer = ResolveQwen3Tokenizer(directory);
+                if (!string.IsNullOrWhiteSpace(hotwords)) config.ModelConfig.Qwen3Asr.Hotwords = hotwords.Trim();
+                break;
+            case OfflineModelKind.WhisperTurbo:
+                config.ModelConfig.Tokens = ResolveWhisperFile(directory, "turbo-tokens.txt", "tokens.txt");
+                config.ModelConfig.Whisper.Encoder = primary;
+                config.ModelConfig.Whisper.Decoder = ResolveWhisperFile(directory, "turbo-decoder.int8.onnx", "turbo-decoder.onnx");
+                config.ModelConfig.Whisper.Language = language == "auto" ? "" : language;
+                config.ModelConfig.Whisper.Task = "transcribe";
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind));
@@ -100,9 +123,11 @@ internal static class OfflineModelRuntime
         var primary = ReadOnlyMediaFile.OpenSession(PrimaryWeightPath(directory, kind));
         try
         {
-            string tokens = Path.Combine(directory, "tokens.txt");
-            ReadOnlyMediaSession? tokenSession = kind != OfflineModelKind.FunAsrNano && File.Exists(tokens)
-                ? ReadOnlyMediaFile.OpenSession(tokens) : null;
+            string? tokensPath = kind is OfflineModelKind.FunAsrNano or OfflineModelKind.Qwen3Asr
+                ? null
+                : TokensPath(directory, kind);
+            ReadOnlyMediaSession? tokenSession = !string.IsNullOrEmpty(tokensPath) && File.Exists(tokensPath)
+                ? ReadOnlyMediaFile.OpenSession(tokensPath) : null;
             return (primary, tokenSession);
         }
         catch { primary.Dispose(); throw; }
@@ -114,5 +139,17 @@ internal static class OfflineModelRuntime
         if (Directory.Exists(nested)) return nested;
         string tokenizer = Path.Combine(directory, "tokenizer");
         return Directory.Exists(tokenizer) ? tokenizer : directory;
+    }
+
+    private static string ResolveQwen3Tokenizer(string directory)
+    {
+        string tokenizer = Path.Combine(directory, "tokenizer");
+        return Directory.Exists(tokenizer) ? tokenizer : directory;
+    }
+
+    private static string ResolveWhisperFile(string directory, string preferred, string fallback)
+    {
+        string first = Path.Combine(directory, preferred);
+        return File.Exists(first) ? first : Path.Combine(directory, fallback);
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and launch OpenCap 5 (AwAUI) Desktop locally on Windows.
+    Build and launch OpenCap (AwAUI) Desktop locally.
 .EXAMPLE
     pwsh -File scripts/run-desktop.ps1
     pwsh -File scripts/run-desktop.ps1 -Configuration Debug
@@ -26,7 +26,7 @@ $project = Join-Path $root 'src/OpenCap.App/OpenCap.App.csproj'
 
 $buildArgs = @('run', '--project', $project, '-c', $Configuration, "-p:OpenCapBuildFlavor=$Flavor")
 if ($IsMacOS) {
-    $buildArgs += '-p:OpenCapTargetMacOS=true'
+    $buildArgs += '-p:OpenCapTargetOS=macOS'
 }
 if ($NoRestore) {
     $buildArgs += '--no-restore'

@@ -1,52 +1,64 @@
-# OpenCap 4 C# 实现与边界
+# OpenCap 系统架构与模块边界
 
-本页描述当前源码，完整目标和验收条件以 [4.0 任务书](../Other/OpenCap_4.0_CSharp_Rewrite_GOAL.md) 为准。2026-12-02 的集中代码修改尚未完成最后一轮检查，下面的“实现”是源码状态，不等于对应平台或正式发布验收通过。旧版和早期探针证据见 [基线](baseline.md)。
+> 技术栈：`.NET 11` / `C# 15` · `AwAUI 0.3.25`（纯 C# 自绘 GPU RHI，零 Skia / 零 WebView）· `AwA.Arc 0.3.10` · `AwAUI.Media 0.3.25` · `Sherpa-ONNX 2.0.4` · `WebRTC APM 1.4.2` · `FFmpeg 9.0.2`
 
 ```mermaid
 flowchart LR
-    UI["Avalonia / Arc 界面"] --> WF["用例与录制编排"]
-    CLI["C# CLI / macOS 应用包入口"] --> WF
-    WF --> CORE["领域契约与媒体时钟"]
-    WF --> MEDIA["FFmpeg 编解码与封装"]
-    WF --> STORE["会议文件、恢复与 SQLite 索引"]
-    UI --> SPEECH["Sherpa 本地识别与说话人"]
-    UI --> AI["HTTP 流式 AI 服务"]
-    UI --> PLAT["Windows / macOS / Linux 平台采集"]
-    CLI --> PLAT
+    UI["OpenCap.App<br/>.awaui + Tailwind v4 + AwA.Arc 0.3.10<br/>AwAUI.Media 0.3.25"] --> PLAT["OpenCap.Platform<br/>Common + Windows (WGC/WASAPI)<br/>+ MacOS (Swift SCK/CoreAudio)"]
+    UI --> MEDIA["OpenCap.Media<br/>FFmpeg 9 libavfilter AutoDSP<br/>WebRTC AEC3 + NLMS + 剪辑拼接"]
+    UI --> SPEECH["OpenCap.Speech<br/>Sherpa-ONNX 2.0.4 共享双轨<br/>VAD / 声纹 / 6 大 ASR 渠道"]
+    UI --> AI["OpenCap.AI<br/>流式纪要 / 校对 / 翻译 / 问答"]
+    UI --> CORE["OpenCap.Core<br/>NativeAOT 存储 / SQLite 索引<br/>商业契约 / 插件槽位 / 设置"]
     PLAT --> CORE
+    PLAT --> MEDIA
     MEDIA --> CORE
-    STORE --> CORE
+    SPEECH --> CORE
+    SPEECH --> MEDIA
+    AI --> CORE
 ```
 
-- `OpenCap.Core` 定义会议、媒体、录制状态、时钟和配置契约，不引用 Avalonia 或 FFmpeg。会议数据使用源码生成 JSON 元数据；未知字段按各契约保留。
-- `OpenCap.Workflows` 协调公共音视频时钟、双音源、文件转写、录制恢复、音轨导出和命令行采集。窗口和 C# 采集命令共享这些会话，不启动旧版 Rust 程序。
-- `OpenCap.Media` 通过 FFmpeg.AutoGen 9 调用同 ABI 的 FFmpeg 9 原生库，处理解码、编码、分片封装、音轨、波形及恢复核验。编码器按实际编解码能力探测，受限媒体格式和不安全的外部引用会被拒绝。不同编码器对质量、码率上限和硬件选项的支持不同，实际采用值应看会话证据。
-- `OpenCap.Platform.Windows` 实现 Windows Graphics Capture、WASAPI 和相应回退；`OpenCap.Platform.MacOS` 使用 ScreenCaptureKit、CoreAudio/AVFoundation 等系统 API；`OpenCap.Platform.Linux` 实现 X11/XCB 与 PulseAudio。平台能力与权限不可用时应提示，不以空结果声称成功。
-- `OpenCap.Speech` 使用 Sherpa-ONNX 本地模型完成文件和实时识别、复核、标点及会后说话人分析。模型文件、版本和可用能力需要独立核验；在线说话人以单独实验路径提供。
-- `OpenCap.Storage` 保存文件会议、记录运行与资产身份，处理版本、冲突、重命名、回收站、迁移和恢复。SQLite 索引独立于会议文件且可重建；搜索含中文短词、分页、筛选和来源定位，语义/混合搜索为可选实验。
-- `OpenCap.AI` 使用 HTTP 和流式协议访问已配置服务；界面支持输出、纪要来源、版本及对话历史。Arc Markdown 输出限制图片和链接的自动访问，渲染失败时回退纯文本。真实服务及长文本表现仍须验收。
-- `OpenCap.App` / `OpenCap.Desktop` 提供 MVVM、Arc 组件、会议库、录制、播放、设置和导出；macOS 原生采集宿主为 `OpenCap.Desktop.MacOS`。模块边界仍需随完整验收继续审查，不应把当前窗口数量当作维护性验收通过。
+---
 
-## 采集与时钟
+## 1. 工程职责划分（6 个源码工程 + 1 个测试工程）
 
-采集会话通过有界队列传递媒体，录制控制与音频识别分离，部分视频和音频路径记录丢帧、音频缺口、队列、耗时、进程 CPU/内存及 GC。音视频自动合成要求能核验相同的主机时钟域；混合双音源同样需要可核验的共同时间。暂停会从该共同时间轴中扣除，无法验证或未能完成封装时保留可恢复的分片与证据。
+| 工程 | 职责与边界 | 关键文件 |
+| :--- | :--- | :--- |
+| **`OpenCap.Core`** | 领域契约、NativeAOT 源码生成 JSON、会议目录存储（一会议一目录）、SQLite 中文检索、导出器、设置与可选音频插件契约。零 UI 依赖。 | `Simple/AppSettings.cs`, `Simple/MeetingStore.cs`, `Simple/CommercialContracts.cs`, `Plugins/AudioPluginContracts.cs` |
+| **`OpenCap.Platform`** | **单一跨平台采集工程**：`Common/` 放抽象接口与缓冲会话；`Windows/` 放 WGC/GDI + WASAPI；`MacOS/` 放 Swift `OpenCapMacBridge.swift`（MSBuild 自动编入 `obj/libopencap_macos.dylib`）+ ScreenCaptureKit / CoreAudio 桥接。通过 `<Compile Remove>` 按 `OpenCapTargetOS` 条件剔除非目标 OS 代码，兼顾代码整洁与 NativeAOT 零膨胀。 | `Common/ICapturePlatformServices.cs`, `Windows/WindowsCapturePlatformServices.cs`, `MacOS/MacCapturePlatformServices.cs`, `MacOS/Native/OpenCapMacBridge.swift` |
+| **`OpenCap.Media`** | FFmpeg 9 动态绑定与 CLI 封装：进程内 `libavfilter` 降噪/自动发闷检测（`SpectralTiltAnalyzer` + `anlmdn` 尾部对齐防护 + Clarity EQ + `loudnorm`）、WebRTC AEC3 协调器 + SIMD NLMS 兜底、双轨混音、快剪与多段拼接、波形提取。 | `FfmpegAudioFilterGraph.cs`, `DualTrackAecCoordinator.cs`, `FallbackNlmsAec.cs`, `FfmpegCli.cs` |
+| **`OpenCap.Speech`** | 全面迁移至 `SherpaOnnx 2.0.4` 官方托管 API：`SpeechHistoryRing` 250ms 句首防吞预卷、`VadModelFactory`（`TEN-VAD` + `Silero VAD`）、`NeuralSpeechDenoiser`（`GTCRN` + `DPDFNet`）、`SharedOfflineInferenceScheduler`（单模型双轨共享）、`DualTrackEchoGuard`、`GlossaryPostProcessor` 与 `Channels/` 6 渠道注册中心。 | `OfflineFileTranscriber.cs`, `LiveSentenceTranscriber.cs`, `SharedOfflineInferenceScheduler.cs`, `Channels/AsrChannelRegistry.cs` |
+| **`OpenCap.AI`** | OpenAI / Anthropic 兼容流式客户端，支持多配置管理、远端 `/models` 拉取、会中实时纪要、会后全文校对、双语字幕翻译与会议问答。 | `OpenAiCompatibleClient.cs` |
+| **`OpenCap.App`** | AwAUI `0.3.25` 桌面宿主与 UI：`.awaui` 单文件页面、Tailwind v4 + 4 层 OKLCH CSS、隔离零重绘叶子组件（预览、电平表、计时器、波形、`ItemsRepeater` 字幕）、`AwAUI.Media` 跨平台播放器、`Platform.Tray` / `Platform.SecureStorage` 集成及 `RecordingEngine` 编排。 | `Shell/StudioShell.awaui`, `Pages/*.awaui`, `Components/*.cs`, `RecordingEngine.cs` |
 
-macOS 和 Windows 有共同时间轴实现，但仍需真实设备、暂停、切换、长会和多平台负载验证。Linux X11 画面与 PulseAudio 当前没有核验过共同采集时钟：不能把各自时间估计直接当成同步证据；当前拒绝自动联录，允许分别录制并手动校准。Wayland 屏幕采集未实现。macOS 系统声生产路径会排除本应用进程，但它不能消除扬声器经空气传入麦克风的声音；其他平台的 loopback 路由与声学回声也需实测。
+---
 
-CLI 的 `capture-sources` 只报告宿主当前能力和权限，不自动请求权限；`capture-record` 选择目标、音源和编码参数后运行相同会话，并在 Ctrl+C 时停止和封装。macOS 采集入口位于签名应用包，独立通用 CLI 不声称拥有应用包权限。采集命令本次新增后仍待执行检查。
+## 2. 核心数据流
 
-## 会议数据和恢复
+### 2.1 双轨录制与实时转写链路
+1. **统一时钟启动**：`RecordingEngine` 通过 `ICapturePlatformServices.CreateSharedClock()` 创建单一单调时钟，并行拉起画面、系统声（远端）与麦克风（本机）三条采集流。
+2. **无损落盘 + 净化转写分叉**：
+   - 原始音频无损分别落盘为 `tracks/system.m4a` 与 `tracks/microphone.m4a`（并混流输出兼容单轨 `recording.mp4` / `recording.m4a`）；
+   - 麦克风转写支路实时经 `DualTrackAecCoordinator`（以系统声作为远端参考信号做 WebRTC AEC3 回声消除），再进入本地 `SharedOfflineInferenceScheduler` 或所选云端 ASR 渠道；
+   - 两条轨产出的句段再经 `DualTrackEchoGuard`（过滤残余串音）与 `GlossaryPostProcessor`（确定性术语纠偏），按 120ms 节流推送到独立组件 `LiveTranscriptPanel`。
+3. **零中断热切**：录中切换窗口/显示器/框选区域/仅录音时，仅重建画面会话并沿用同一 `SharedRecordingClock`，音频采集与实时转写全程不中断。
 
-会议文件和 manifest 是权威源；受管理资产与外部引用分开处理。媒体核验使用已有文件身份、大小与 SHA-256 等证据；没有历史指纹时显示未知，不推断为相同文件。旧会议可按条件复制迁移，保留原件和未知字段；写入操作检查冲突并有相应日志、备份或暂存恢复路径。历史数据的全部变体、网络/移动磁盘与并发替换竞态仍需验收，不能从合成 fixture 推断全部兼容。
+### 2.2 高性能零重绘 UI 分层
+- **AwAUI 渲染管线**：使用纯 C# 自绘 GPU RHI（macOS `AwAUI.Rhi.Metal`、Windows `AwAUI.Rhi.D3D11`、Linux `AwAUI.Rhi.Vulkan`/`Gles`），**无 Skia、无 WebView**。
+- **高频状态隔离**：
+  - `RecordingTimerLeaf`：使用 `Text.BindFormatted<TimeSpan>` + `contain: layout size`，计时跳动零整页重绘；
+  - `DualAudioMeterLeaf`：直接通过 `Element.SetVisualOverride(ScaleX)` 在 GPU 侧更新进度条，零布局回流；
+  - `LivePreviewStageLeaf`：独占订阅 `PreviewFrame`，15fps 预览帧绝不触发配置栏与字幕重绘；
+  - `LiveTranscriptPanel` & `VirtualizedTranscriptEditor`：使用 `ItemsRepeater` 虚拟化与静态 CSS 类（`oc-spk-0..5`）保持 `O(1)` 样式共享。
 
-录制使用分片、独立临时文件和无覆盖发布；恢复路径检查包、时间戳、解码和音频证据。旧版多音轨恢复实现采取严格核验，可能拒绝某些实际有效但缺少足够证据的媒体；不应把拒绝理解为源数据损坏。故障前的源文件应保留。
-
-## 播放和 AI
-
-界面接入 Arc 原生播放器，提供波形、句段定位、跟随、选区和 A–B 回听。现有播放器接口不能显式选取历史媒体中的容器音轨；无法证明逐字稿与播放音轨一致时，界面停用同步定位。静音合成视频的历史探针不证明真实音频的倍速保音调、输出延迟、长稿交互或跨平台 seek。
-
-AI 对话和会中纪要通过已有服务配置工作，支持来源和版本；旧请求在来源或编辑变化时有丢弃路径。真实网关兼容性、敏感信息处理、长会和断网恢复仍需验收。网络图片与链接不会仅因 Markdown 展示而自动加载或打开。
-
-## 证据与下一步
-
-[功能对照矩阵](feature-matrix.md) 逐项列出旧实现、C# 路径、数据契约和当前状态。[性能基线](baseline.md) 保留旧版数据和早期探针范围；旧版 FFmpeg 8 与新版 FFmpeg 9、不同计时边界不能直接用于正式性能结论。[本机检查入口](../scripts/run-local-checks.sh) 会在隔离快照上集中执行，输出完整日志；不同平台、真实设备、长会、历史数据和安装升级仍须在相应环境单独完成。
+### 2.3 本地隐私与存储布局
+每个会议独立存放于单个目录，全部元数据采用 NativeAOT 源生成 JSON：
+```text
+<MeetingsRoot>/<MeetingFolder>/
+├── meeting.json          # 会议元数据、标题、时长、媒体路径与模式
+├── recording.mp4 | .m4a  # 兼容主媒体文件（快剪/降噪绝不覆盖原文件）
+├── tracks/               # system.m4a / microphone.m4a / tracks.json（双轨分轨留存）
+├── transcript.json       # 带时间戳、说话人、保留/剪除标记、双语译文与语气词标记的逐字稿
+├── summary.md            # AI 结构化会议纪要
+└── notes.txt             # 会中手工笔记
+```
+全局检索使用独立可重建的 SQLite FTS 索引；AI 与云端 ASR API Key 经 `SecretVault` 写入操作系统安全凭据库（`Platform.SecureStorage`）。

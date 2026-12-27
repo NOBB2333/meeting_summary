@@ -17,6 +17,12 @@ public interface IAudioLevelMonitorSession : IDisposable
 public interface IAudioLevelMonitor
 {
     IAudioLevelMonitorSession StartLevelMonitor(string? deviceId = null);
+    /// <summary>
+    /// Starts live 48 kHz stereo metering AND forwards audio frames to <paramref name="observer"/>
+    /// with ZERO disk writes or media files (used for standalone Listen-Only live subtitles).
+    /// </summary>
+    IAudioLevelMonitorSession StartLevelMonitor(string? deviceId, IRecordedAudioObserver? observer)
+        => StartLevelMonitor(deviceId);
 }
 
 public interface IDefaultAudioDeviceNameProvider
@@ -80,6 +86,8 @@ public interface IAudioRecordingSession
     bool IsPaused => false;
     Task<AudioRecordingResult> Completion { get; }
     Task<AudioRecordingResult> StopAsync();
+    /// <summary>Stops only this audio segment without stopping a shared recording clock used by other active tracks.</summary>
+    Task<AudioRecordingResult> StopSegmentAsync() => StopAsync();
     void CancelFinalization();
     void ResetInputLevel() { }
     void Pause() => throw new NotSupportedException("当前平台不支持暂停录音。");

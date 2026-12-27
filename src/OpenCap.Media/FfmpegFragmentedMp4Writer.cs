@@ -13,6 +13,8 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
     private const int TimeScale = 1_000_000;
     private readonly int _width;
     private readonly int _height;
+    private readonly int _outputWidth;
+    private readonly int _outputHeight;
     private readonly Stream _destination;
     private readonly byte*[] _sourcePlanes = new byte*[4];
     private readonly int[] _sourceStrides = new int[4];
@@ -36,6 +38,8 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
     private bool _disposed;
 
     public long EncodedFrames { get; private set; }
+    public int OutputWidth => _outputWidth;
+    public int OutputHeight => _outputHeight;
     public string EncoderName { get; private set; } = "";
     public bool UsesHardwareEncoder { get; private set; }
     public string? EncoderFallbackNotice { get; private set; }
@@ -64,6 +68,7 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
         _height = height;
         _destination = destination;
         RequestedEncoding = encoding ?? VideoEncodingOptions.Default;
+        (_outputWidth, _outputHeight) = VideoEncodingOptions.FitWithin(width, height, RequestedEncoding.MaxWidth, RequestedEncoding.MaxHeight);
         try { Initialize(nominalFramesPerSecond, encoderPreference, cancellationToken, candidates); }
         catch { Dispose(); throw; }
     }
@@ -93,7 +98,7 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
                 int rows = ffmpeg.sws_scale(_conversion, _sourcePlanes, _sourceStrides, 0, _height,
                     _destinationPlanes, _destinationStrides);
                 _sourcePlanes[0] = null;
-                if (rows != _height) throw new InvalidDataException("画面颜色转换未完成。");
+                if (rows != _outputHeight) throw new InvalidDataException("画面颜色转换未完成。");
             }
             _pendingTimestamp = timestampMicroseconds;
         }
@@ -184,7 +189,7 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
         FfmpegVideoProbe.Check(ffmpeg.avformat_alloc_output_context2(&format, null, "mp4", null!), "创建 MP4 输出");
         _format = format is null ? throw new OutOfMemoryException() : format;
         _stream = ffmpeg.avformat_new_stream(_format, null);
-        _encoder = FfmpegVideoEncoderSelector.Select(_width, _height, fps, preference, cancellationToken, candidates, RequestedEncoding,
+        _encoder = FfmpegVideoEncoderSelector.Select(_outputWidth, _outputHeight, fps, preference, cancellationToken, candidates, RequestedEncoding,
             out string encoderName, out bool hardware, out string? fallbackNotice);
         EncoderMaxBitRate = _encoder->rc_max_rate;
         EncoderGopSize = _encoder->gop_size;
@@ -200,15 +205,18 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
             FfmpegVideoProbe.Check(ffmpeg.avcodec_parameters_from_context(_stream->codecpar, _encoder), "设置视频流参数");
             _stream->time_base = _encoder->time_base;
             _frame->format = (int)_encoder->pix_fmt;
-            _frame->width = _width;
-            _frame->height = _height;
+            _frame->width = _outputWidth;
+            _frame->height = _outputHeight;
             _frame->color_primaries = _encoder->color_primaries;
             _frame->color_trc = _encoder->color_trc;
             _frame->colorspace = _encoder->colorspace;
             _frame->color_range = _encoder->color_range;
             FfmpegVideoProbe.Check(ffmpeg.av_frame_get_buffer(_frame, 32), "分配编码画面");
-            _conversion = ffmpeg.sws_getContext(_width, _height, AVPixelFormat.AV_PIX_FMT_BGRA, _width, _height,
-                _encoder->pix_fmt, (int)SwsFlags.SWS_BICUBIC, null, null, null);
+            int swsFlags = (_outputWidth != _width || _outputHeight != _height)
+                ? (int)SwsFlags.SWS_BILINEAR
+                : (int)SwsFlags.SWS_BICUBIC;
+            _conversion = ffmpeg.sws_getContext(_width, _height, AVPixelFormat.AV_PIX_FMT_BGRA, _outputWidth, _outputHeight,
+                _encoder->pix_fmt, swsFlags, null, null, null);
             if (_conversion is null) throw new InvalidOperationException("无法创建画面颜色转换器。");
             int* coefficients = ffmpeg.sws_getCoefficients(ffmpeg.SWS_CS_ITU709);
             if (coefficients is null) throw new InvalidOperationException("无法读取 BT.709 颜色转换参数。");

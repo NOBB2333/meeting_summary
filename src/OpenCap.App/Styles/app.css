@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: var(--arc-background);
+  --color-surface: var(--arc-surface);
+  --color-surface-muted: var(--arc-surface-muted);
+  --color-foreground: var(--arc-foreground);
+  --color-secondary: var(--arc-text-secondary);
+  --color-muted: var(--arc-text-muted);
+  --color-border: var(--arc-border);
+  --color-border-subtle: var(--arc-border-subtle);
+  --color-accent: var(--arc-accent);
+  --color-danger: var(--arc-danger);
+  --color-success: var(--arc-success);
+  --radius-control: var(--arc-radius-control);
+  --radius-panel: var(--arc-radius-panel);
+  --shadow-resting: var(--arc-shadow-resting);
+}

@@ -1,0 +1,968 @@
+@namespace OpenCap.App.Shell.Pages
+
+<div class="oc-page relative">
+    @{
+        RecordingEngine r = State.Recorder;
+        AppSettings cfg = State.Settings;
+        int mode = r.Mode.Value;
+        bool isRec = r.IsRecording.Value;
+        bool isListening = r.IsListeningOnly.Value;
+        bool isPaused = r.IsPaused.Value;
+        bool isBusy = r.IsBusy.Value;
+        double splitRatio = SplitRatioState.Value;
+        ScreenRecordingTarget? target = r.SelectedTarget.Value;
+        IReadOnlyList<ScreenRecordingTarget> targets = r.Targets.Value;
+        string aecName = r.ActiveAecBackend.Value;
+        IReadOnlyList<LiveTopicBlock> liveTopics = r.LiveTopics.Value;
+        string liveTopicStatus = r.LiveTopicStatus.Value;
+        string liveSummary = r.LiveSummary.Value;
+        MeetingMeta? lastSaved = r.LastSavedMeeting.Value;
+        _ = _rev.Value;
+
+        List<SelectOption> targetOptions = targets.Count > 0
+            ? targets.Select(t => new SelectOption(t.Id, t.Label)).ToList()
+            : [new SelectOption("", "未检测到画面（点下方按钮开启权限，或切到仅录音）")];
+    }
+
+    <ScrollPane Controller="@PageScroll" Class="oc-rec-scroll">
+        <!-- ====== SCREEN 1: Synchronized Draggable Split (Left Preview | Right Audio/AEC/Quality/ASR Config & CTA) ====== -->
+        <div class="oc-rec-screen1">
+            <SplitPanels Ratio="@splitRatio"
+                         InitialRatio="0.62"
+                         MinRatio="0.46"
+                         MaxRatio="0.74"
+                         RatioChanged="@OnSplitRatioChanged"
+                         Class="oc-rec-split">
+                <!-- Left: Live Preview Card -->
+                <div class="oc-rec-pane-left">
+                    <div class="oc-pane-card">
+                        <div class="oc-pane-head">
+                            <div class="oc-row">
+                                <text class="oc-h2">画面预览</text>
+                                @if (mode != 3)
+                                {
+                                    <Switch Label="显示预览"
+                                            Checked="@cfg.ShowPreview"
+                                            CheckedChanged="@OnShowPreviewChanged" />
+                                }
+                            </div>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => ScrollToLiveTranscript())">
+                                <text>↓ 实时转录</text>
+                            </Button>
+                        </div>
+
+                        <div class="oc-rec-controls-bar">
+                            <SegmentedControl FullWidth="true"
+                                              Size="ControlSize.Small"
+                                              Disabled="@isBusy"
+                                              Options="@_modeOptions"
+                                              Value="@mode.ToString(CultureInfo.InvariantCulture)"
+                                              ValueChanged="@OnModeChanged" />
+
+                            @if (mode != 3)
+                            {
+                                <div class="oc-row">
+                                    <div class="oc-grow">
+                                        <Select Size="ControlSize.Small"
+                                                Disabled="@(isBusy || targets.Count == 0)"
+                                                Options="@targetOptions"
+                                                Value="@(target?.Id ?? "")"
+                                                ValueChanged="@OnTargetSelected"
+                                                Placeholder="选择显示器或应用窗口" />
+                                    </div>
+                                    <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" Disabled="@isBusy" OnClick="@(e => _ = OpenPickerAsync())">
+                                        <Icon Document="@ArcIcons.Layers" Size="13px" />
+                                        <text>@(mode == 1 ? "缩略图选窗口" : "缩略图选屏")</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@isBusy" OnClick="@(e => _ = r.RefreshTargetsAsync())">
+                                        <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                                        <text>刷新</text>
+                                    </Button>
+                                </div>
+                            }
+
+                            @if (mode == 2)
+                            {
+                                <div class="oc-row-wrap">
+                                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@isBusy" OnClick="@(e => _ = PickRegionAsync())">
+                                        <Icon Document="@ArcIcons.ScanText" Size="13px" />
+                                        <text>鼠标框选区域</text>
+                                    </Button>
+                                    <text class="oc-caption">X</text>
+                                    <Input Value="@r.RegionX" ValueChanged="@(v => { r.RegionX = v; r.SyncPreviewNow(); _rev.Value++; })" Disabled="@isBusy" Size="ControlSize.Small" Class="oc-region-num" />
+                                    <text class="oc-caption">Y</text>
+                                    <Input Value="@r.RegionY" ValueChanged="@(v => { r.RegionY = v; r.SyncPreviewNow(); _rev.Value++; })" Disabled="@isBusy" Size="ControlSize.Small" Class="oc-region-num" />
+                                    <text class="oc-caption">宽</text>
+                                    <Input Value="@r.RegionWidth" ValueChanged="@(v => { r.RegionWidth = v; r.SyncPreviewNow(); _rev.Value++; })" Disabled="@isBusy" Size="ControlSize.Small" Class="oc-region-num" />
+                                    <text class="oc-caption">高</text>
+                                    <Input Value="@r.RegionHeight" ValueChanged="@(v => { r.RegionHeight = v; r.SyncPreviewNow(); _rev.Value++; })" Disabled="@isBusy" Size="ControlSize.Small" Class="oc-region-num" />
+                                </div>
+                            }
+
+                            @if (isRec)
+                            {
+                                <text class="oc-caption oc-accent">录中热切已启用：可随时切换窗口、视频↔纯音频或右侧音源/转写开关。</text>
+                            }
+                        </div>
+
+                        @if (mode != 3)
+                        {
+                            <LivePreviewStageLeaf State="@State"
+                                                  Embedded="true"
+                                                  OnOpenPermissionGuide="@(() => OpenPermissionGuideModal())"
+                                                  OnSwitchAudioOnly="@(() => State.Recorder.SetMode(3))" />
+                        }
+                        else
+                        {
+                            <div class="oc-audio-stage">
+                                <div class="oc-icon-box">
+                                    <Icon Document="@ArcIcons.Mic" Size="22px" />
+                                </div>
+                                <text class="oc-h1">纯音频会议模式（无需录屏权限）</text>
+                                <text class="oc-caption">不采集画面，极致省电，适合 3–4 小时超长会议双轨录音（自动保存为 M4A）。</text>
+                                <AudioTelemetryWaveformLeaf Engine="@r" IsDark="@State.IsDark.Value" />
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                <!-- Right: Audio Sources, Meters, Interactive AEC/Denoise, Quality, ASR Config & Primary Action -->
+                <div class="oc-rec-pane-right">
+                    <div class="oc-rec-config-card">
+                        <div class="oc-col gap-3">
+                            <!-- Audio Sources + Zero-Rebuild Live Meters + Interactive WebRTC AEC3 / Denoise -->
+                            <div class="oc-rec-subcard">
+                                <div class="oc-row justify-between">
+                                    <text class="oc-h2">声音来源（录中可随时开关）</text>
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showGuide.Value = true)">
+                                        <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                        <text>新手怎么选？</text>
+                                    </Button>
+                                </div>
+
+                                <Switch Label="系统声音（对方说话 · 推荐开）"
+                                        Checked="@cfg.IncludeSystemAudio"
+                                        Disabled="@isBusy"
+                                        CheckedChanged="@OnSystemAudioChanged" />
+                                <DualAudioMeterLeaf Engine="@r" Track="sys" />
+
+                                <Switch Label="麦克风（我的声音 · 推荐开）"
+                                        Checked="@cfg.IncludeMicrophone"
+                                        Disabled="@isBusy"
+                                        CheckedChanged="@OnMicAudioChanged" />
+                                <DualAudioMeterLeaf Engine="@r" Track="mic" />
+
+                                <div class="oc-row justify-between">
+                                    <Switch Label="麦克风多人声纹分人（关=标「我」）"
+                                            Checked="@(cfg.MicSpeakerMode == MicSpeakerMode.MultiPersonRoom)"
+                                            Disabled="@isBusy"
+                                            CheckedChanged="@OnMicMultiSpeakerChanged" />
+                                    <Button Variant="ButtonVariant.Ghost"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(_ => { State.PendingSettingsTab = "voiceprints"; State.ActivePage.Value = StudioPage.Settings; })">
+                                        <Icon Document="@ArcIcons.Users" Size="13px" />
+                                        <text>@($"音色库({State.VoiceprintProfiles.Value.Count})")</text>
+                                    </Button>
+                                </div>
+
+                                @if (State.VoiceprintProfiles.Value.Count > 0)
+                                {
+                                    HashSet<string> selVp = r.SelectedVoiceprintIds.Value;
+                                    <div class="oc-row-wrap pt-0.5">
+                                        <text class="oc-caption">本场参会人（不选=全库匹配）：</text>
+                                        @foreach (VoiceprintProfile vp in State.VoiceprintProfiles.Value)
+                                        {
+                                            string capturedVpId = vp.Id;
+                                            bool picked = selVp.Contains(capturedVpId);
+                                            <Button @key="capturedVpId"
+                                                    Variant="@(picked ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                                                    Size="ControlSize.Small"
+                                                    Disabled="@isBusy"
+                                                    OnClick="@(_ => ToggleSessionVoiceprint(capturedVpId))">
+                                                <text>@(picked ? $"✓ {vp.Name}" : vp.Name)</text>
+                                            </Button>
+                                        }
+                                    </div>
+                                }
+
+                                <div class="oc-row-wrap pt-1.5 border-t border-border">
+                                    <Switch Label="回声消除（★推荐开）"
+                                            Checked="@cfg.Dsp.EnableAec"
+                                            Disabled="@isRec"
+                                            CheckedChanged="@OnAecToggled" />
+                                    <Button Variant="@(cfg.Dsp.EnableAec ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(_ => State.ActivePage.Value = StudioPage.Settings)">
+                                        <text>@aecName</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Secondary"
+                                            Size="ControlSize.Small"
+                                            Disabled="@isRec"
+                                            OnClick="@(_ => CycleLiveDenoiseMode())">
+                                        <text>@DenoiseTag(cfg.Dsp.LiveDenoiseMode)</text>
+                                    </Button>
+                                </div>
+                            </div>
+
+                            <!-- Quality + Resolution + Single Clean ASR Channel Selector -->
+                            <div class="oc-rec-subcard">
+                                <div class="oc-rec-grid-2">
+                                    <div class="oc-col-tight gap-1">
+                                        <text class="oc-field-label">录制分辨率（4K 屏推荐 1080p）</text>
+                                        <Select Size="ControlSize.Small"
+                                                Disabled="@isRec"
+                                                Options="@_resolutionOptions"
+                                                Value="@cfg.ResolutionPreset"
+                                                ValueChanged="@OnResolutionChanged" />
+                                    </div>
+                                    <div class="oc-col-tight gap-1">
+                                        <text class="oc-field-label">帧率画质（推荐 15fps）</text>
+                                        <Select Size="ControlSize.Small"
+                                                Disabled="@isRec"
+                                                Options="@_qualityOptions"
+                                                Value="@cfg.QualityPreset"
+                                                ValueChanged="@OnQualityChanged" />
+                                    </div>
+                                </div>
+
+                                <div class="oc-col-tight gap-1.5">
+                                    <text class="oc-field-label">语音转写方案（录中可切换，自动衔接不丢稿）</text>
+                                    <Select Size="ControlSize.Small"
+                                            Disabled="@isBusy"
+                                            Options="@_asrOptions"
+                                            Value="@cfg.AsrMode"
+                                            ValueChanged="@OnAsrModeChanged" />
+                                </div>
+
+                                <text class="oc-caption">@(string.IsNullOrWhiteSpace(r.ActiveModelSummary.Value) ? r.PipelineDetail.Value : r.ActiveModelSummary.Value)</text>
+                            </div>
+
+                            @if (!string.IsNullOrWhiteSpace(r.Status.Value))
+                            {
+                                <text class="oc-caption">@r.Status.Value</text>
+                            }
+                        </div>
+
+                        <!-- Primary Action Block (opens explicit Permission Guide modal when permission is missing) -->
+                        <div class="oc-col mt-auto pt-1">
+                        @if (isRec)
+                        {
+                            <div class="oc-col">
+                                <div class="oc-row">
+                                    <StatusDot Tone="@(isPaused ? StatusDotTone.Warning : StatusDotTone.Danger)" Pulse="@(!isPaused)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                                    <RecordingTimerLeaf Engine="@r" CssClass="oc-dock-timer oc-clock-leaf" />
+                                    <text class="oc-caption oc-grow">@(isPaused ? "已暂停" : "正在录制")</text>
+                                </div>
+                                <div class="oc-rec-grid-2">
+                                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Medium" OnClick="@(_ => r.TogglePause())">
+                                        <Icon Document="@(isPaused ? ArcIcons.Play : ArcIcons.Pause)" Size="14px" />
+                                        <text>@(isPaused ? "继续录制" : "暂停")</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Medium" IsLoading="@isBusy" OnClick="@(e => _ = StopAndNotifyAsync())">
+                                        <Icon Document="@ArcIcons.Square" Size="14px" />
+                                        <text>停止并保存</text>
+                                    </Button>
+                                </div>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="oc-col">
+                                <Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Large"
+                                        Class="oc-btn-rec w-full"
+                                        Disabled="@isBusy"
+                                        IsLoading="@isBusy"
+                                        OnClick="@(e => _ = OnPrimaryRecordClickAsync())">
+                                    <Icon Document="@ArcIcons.CircleDot" Size="16px" />
+                                    <text>@(mode == 3 ? "开始录音" : target is null ? "开启录屏权限并开始录制" : "开始录制")</text>
+                                </Button>
+
+                                <Button Variant="@(isListening ? ButtonVariant.Danger : ButtonVariant.Secondary)"
+                                        Size="ControlSize.Small"
+                                        Class="w-full"
+                                        Disabled="@isBusy"
+                                        OnClick="@(e => _ = ToggleListenOnlyAndScrollAsync())">
+                                    <Icon Document="@(isListening ? ArcIcons.Square : ArcIcons.ScanText)" Size="14px" />
+                                    <text>@(isListening ? "停止实时字幕" : "不录屏 · 提前打开实时字幕")</text>
+                                </Button>
+
+                                @if (!string.IsNullOrWhiteSpace(cfg.HotkeyRecord))
+                                {
+                                    <div class="oc-row justify-between">
+                                        <text class="oc-caption">全局快捷键（支持冲突检测）</text>
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.ActivePage.Value = StudioPage.Settings)">
+                                            <text class="oc-mono text-xs">@cfg.HotkeyRecord</text>
+                                        </Button>
+                                    </div>
+                                }
+
+                                @if (lastSaved is not null)
+                                {
+                                    <div class="oc-rec-subcard">
+                                        <div class="oc-row">
+                                            <text class="oc-caption oc-grow oc-truncate">已保存：@lastSaved.Title</text>
+                                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.OpenMeeting(lastSaved))">
+                                                <Icon Document="@ArcIcons.ArrowRight" Size="13px" />
+                                                <text>打开剪辑 / 纪要</text>
+                                            </Button>
+                                        </div>
+                                    </div>
+                                }
+                            </div>
+                        }
+                        </div>
+                    </div>
+                </div>
+            </SplitPanels>
+        </div>
+
+        <!-- ====== SCREEN 2 (Scroll Down): Synced Draggable Split (Left Live Transcript | Right Notes & AI Summary) ====== -->
+        <div class="oc-rec-screen2">
+            <SplitPanels Ratio="@splitRatio"
+                         InitialRatio="0.62"
+                         MinRatio="0.46"
+                         MaxRatio="0.74"
+                         RatioChanged="@OnSplitRatioChanged"
+                         Class="oc-rec-split">
+                <div class="oc-rec-pane-left">
+                    <LiveTranscriptPanel State="@State" />
+                </div>
+
+                <div class="oc-rec-pane-right">
+                    <div class="oc-pane-card">
+                        <Tabs Value="@_rightTab.Value" ValueChanged="@(v => _rightTab.Value = v)" Variant="TabsVariant.Line" Class="flex flex-col flex-1 min-h-0">
+                            <div class="oc-pane-head">
+                                <TabsList Class="w-auto border-b-0">
+                                    <TabsTrigger Value="notes" Icon="@ArcIcons.Pencil">会中笔记</TabsTrigger>
+                                    <TabsTrigger Value="ai" Icon="@ArcIcons.Sparkles">实时 AI 纪要</TabsTrigger>
+                                </TabsList>
+                                @if (_rightTab.Value == "notes")
+                                {
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => InsertTimestampIntoNotes())">
+                                        <Icon Document="@ArcIcons.Clock" Size="13px" />
+                                        <text>+ 时间戳</text>
+                                    </Button>
+                                }
+                            </div>
+
+                            <TabsContent Value="notes" Class="flex flex-col flex-1 min-h-0 p-3">
+                                <Textarea Value="@r.MeetingNotes"
+                                          ValueChanged="@(v => { r.MeetingNotes = v; _rev.Value++; })"
+                                          Placeholder="随手记录关键结论、待办事项或负责人（点击右上角「+ 时间戳」快速打点，停止录制后自动随会议保存）…"
+                                          Rows="16"
+                                          Class="flex-1 min-h-0" />
+                            </TabsContent>
+
+                            <TabsContent Value="ai" Class="flex flex-col flex-1 min-h-0 overflow-hidden">
+                                <div class="oc-pane-subbar">
+                                    <Switch Label="按话题自动总结"
+                                            Checked="@r.AutoTopicSummary.Value"
+                                            CheckedChanged="@(v => r.AutoTopicSummary.Value = v)" />
+                                    <div class="oc-row-tight">
+                                        <Button Variant="ButtonVariant.Secondary"
+                                                Size="ControlSize.Small"
+                                                Disabled="@(r.IsSummarizingTopic.Value || r.LiveSegments.Value.Count == 0)"
+                                                IsLoading="@r.IsSummarizingTopic.Value"
+                                                OnClick="@(e => _ = r.GenerateLiveSummaryAsync())">
+                                            <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                            <text>提炼新增</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Ghost"
+                                                Size="ControlSize.Small"
+                                                Disabled="@string.IsNullOrWhiteSpace(liveSummary)"
+                                                OnClick="@(e => _ = CopyLiveSummaryAsync(liveSummary))">
+                                            <Icon Document="@ArcIcons.Copy" Size="13px" />
+                                            <text>复制</text>
+                                        </Button>
+                                    </div>
+                                </div>
+
+                                <div class="oc-scroll p-3 oc-col gap-2.5">
+                                <div class="oc-topic-status-bar">
+                                    <StatusDot Tone="@(r.IsSummarizingTopic.Value ? StatusDotTone.Info : StatusDotTone.Success)" Pulse="@r.IsSummarizingTopic.Value" Size="StatusDotSize.Sm" ShowLabel="false" />
+                                    <text class="oc-caption oc-grow">@liveTopicStatus</text>
+                                </div>
+
+                                @if (liveTopics.Count == 0)
+                                {
+                                    <div class="oc-empty">
+                                        <div class="oc-icon-box">
+                                            <Icon Document="@ArcIcons.Sparkles" Size="20px" />
+                                        </div>
+                                        <text class="oc-h2">按话题增量总结（不重塞全文）</text>
+                                        <text class="oc-caption max-w-md">商业级增量机制：仅将「新增未总结字幕 + 已归档话题标题」交给 AI；达到足够讨论量（≥180 字且 ≥4 句）或检测到换话题/长停顿时自动成块归档，旧话题锁定不重绘。也可以随时点上方「提炼新增」手动触发。</text>
+                                    </div>
+                                }
+                                else
+                                {
+                                    <div class="oc-col gap-2.5">
+                                        @foreach (LiveTopicBlock topic in liveTopics)
+                                        {
+                                            <div @key="topic.Index" class="@(topic.IsFinalized ? "oc-topic-card oc-topic-card-locked" : "oc-topic-card oc-topic-card-active")">
+                                                <div class="oc-row justify-between">
+                                                    <div class="oc-row-tight min-w-0">
+                                                        <Badge Variant="@(topic.IsFinalized ? BadgeVariant.Success : BadgeVariant.Accent)">@(topic.IsFinalized ? $"话题 {topic.Index} · 已归档 ✓" : $"话题 {topic.Index} · 讨论中")</Badge>
+                                                        <text class="oc-h2 oc-truncate">@topic.Title</text>
+                                                    </div>
+                                                    <text class="oc-caption oc-mono oc-nowrap">@topic.TimeRange</text>
+                                                </div>
+                                                @for (int pi = 0; pi < topic.KeyPoints.Count; pi++)
+                                                {
+                                                    <text @key="@($"pt_{topic.Index}_{pi}")" class="oc-topic-bullet">• @topic.KeyPoints[pi]</text>
+                                                }
+                                                @if (topic.ActionItems.Count > 0)
+                                                {
+                                                    <div class="oc-topic-actions">
+                                                        @for (int ai = 0; ai < topic.ActionItems.Count; ai++)
+                                                        {
+                                                            <text @key="@($"act_{topic.Index}_{ai}")" class="oc-caption">☐ 待办：@topic.ActionItems[ai]</text>
+                                                        }
+                                                    </div>
+                                                }
+                                            </div>
+                                        }
+                                    </div>
+                                }
+                                </div>
+                            </TabsContent>
+                        </Tabs>
+                    </div>
+                </div>
+            </SplitPanels>
+        </div>
+    </ScrollPane>
+
+    <!-- In-App macOS / Desktop Screen Recording Permission Guide Modal (NEVER leaves user guessing!) -->
+    @if (_showPermissionGuide.Value)
+    {
+        <div class="oc-modal-backdrop">
+            <div class="oc-modal-dialog">
+                <div class="oc-pane-head">
+                    <div class="oc-row">
+                        <Icon Document="@ArcIcons.ShieldCheck" Size="16px" />
+                        <text class="oc-h1">开启「录屏与系统录音」权限（仅需 1 次）</text>
+                    </div>
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showPermissionGuide.Value = false)">
+                        <Icon Document="@ArcIcons.X" Size="14px" />
+                        <text>关闭</text>
+                    </Button>
+                </div>
+                <div class="oc-scroll p-4 oc-col gap-3">
+                    <text class="oc-caption">macOS 为保护隐私，首次拒绝或通过终端命令启动时不会反复弹出系统授权框；点下面按钮可直接跳到精确的系统设置页面，不用自己翻设置找：</text>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">第 1 步：打开系统「录屏与系统录音」页面</text>
+                        <text class="oc-caption">点击下方蓝色按钮，系统会自动弹出并前置「隐私与安全性 → 录屏与系统录音」。</text>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">第 2 步：打开对应开关</text>
+                        <text class="oc-caption">在列表中打开：@State.Capture.PermissionTargetAppHint</text>
+                        <text class="oc-caption">如果列表里暂时看不到它，点列表左下角的「+」号手动添加即可。</text>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">第 3 步：返回检测或按系统提示重启一次</text>
+                        <text class="oc-caption">勾完开关后，macOS 可能提示「退出并重新打开」；重启后即可永久正常录屏。若现在急着开会，可直接先切到「仅录音模式」（免录屏权限）。</text>
+                    </div>
+
+                    <div class="oc-row-wrap pt-2 justify-end">
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => { _showPermissionGuide.Value = false; State.Recorder.SetMode(3); })">
+                            <Icon Document="@ArcIcons.Mic" Size="13px" />
+                            <text>先用「仅录音模式」</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = RecheckPermissionAsync())">
+                            <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                            <text>我已开启，重新检测</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => OpenOsPermissionSettingsNow())">
+                            <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                            <text>一键打开系统录屏权限设置</text>
+                        </Button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
+
+    <!-- Beginner Quick Recommendation Guide Modal ("新手怎么选？") -->
+    @if (_showGuide.Value)
+    {
+        <div class="oc-modal-backdrop">
+            <div class="oc-modal-dialog">
+                <div class="oc-pane-head">
+                    <div class="oc-row">
+                        <Icon Document="@ArcIcons.Sparkles" Size="16px" />
+                        <text class="oc-h1">新手方案指南：到底推荐选哪个？</text>
+                    </div>
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showGuide.Value = false)">
+                        <Icon Document="@ArcIcons.X" Size="14px" />
+                        <text>关闭</text>
+                    </Button>
+                </div>
+                <div class="oc-scroll p-4 oc-col gap-3">
+                    <div class="oc-guide-card">
+                        <div class="oc-row">
+                            <Badge Variant="BadgeVariant.Success">★ 闭眼默认最优组合</Badge>
+                            <text class="oc-h2">均衡 15fps + WebRTC AEC3（开）+ 智能降噪 + 本地旗舰双轨</text>
+                        </div>
+                        <text class="oc-caption">第一次用直接点下面「一键套用官方推荐」即可，95% 会议场景最稳、最省心。</text>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">1. 降噪怎么选？</text>
+                        <text class="oc-caption">★ 最推荐【智能降噪 (Auto)】：自动检测低频发闷录音补清晰 EQ + 无损保真降噪，绝不吞字毁音色。</text>
+                        <text class="oc-caption">★ 嘈杂环境强推【DPDFNet (9.8 MB)】：咖啡馆、机械键盘、风扇等重度杂音直接切它（体积小、深度神经去噪）。</text>
+                        <text class="oc-caption">· 备用【GTCRN (0.5 MB) / anlmdn】：老电脑极致省 CPU 或纯净发闷录音保真。</text>
+                        <text class="oc-caption">× 不推荐【关闭降噪】：仅限专业录音室或自带硬件降噪麦克风。</text>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">2. 语音识别怎么选？</text>
+                        <text class="oc-caption">★ 本地最推荐【本地旗舰双轨】：配合 FireRedASR2 CTC + TEN-VAD + CAM++ 声纹，静音零 CPU、中文准确率最高。</text>
+                        <text class="oc-caption">★ 追求商用极限【云端商业通道】：在设置填入火山豆包 / 阿里百炼 / Deepgram 密钥，可达 95%+ 语义纠错精度。</text>
+                        <text class="oc-caption">· 边说边看字选【流式 + 二遍精校】；老电脑选【仅录后精转】。</text>
+                        <text class="oc-caption">× 不推荐日常【极速流式 Zipformer】：小模型遇发闷音容易乱造词，仅作低配电脑备用。</text>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <text class="oc-h2">3. 录制画质怎么选？</text>
+                        <text class="oc-caption">★ 推荐【均衡 15fps】：PPT 与会议文字清晰、体积小；3–4 小时超长会议选【省空间 10fps】；代码/动画演示才需要【高画质 30fps】。</text>
+                    </div>
+
+                    <div class="oc-row-wrap pt-2 justify-end">
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showGuide.Value = false)">
+                            <text>我知道了</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => ApplyRecommendedDefaults())">
+                            <Icon Document="@ArcIcons.Check" Size="13px" />
+                            <text>一键套用全部推荐配置</text>
+                        </Button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
+
+    <!-- Visual Target Thumbnail Picker Modal -->
+    @if (_showPicker.Value)
+    {
+        <div class="oc-modal-backdrop">
+            <div class="oc-modal">
+                <div class="oc-pane-head">
+                    <div class="oc-row">
+                        <Icon Document="@ArcIcons.Layers" Size="15px" />
+                        <text class="oc-h1">@(mode == 1 ? $"选择录制窗口（{targets.Count}）" : $"选择录制显示器（{targets.Count}）")</text>
+                    </div>
+                    <div class="oc-row">
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = OpenPickerAsync())">
+                            <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                            <text>刷新缩略图</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showPicker.Value = false)">
+                            <Icon Document="@ArcIcons.X" Size="14px" />
+                            <text>关闭</text>
+                        </Button>
+                    </div>
+                </div>
+                <div class="oc-scroll">
+                    @if (targets.Count == 0)
+                    {
+                        <div class="oc-empty">
+                            <Icon Document="@ArcIcons.Monitor" Size="24px" />
+                            <text class="oc-h2">未检测到可用屏幕或窗口</text>
+                            <text class="oc-caption">尚未开启系统录屏权限，点击下方按钮即可直达系统设置开启。</text>
+                            <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => { _showPicker.Value = false; OpenPermissionGuideModal(); })">
+                                <Icon Document="@ArcIcons.ShieldCheck" Size="13px" />
+                                <text>打开录屏权限引导</text>
+                            </Button>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="oc-thumb-grid">
+                            @foreach (ScreenRecordingTarget item in targets)
+                            {
+                                bool active = target?.Id == item.Id;
+                                _thumbs.Value.TryGetValue(item.Id, out ImageSource? thumb);
+                                <div @key="item.Id"
+                                     class="@(active ? "oc-thumb-card oc-thumb-card-active" : "oc-thumb-card")"
+                                     @onclick="@(() => SelectTargetAndClose(item))">
+                                    <div class="oc-thumb-box">
+                                        @if (thumb is not null)
+                                        {
+                                            <Image Source="@thumb" Class="w-full h-full object-contain" />
+                                        }
+                                        else
+                                        {
+                                            <text class="oc-caption">窗口已最小化或暂不可抓图</text>
+                                        }
+                                    </div>
+                                    <div class="oc-row">
+                                        <text class="oc-h2 oc-grow oc-truncate">@ShortTargetName(item.Label)</text>
+                                        <Badge Variant="@(active ? BadgeVariant.Accent : BadgeVariant.Outline)">@(active ? "当前 ✓" : $"{item.Width}×{item.Height}")</Badge>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    public AppState State { get; set; } = null!;
+
+    private ScrollController? _pageScroll;
+    private ScrollController PageScroll => _pageScroll ??= new ScrollController();
+    private State<double>? _splitRatio;
+    private State<double> SplitRatioState => _splitRatio ??= new State<double>(0.62);
+    private readonly State<int> _rev = new(0);
+    private readonly State<string> _rightTab = new("notes");
+    private readonly State<bool> _showPicker = new(false);
+    private readonly State<bool> _showPermissionGuide = new(false);
+    private readonly State<bool> _showGuide = new(false);
+    private readonly State<Dictionary<string, ImageSource?>> _thumbs = new([]);
+
+    private static readonly IReadOnlyList<SegmentedOption> _modeOptions =
+    [
+        new("0", "整个屏幕", ArcIcons.Monitor),
+        new("1", "应用窗口", ArcIcons.ExternalLink),
+        new("2", "指定区域", ArcIcons.ScanText),
+        new("3", "仅录音", ArcIcons.Mic)
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _resolutionOptions =
+    [
+        new("1080p", "★ 1080p 全高清（推荐）"),
+        new("720p", "720p 超省空间"),
+        new("1440p", "2K 超清 (1440p)"),
+        new("native", "原始 4K / Retina")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _qualityOptions =
+    [
+        new("balanced", "★ 均衡 15fps（推荐）"),
+        new("compact", "省空间 10fps（超长会）"),
+        new("quality", "流畅 30fps（体积大）")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _asrOptions =
+    [
+        new("balanced", "★ 边说边出 + 二遍旗舰精校（可对比 ① 初稿 vs ② 修订）"),
+        new("sentence", "★ 本地旗舰单遍双轨（FireRedASR2 + TEN-VAD · 最省 CPU）"),
+        new("cloud", "云端商业通道（最高 95%+ · 需填 Key 联网）"),
+        new("offline", "仅录后精转（老电脑录中 0 占用）"),
+        new("fast", "仅一遍流式 Zipformer（最快出字 · 无二遍精校）"),
+        new("off", "关闭转写（仅录屏/录音）")
+    ];
+
+    protected override void OnMount()
+    {
+        State.Recorder.SetViewVisible(true);
+        _ = State.Recorder.RefreshTargetsAsync();
+    }
+
+    protected override void OnUnmount()
+    {
+        State.Recorder.SetViewVisible(false);
+    }
+
+    private void OnSplitRatioChanged(double ratio)
+    {
+        double clamped = Math.Clamp(ratio, 0.46, 0.74);
+        if (Math.Abs(SplitRatioState.Peek() - clamped) > 0.001)
+            SplitRatioState.Value = clamped;
+    }
+
+    private void ScrollToLiveTranscript()
+    {
+        double targetY = Math.Min(650, Math.Max(0, PageScroll.MaxOffset.Y));
+        PageScroll.JumpTo(0, targetY > 0 ? targetY : 650);
+    }
+
+    private async Task ToggleListenOnlyAndScrollAsync()
+    {
+        bool willStart = !State.Recorder.IsListeningOnly.Value;
+        await State.Recorder.ToggleLiveCaptionOnlyAsync();
+        if (willStart && State.Recorder.IsListeningOnly.Value)
+            ScrollToLiveTranscript();
+    }
+
+    private static async Task CopyLiveSummaryAsync(string md)
+    {
+        if (string.IsNullOrWhiteSpace(md)) return;
+        await AppHost.CopyTextAsync(md);
+        AppHost.Toast("已复制实时话题纪要", "Markdown 格式话题纪要已复制到剪贴板。", ToastTone.Success);
+    }
+
+    private void OpenPermissionGuideModal()
+    {
+        _showPermissionGuide.Value = true;
+    }
+
+    private void OpenOsPermissionSettingsNow()
+    {
+        State.Capture.OpenScreenPermissionSettings();
+        AppHost.Toast("已打开系统录屏权限设置", $"请勾选「{State.Capture.PermissionTargetAppHint}」后返回点击「重新检测」", ToastTone.Info);
+    }
+
+    private async Task RecheckPermissionAsync()
+    {
+        await State.Recorder.RefreshTargetsAsync();
+        if (State.Recorder.SelectedTarget.Value is not null)
+        {
+            _showPermissionGuide.Value = false;
+            AppHost.Toast("录屏权限已生效", "已检测到可录制画面，可以直接开始录制！", ToastTone.Success);
+        }
+        else
+        {
+            AppHost.Toast("暂未检测到录屏权限", "若刚在系统设置勾选了开关，请按 macOS 提示退出并重新打开一次本应用。", ToastTone.Warning);
+        }
+        _rev.Value++;
+    }
+
+    private void ApplyRecommendedDefaults()
+    {
+        AppSettings cfg = State.Settings;
+        cfg.IncludeSystemAudio = true;
+        cfg.IncludeMicrophone = true;
+        cfg.ResolutionPreset = "1080p";
+        cfg.QualityPreset = "balanced";
+        cfg.Fps = 15;
+        cfg.AsrMode = "sentence";
+        cfg.Dsp.EnableAec = true;
+        cfg.Dsp.LiveDenoiseMode = DenoiseMode.Auto;
+        cfg.Dsp.FileDenoiseMode = DenoiseMode.Auto;
+        cfg.Dsp.EnableAutoClarityEq = true;
+        cfg.Dsp.EnableLoudnorm = true;
+        cfg.Dsp.PreferTenVad = true;
+        cfg.Dsp.VadProfile = VadProfile.MeetingRobust;
+        cfg.Save();
+        State.Recorder.ApplyHardwarePreferences();
+        State.Recorder.OnAsrModeChanged();
+        State.Recorder.SyncAudioMonitors();
+        _showGuide.Value = false;
+        AppHost.Toast("已套用官方最佳推荐组合", "均衡 15fps · WebRTC AEC3 · 智能降噪 · 本地旗舰双轨", ToastTone.Success);
+        _rev.Value++;
+    }
+
+    private void OnShowPreviewChanged(bool enabled)
+    {
+        State.Settings.ShowPreview = enabled;
+        State.Settings.Save();
+        State.Recorder.SyncPreviewNow();
+        _rev.Value++;
+    }
+
+    private void OnModeChanged(string value)
+    {
+        if (int.TryParse(value, out int m))
+            State.Recorder.SetMode(m);
+    }
+
+    private void OnTargetSelected(string id)
+    {
+        ScreenRecordingTarget? found = State.Recorder.Targets.Value.FirstOrDefault(t => t.Id == id);
+        if (found is not null)
+            State.Recorder.SelectTarget(found);
+    }
+
+    private void OnQualityChanged(string preset)
+    {
+        State.Settings.QualityPreset = preset;
+        State.Settings.Fps = preset switch { "compact" => 10, "quality" => 30, _ => 15 };
+        State.Settings.Save();
+        _rev.Value++;
+    }
+
+    private void OnResolutionChanged(string preset)
+    {
+        State.Settings.ResolutionPreset = preset;
+        State.Settings.Save();
+        State.Recorder.ApplyHardwarePreferences();
+        _rev.Value++;
+    }
+
+    private void OnSystemAudioChanged(bool enabled)
+    {
+        State.Settings.IncludeSystemAudio = enabled;
+        State.Settings.Save();
+        State.Recorder.SyncAudioMonitors();
+        _rev.Value++;
+    }
+
+    private void OnMicAudioChanged(bool enabled)
+    {
+        State.Settings.IncludeMicrophone = enabled;
+        State.Settings.Save();
+        State.Recorder.SyncAudioMonitors();
+        _rev.Value++;
+    }
+
+    private void OnMicMultiSpeakerChanged(bool multi)
+    {
+        State.Settings.MicSpeakerMode = multi ? MicSpeakerMode.MultiPersonRoom : MicSpeakerMode.SingleUserMe;
+        State.Settings.Save();
+        State.Recorder.SyncAudioMonitors();
+        _rev.Value++;
+        AppHost.Toast(
+            multi ? "已开启麦克风多人声纹分人" : "已切换为单人麦克风模式",
+            multi ? "将自动区分「说话人 1/2…」并匹配音色库中的已知姓名。" : "麦克风将固定标注为本人姓名。",
+            ToastTone.Info);
+    }
+
+    private void ToggleSessionVoiceprint(string profileId)
+    {
+        var next = new HashSet<string>(State.Recorder.SelectedVoiceprintIds.Peek(), StringComparer.Ordinal);
+        if (!next.Add(profileId)) next.Remove(profileId);
+        State.Recorder.SelectedVoiceprintIds.Value = next;
+        if (State.Recorder.IsRecording.Value || State.Recorder.IsListeningOnly.Value)
+            State.Recorder.SyncAudioMonitors();
+    }
+
+    private void OnAecToggled(bool enabled)
+    {
+        State.Settings.Dsp.EnableAec = enabled;
+        State.Settings.Save();
+        State.Recorder.ApplyHardwarePreferences();
+        _rev.Value++;
+    }
+
+    private void CycleLiveDenoiseMode()
+    {
+        DenoiseMode next = State.Settings.Dsp.LiveDenoiseMode switch
+        {
+            DenoiseMode.Auto => DenoiseMode.NeuralDpdfnet,
+            DenoiseMode.NeuralDpdfnet => DenoiseMode.NeuralGtcrn,
+            DenoiseMode.NeuralGtcrn => DenoiseMode.Anlmdn,
+            DenoiseMode.Anlmdn => DenoiseMode.Off,
+            _ => DenoiseMode.Auto
+        };
+        State.Settings.Dsp.LiveDenoiseMode = next;
+        State.Settings.Save();
+        AppHost.Toast("实时降噪档位已切换", DenoiseTag(next), ToastTone.Info);
+        _rev.Value++;
+    }
+
+    private void OnAsrModeChanged(string mode)
+    {
+        State.Settings.AsrMode = mode;
+        State.Settings.Save();
+        State.Recorder.OnAsrModeChanged();
+        _rev.Value++;
+    }
+
+    private async Task OnPrimaryRecordClickAsync()
+    {
+        RecordingEngine r = State.Recorder;
+        if (r.Mode.Value != 3 && (!State.Capture.ScreenRecorder.HasPermission || r.SelectedTarget.Value is null))
+        {
+            _ = State.Capture.ScreenRecorder.RequestPermission();
+            await r.RefreshTargetsAsync();
+            if (!State.Capture.ScreenRecorder.HasPermission || r.SelectedTarget.Value is null)
+            {
+                _showPermissionGuide.Value = true;
+                State.Capture.OpenScreenPermissionSettings();
+                return;
+            }
+        }
+        await r.StartAsync();
+    }
+
+    private void InsertTimestampIntoNotes()
+    {
+        string stamp = State.Recorder.IsRecording.Value
+            ? $"[{State.Recorder.DurationText.Value}] "
+            : $"[{DateTime.Now:HH:mm:ss}] ";
+        string existing = State.Recorder.MeetingNotes;
+        State.Recorder.MeetingNotes = string.IsNullOrEmpty(existing)
+            ? stamp
+            : existing.EndsWith('\n') ? existing + stamp : existing + "\n" + stamp;
+        _rev.Value++;
+    }
+
+    private void SelectTargetAndClose(ScreenRecordingTarget item)
+    {
+        State.Recorder.SelectTarget(item);
+        _showPicker.Value = false;
+    }
+
+    private async Task StopAndNotifyAsync()
+    {
+        MeetingMeta? saved = await State.Recorder.StopAsync();
+        if (saved is not null)
+            AppHost.Toast("录制已保存", $"{saved.Title} · {saved.DurationLabel}", ToastTone.Success);
+    }
+
+    private async Task OpenPickerAsync()
+    {
+        _showPicker.Value = true;
+        _thumbs.Value = [];
+        await State.Recorder.RefreshTargetsAsync();
+        List<ScreenRecordingTarget> targets = State.Recorder.Targets.Value.ToList();
+        var bag = new System.Collections.Concurrent.ConcurrentDictionary<string, ImageSource?>(StringComparer.Ordinal);
+        int completed = 0;
+
+        await Parallel.ForEachAsync(
+            targets,
+            new ParallelOptions { MaxDegreeOfParallelism = 4 },
+            (t, ct) =>
+            {
+                if (!_showPicker.Peek()) return ValueTask.CompletedTask;
+                CapturedThumbnailImage? raw = State.Capture.CaptureTargetThumbnail(t);
+                ImageSource? img = raw is { Width: > 0, Height: > 0, RgbaPixels.Length: > 0 }
+                    ? ImageSource.FromBitmap(AwAUI.Graphics.Bitmap.FromRgbaUnpremultiplied(raw.RgbaPixels, new AwAUI.PixelSize(raw.Width, raw.Height)))
+                    : null;
+                bag[t.Id] = img;
+                int done = Interlocked.Increment(ref completed);
+                // Stream thumbnails progressively into the picker UI so windows never stall waiting for the slowest app.
+                if (done <= 4 || done % 3 == 0 || done == targets.Count)
+                {
+                    var snap = new Dictionary<string, ImageSource?>(bag, StringComparer.Ordinal);
+                    UiDispatcher.Post(() => _thumbs.Value = snap);
+                }
+                return ValueTask.CompletedTask;
+            });
+
+        UiDispatcher.Post(() => _thumbs.Value = new Dictionary<string, ImageSource?>(bag, StringComparer.Ordinal));
+    }
+
+    private async Task PickRegionAsync()
+    {
+        ScreenRecordingTarget? target = State.Recorder.SelectedTarget.Value;
+        int maxW = target?.Width ?? 1920;
+        int maxH = target?.Height ?? 1080;
+        ScreenRecordingRegion? picked = await State.Capture.PickRegionAsync(maxW, maxH);
+        if (picked is not null)
+        {
+            State.Recorder.RegionX = picked.X.ToString(CultureInfo.InvariantCulture);
+            State.Recorder.RegionY = picked.Y.ToString(CultureInfo.InvariantCulture);
+            State.Recorder.RegionWidth = picked.Width.ToString(CultureInfo.InvariantCulture);
+            State.Recorder.RegionHeight = picked.Height.ToString(CultureInfo.InvariantCulture);
+            if (State.Recorder.IsRecording.Value)
+                await State.Recorder.SwitchVideoSourceAsync($"已零中断框选新区域 {picked.Width}×{picked.Height}");
+            else
+                State.Recorder.SyncPreviewNow();
+            _rev.Value++;
+        }
+    }
+
+    private static string ShortTargetName(string label)
+    {
+        int sep = label.LastIndexOf(" · ", StringComparison.Ordinal);
+        return sep > 0 ? label[..sep] : label;
+    }
+
+    private static string DenoiseTag(DenoiseMode mode) => mode switch
+    {
+        DenoiseMode.NeuralDpdfnet => "★ DPDFNet 深度 (9.8MB)",
+        DenoiseMode.NeuralGtcrn => "GTCRN 轻量 (0.5MB)",
+        DenoiseMode.Anlmdn => "anlmdn 无损保真",
+        DenoiseMode.Off => "降噪关（不推荐）",
+        _ => "★ 智能降噪 (推荐)"
+    };
+}

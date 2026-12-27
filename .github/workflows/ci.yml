@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
@@ -13,21 +20,43 @@ env:
 
 jobs:
   build-and-test:
-    name: win-x64
-    runs-on: windows-latest
+    name: Build & Test (${{ matrix.target_os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_os: macOS
+          - os: windows-latest
+            target_os: Windows
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-          include-prerelease: true
+          cache: true
+          cache-dependency-path: |
+            Directory.Packages.props
+            Directory.Build.props
+            **/*.csproj
+
+      - name: Show toolchain info
+        shell: bash
+        run: |
+          dotnet --version
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            swiftc --version
+          fi
 
       - name: Restore solution
-        run: dotnet restore OpenCap.slnx
+        run: dotnet restore OpenCap.slnx -p:OpenCapTargetOS=${{ matrix.target_os }}
 
       - name: Build solution (Release)
-        run: dotnet build OpenCap.slnx -c Release --no-restore
+        run: dotnet build OpenCap.slnx -c Release --no-restore -p:OpenCapTargetOS=${{ matrix.target_os }}
 
-      - name: Run unit and integration tests
-        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build
+      - name: Run unit & integration tests
+        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build -p:OpenCapTargetOS=${{ matrix.target_os }} --verbosity normal

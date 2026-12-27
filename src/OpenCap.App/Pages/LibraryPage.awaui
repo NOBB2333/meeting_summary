@@ -1,0 +1,1540 @@
+@namespace OpenCap.App.Shell.Pages
+
+<div class="oc-page">
+    @{
+        _ = _rev.Value;
+        _ = State.MeetingsRev.Value;
+        IReadOnlyList<MeetingMeta> allMeetings = State.Meetings.Value;
+
+        MeetingMeta? stateSel = State.SelectedMeeting.Value;
+        if (stateSel is not null && stateSel.FolderPath != _loadedFolder)
+        {
+            LoadMeeting(stateSel);
+        }
+        else if (stateSel is null && allMeetings.Count > 0 && _detail is null)
+        {
+            MeetingMeta first = allMeetings[0];
+            UiDispatcher.Post(() => State.SelectedMeeting.Value = first);
+        }
+
+        MeetingDetail? detail = _detail;
+        List<MeetingListEntry> masterEntries = BuildMasterEntries(allMeetings, detail?.Meta);
+        string tab = _tab.Value;
+        bool busy = _busy.Value;
+        bool isPlaying = _isPlaying.Value;
+        double posSec = _positionSec.Value;
+        double durSec = Math.Max(_durationSec.Value, detail?.Meta.DurationSeconds ?? 0);
+        bool hasMedia = _hasMedia.Value;
+        bool hasVideo = hasMedia && detail is not null && IsVideoFile(detail.Meta.MediaPath);
+    }
+
+    <SplitPanels InitialRatio="0.26" MinRatio="0.18" MaxRatio="0.42" Class="flex-1 min-h-0">
+        <div class="oc-lib-master">
+            <div class="oc-master-search">
+                <SearchField Value="@_query.Value"
+                             ValueChanged="@OnQueryChanged"
+                             Placeholder="搜索标题、逐字稿、纪要…"
+                             Size="ControlSize.Small"
+                             Class="flex-1" />
+            </div>
+            <div class="oc-master-controls">
+                <SegmentedControl Size="ControlSize.Small"
+                                  Options="@_groupModeOptions"
+                                  Value="@_groupMode.Value"
+                                  ValueChanged="@(v => { _groupMode.Value = v; _rev.Value++; })" />
+                <div class="oc-row-tight">
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(e => _ = ImportMediaAsync())">
+                        <Icon Document="@ArcIcons.Upload" Size="13px" />
+                    </Button>
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.RefreshLibrary())">
+                        <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                    </Button>
+                </div>
+            </div>
+
+            <VirtualizedMeetingList Entries="@masterEntries"
+                                    OnSelectMeeting="@OnSelectMeeting"
+                                    OnToggleGroup="@OnToggleMonthGroup" />
+        </div>
+
+        <div class="oc-lib-studio">
+                @if (detail is null)
+                {
+                    <div class="oc-empty">
+                        <div class="oc-icon-box">
+                            <Icon Document="@ArcIcons.FileText" Size="22px" />
+                        </div>
+                        <text class="oc-h1">选择一场会议开始剪辑与复盘</text>
+                        <text class="oc-caption">支持原生跨平台音视频回放、交互式波形定位、文字快剪、AI 多轮对话与双轨声纹分析。</text>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = ImportMediaAsync())">
+                            <Icon Document="@ArcIcons.Upload" Size="13px" />
+                            <text>导入音视频文件</text>
+                        </Button>
+                    </div>
+                }
+                else
+                {
+                    MeetingMeta meta = detail.Meta;
+                    List<SimpleSegment> segs = detail.Segments;
+                    int totalCount = segs.Count;
+                    int delCount = segs.Count(s => s.Deleted);
+                    int keepCount = totalCount - delCount;
+                    var deletedRanges = segs.Where(s => s.Deleted)
+                        .Select(s => (s.StartMs, s.EndMs > s.StartMs ? s.EndMs : s.StartMs + 2000))
+                        .ToList();
+
+                    <!-- 54px Compact Studio Header -->
+                    <div class="oc-studio-head">
+                        <div class="oc-col-tight items-start min-w-0 flex-1">
+                            <InlineEdit Value="@meta.Title"
+                                        ValueChanged="@(v => CommitTitleRename(meta, v))"
+                                        Placeholder="未命名会议"
+                                        Class="oc-h1 self-start text-left" />
+                            <text class="oc-caption oc-tabular oc-truncate">@($"{meta.CreatedAt:yyyy-MM-dd HH:mm} · {meta.DurationLabel} · {meta.SizeLabel} · {totalCount} 句")@(delCount > 0 ? $"（已标记剪掉 {delCount} 句）" : "")</text>
+                        </div>
+                        <div class="oc-row shrink-0">
+                            @if (hasMedia)
+                            {
+                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.SendToTranscribe(meta.MediaPath))">
+                                    <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                                    <text>重新转写</text>
+                                </Button>
+                            }
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(meta.FolderPath, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>文件夹</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(e => _ = DeleteCurrentAsync(meta))">
+                                <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                            </Button>
+                        </div>
+                    </div>
+
+                    <!-- Native Cross-Platform AwAUI.Media Player & Interactive Waveform Deck -->
+                    @if (hasMedia)
+                    {
+                        <div class="oc-player-deck">
+                            <div class="@(hasVideo && _showVideo.Value ? "oc-video-stage" : "hidden")">
+                                <Video Controller="@_media"
+                                       Source="@_mediaSource.Value"
+                                       Stretch="VideoStretch.Uniform"
+                                       ShowControls="false"
+                                       SuppressNativeView="@(_modalOpen.Value || !hasVideo || !_showVideo.Value)"
+                                       Class="w-full h-full"
+                                       OnStateChanged="@OnMediaStateChanged"
+                                       OnPositionChanged="@OnMediaPositionChanged"
+                                       OnDurationChanged="@OnMediaDurationChanged"
+                                       OnError="@OnMediaError" />
+                            </div>
+
+                            <InteractiveWaveformLeaf Media="@_media"
+                                                     Peaks="@_waveformPeaks.Value"
+                                                     DurationSeconds="@durSec"
+                                                     DeletedRanges="@deletedRanges"
+                                                     LoopStartSeconds="@_loopStartSec.Value"
+                                                     LoopEndSeconds="@_loopEndSec.Value"
+                                                     IsDark="@State.IsDark.Value"
+                                                     Revision="@_rev.Value"
+                                                     OnSeek="@SeekToSeconds" />
+
+                            <div class="oc-row-wrap">
+                                <div class="oc-row-tight">
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(-5))">
+                                        <Icon Document="@ArcIcons.RotateCcw" Size="13px" />
+                                        <text>-5s</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => TogglePlayPause())">
+                                        <Icon Document="@(isPlaying ? ArcIcons.Pause : ArcIcons.Play)" Size="13px" />
+                                        <text>@(isPlaying ? "暂停" : "播放")</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(5))">
+                                        <Icon Document="@ArcIcons.RotateCw" Size="13px" />
+                                        <text>+5s</text>
+                                    </Button>
+                                </div>
+
+                                <text class="oc-mono text-xs oc-nowrap">@($"{FormatSec(posSec)} / {FormatSec(durSec)}")</text>
+
+                                <div class="oc-row-tight">
+                                    <Button Variant="@(_loopStartSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointA())">
+                                        <text>@(_loopStartSec.Value.HasValue ? $"A {FormatSec(_loopStartSec.Value.Value)}" : "设 A")</text>
+                                    </Button>
+                                    <Button Variant="@(_loopEndSec.Value.HasValue ? ButtonVariant.Secondary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => SetLoopPointB())">
+                                        <text>@(_loopEndSec.Value.HasValue ? $"B {FormatSec(_loopEndSec.Value.Value)}" : "设 B")</text>
+                                    </Button>
+                                    <Button Variant="@(_loopEnabled.Value ? ButtonVariant.Primary : ButtonVariant.Ghost)" Size="ControlSize.Small" OnClick="@(_ => ToggleLoop())">
+                                        <text>@(_loopEnabled.Value ? "循环开" : "循环")</text>
+                                    </Button>
+                                </div>
+
+                                <div class="oc-grow"></div>
+
+                                <Select Size="ControlSize.Small"
+                                        Options="@_speedOptions"
+                                        Value="@_speedValue.Value"
+                                        ValueChanged="@OnSpeedChanged"
+                                        Class="w-20" />
+
+                                <div class="oc-row-tight w-28">
+                                    <Icon Document="@ArcIcons.Volume2" Size="13px" Class="shrink-0" />
+                                    <Slider Min="0" Max="100" Step="2" Value="@_volume.Value" ValueChanged="@OnVolumeChanged" Class="flex-1" />
+                                </div>
+
+                                <Switch Label="跟随字幕" Checked="@_followPlayback.Value" CheckedChanged="@(v => _followPlayback.Value = v)" />
+
+                                @if (hasVideo)
+                                {
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showVideo.Value = !_showVideo.Value)">
+                                        <Icon Document="@(_showVideo.Value ? ArcIcons.EyeOff : ArcIcons.Eye)" Size="13px" />
+                                        <text>@(_showVideo.Value ? "隐画面" : "显画面")</text>
+                                    </Button>
+                                }
+                            </div>
+                        </div>
+                    }
+
+                    <!-- Clean Two-Row Studio Tabs & Contextual Action Toolbar (zero right-edge clipping!) -->
+                    <div class="oc-studio-tabs">
+                        <SegmentedControl Size="ControlSize.Small"
+                                          Options="@_studioTabs"
+                                          Value="@tab"
+                                          ValueChanged="@(v => { _tab.Value = v; _rev.Value++; })" />
+
+                        <div class="oc-row-tight shrink-0">
+                            @if (busy)
+                            {
+                                <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => _cts?.Cancel())">
+                                    <Icon Document="@ArcIcons.X" Size="12px" />
+                                    <text>取消</text>
+                                </Button>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(_status.Value) && tab != "transcript")
+                            {
+                                <text class="oc-caption oc-truncate max-w-64">@_status.Value</text>
+                            }
+                        </div>
+                    </div>
+
+                    @if (tab == "transcript")
+                    {
+                        <div class="oc-studio-toolbar">
+                            <Badge Variant="BadgeVariant.Outline">@($"保留 {keepCount}/{totalCount}")</Badge>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(_ => MarkFillers(detail))">
+                                <Icon Document="@ArcIcons.Eraser" Size="13px" />
+                                <text>标口水词</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(e => _ = GenerateBilingualAsync(detail))">
+                                <Icon Document="@ArcIcons.Languages" Size="13px" />
+                                <text>双语字幕</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(e => _ = RunContextCorrectAsync(detail))">
+                                <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                <text>AI 校对</text>
+                            </Button>
+                            @if (_hasCorrectionSnapshot.Value)
+                            {
+                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => RevertCorrection(detail))">
+                                    <Icon Document="@ArcIcons.Undo2" Size="13px" />
+                                    <text>撤销校对</text>
+                                </Button>
+                            }
+                            <div class="oc-grow"></div>
+                            <Button Variant="@(delCount > 0 ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                                    Size="ControlSize.Small"
+                                    Disabled="@(busy || !hasMedia || keepCount == 0)"
+                                    OnClick="@(e => _ = TrimByTextAsync(detail))">
+                                <Icon Document="@ArcIcons.Download" Size="13px" />
+                                <text>@(delCount > 0 ? $"导出剪辑(-{delCount})" : "导出剪辑")</text>
+                            </Button>
+                            <MenuDropdownButton Label="导出"
+                                                Items="@BuildExportMenuItems(detail, hasMedia)"
+                                                Disabled="@busy"
+                                                OpenChanged="@(o => _modalOpen.Value = o)" />
+                        </div>
+                    }
+
+                    @if (!string.IsNullOrWhiteSpace(_status.Value) && tab == "transcript")
+                    {
+                        <div class="px-4 py-1 border-b border-border-subtle bg-surface-muted">
+                            <text class="oc-caption">@_status.Value</text>
+                        </div>
+                    }
+
+                    <!-- Studio Tab Body -->
+                    <div class="oc-studio-body">
+                        @if (tab == "transcript")
+                        {
+                            @if (segs.Count == 0)
+                            {
+                                <div class="oc-empty">
+                                    <div class="oc-icon-box">
+                                        <Icon Document="@ArcIcons.ScanText" Size="20px" />
+                                    </div>
+                                    <text class="oc-h2">当前会议暂无逐字稿</text>
+                                    <text class="oc-caption">使用本地离线模型或云端通道转写后，即可点击时间戳定位播放并进行文字快剪。</text>
+                                    @if (hasMedia)
+                                    {
+                                        <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => State.SendToTranscribe(meta.MediaPath))">
+                                            <Icon Document="@ArcIcons.FilePlay" Size="13px" />
+                                            <text>立即去转写</text>
+                                        </Button>
+                                    }
+                                </div>
+                            }
+                            else
+                            {
+                                <VirtualizedTranscriptEditor Segments="@segs"
+                                                             ActiveSegmentId="@_activeSegId.Value"
+                                                             EditingSegmentId="@_editingSegId.Value"
+                                                             EditDraft="@_segTextDraft.Value"
+                                                             FollowPlayback="@_followPlayback.Value"
+                                                             Revision="@_rev.Value"
+                                                             OnToggleKeep="@((s, keep) => ToggleSegmentKeep(detail, s, keep))"
+                                                             OnSeekToSegment="@SeekToSegment"
+                                                             OnBeginEdit="@BeginSegmentEdit"
+                                                             OnEditDraftChanged="@(v => _segTextDraft.Value = v)"
+                                                             OnCommitEdit="@(s => CommitSegmentEdit(detail, s))"
+                                                             OnCancelEdit="@CancelSegmentEdit" />
+                            }
+                        }
+                        else if (tab == "ai")
+                        {
+                            AiProfile activeProfile = State.Settings.EnsureActiveAiProfile();
+                            var profileOptions = State.Settings.AiProfiles
+                                .Select(p => new SelectOption(p.Id, $"{p.Name} · {p.Model}"))
+                                .ToArray();
+                            bool editSum = _editSummary.Value;
+                            bool hasSummary = !string.IsNullOrWhiteSpace(detail.SummaryMarkdown);
+
+                            <SplitPanels InitialRatio="0.54" MinRatio="0.34" MaxRatio="0.72" Class="flex-1 min-h-0">
+                                <div class="flex flex-col h-full border-r border-border-subtle">
+                                    <div class="oc-pane-head">
+                                        <div class="oc-row-wrap">
+                                            <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" Disabled="@(busy || segs.Count == 0)" IsLoading="@busy" OnClick="@(e => _ = GenerateSummaryAsync(detail))">
+                                                <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                                <text>生成纪要</text>
+                                            </Button>
+                                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _editSummary.Value = !editSum)">
+                                                <Icon Document="@ArcIcons.Pencil" Size="13px" />
+                                                <text>@(editSum ? "预览" : "编辑")</text>
+                                            </Button>
+                                            <CopyButton Text="@detail.SummaryMarkdown" Label="复制" CopiedLabel="已复制" Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(!hasSummary)" />
+                                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(!hasSummary)" OnClick="@(e => _ = ExportSummaryAsync(detail, "md"))">
+                                                <text>MD</text>
+                                            </Button>
+                                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(!hasSummary)" OnClick="@(e => _ = ExportSummaryAsync(detail, "docx"))">
+                                                <text>DOCX</text>
+                                            </Button>
+                                        </div>
+                                    </div>
+                                    <div class="oc-pane-subbar">
+                                        <text class="oc-caption">AI 配置</text>
+                                        <div class="oc-grow">
+                                            <Select Size="ControlSize.Small"
+                                                    Options="@profileOptions"
+                                                    Value="@activeProfile.Id"
+                                                    ValueChanged="@OnAiProfileSelected"
+                                                    Class="w-full" />
+                                        </div>
+                                    </div>
+
+                                    @if (editSum)
+                                    {
+                                        <div class="flex flex-col flex-1 min-h-0 p-3">
+                                            <Textarea Value="@detail.SummaryMarkdown"
+                                                      ValueChanged="@(v => SaveSummaryInline(detail, v))"
+                                                      Placeholder="编辑 Markdown 会议纪要…"
+                                                      Rows="18"
+                                                      Class="flex-1 min-h-0" />
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <div class="oc-scroll p-4">
+                                            @if (hasSummary)
+                                            {
+                                                <Markdown Text="@detail.SummaryMarkdown" />
+                                            }
+                                            else
+                                            {
+                                                <div class="oc-empty">
+                                                    <div class="oc-icon-box">
+                                                        <Icon Document="@ArcIcons.Sparkles" Size="20px" />
+                                                    </div>
+                                                    <text class="oc-h2">尚未生成会议纪要</text>
+                                                    <text class="oc-caption">点击左上角「生成纪要」，或在右侧与 AI 就本场会议多轮对话。仅发送纯文字逐字稿，绝不上传音视频。</text>
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+
+                                <div class="flex flex-col h-full">
+                                    <div class="oc-pane-head">
+                                        <div class="oc-row-tight">
+                                            <Icon Document="@ArcIcons.MessageSquare" Size="14px" />
+                                            <text class="oc-h2">会议 AI 多轮问答</text>
+                                        </div>
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(_chatMessages.Value.Count == 0)" OnClick="@(_ => _chatMessages.Value = [])">
+                                            <text>清空对话</text>
+                                        </Button>
+                                    </div>
+
+                                    <div class="oc-row-wrap px-3 py-2 border-b border-border-subtle bg-surface-muted">
+                                        @foreach (string chip in _quickPrompts)
+                                        {
+                                            string capturedChip = chip;
+                                            <Button @key="capturedChip" Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@(busy || segs.Count == 0)" OnClick="@(e => _ = SendChatPromptAsync(detail, capturedChip))">
+                                                <text>@capturedChip</text>
+                                            </Button>
+                                        }
+                                    </div>
+
+                                    <ChatThread Messages="@_chatMessages.Value"
+                                                Participants="@_chatParticipants"
+                                                CurrentUserId="user"
+                                                Placeholder="针对本场会议内容提问（如：整理行动项与风险点）…"
+                                                IsComposerVisible="true"
+                                                IsAttachmentEnabled="false"
+                                                MessageFormat="ChatMessageFormat.Markdown"
+                                                Class="flex-1 min-h-0"
+                                                OnSendRequested="@(e => HandleChatSend(detail, e))" />
+                                </div>
+                            </SplitPanels>
+                        }
+                        else if (tab == "speakers")
+                        {
+                            IReadOnlyList<InstalledSpeakerModels> spkModels = State.SpeakerModels.Value;
+                            var speakerGroups = segs
+                                .Where(s => !string.IsNullOrWhiteSpace(s.Speaker))
+                                .GroupBy(s => s.Speaker)
+                                .OrderByDescending(g => g.Count())
+                                .ToList();
+                            bool hasDualTracks = _hasDualTracks.Value;
+
+                            <div class="flex flex-col flex-1 min-h-0">
+                                <div class="oc-pane-head">
+                                    <div class="oc-row-wrap">
+                                        <Switch Label="含麦克风多人声纹"
+                                                Checked="@_diarizeAllTracks.Value"
+                                                CheckedChanged="@(v => _diarizeAllTracks.Value = v)" />
+                                        <text class="oc-caption">人数（0=自动）</text>
+                                        <NumberField Value="@_speakerCount.Value"
+                                                     ValueChanged="@(v => _speakerCount.Value = Math.Clamp((int)Math.Round(v), 0, 20))"
+                                                     Min="0"
+                                                     Max="20"
+                                                     Step="1"
+                                                     ShowSteppers="true"
+                                                     Size="ControlSize.Small"
+                                                     Class="w-28" />
+                                    </div>
+                                    <div class="oc-row-wrap">
+                                        <Button Variant="ButtonVariant.Primary"
+                                                Size="ControlSize.Small"
+                                                Disabled="@(busy || !hasMedia || spkModels.Count == 0 || segs.Count == 0)"
+                                                IsLoading="@busy"
+                                                OnClick="@(e => _ = AnalyzeSpeakersAsync(detail, spkModels.FirstOrDefault()))">
+                                            <Icon Document="@ArcIcons.Users" Size="13px" />
+                                            <text>分析说话人</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Ghost"
+                                                Size="ControlSize.Small"
+                                                OnClick="@(_ => { State.PendingSettingsTab = "voiceprints"; State.ActivePage.Value = StudioPage.Settings; })">
+                                            <text>@($"音色库({State.VoiceprintProfiles.Value.Count})")</text>
+                                        </Button>
+                                        <CopyButton Text="@BuildSpeakerTranscriptText(segs)" Label="复制带说话人全文" CopiedLabel="已复制" Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(segs.Count == 0)" />
+                                    </div>
+                                </div>
+
+                                <div class="oc-scroll p-4">
+                                    @if (speakerGroups.Count == 0)
+                                    {
+                                        <div class="oc-empty">
+                                            <div class="oc-icon-box">
+                                                <Icon Document="@ArcIcons.Users" Size="20px" />
+                                            </div>
+                                            <text class="oc-h2">尚未标注说话人</text>
+                                            <text class="oc-caption">@(spkModels.Count > 0 ? "点击上方「分析说话人」会自动区分多人并匹配音色库；如果是单麦克风录了多人对话/视频，请打开左上角「含麦克风多人声纹」。" : "请先在「设置 → 模型中心」下载 CAM++ 说话人模型。")</text>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        IReadOnlyList<VoiceprintProfile> knownVps = State.VoiceprintProfiles.Value;
+                                        var vpPickOptions = knownVps
+                                            .Select(v => new SelectOption(v.Name, $"绑定音色：{v.Name}"))
+                                            .ToArray();
+
+                                        <div class="oc-col max-w-3xl">
+                                            <text class="oc-caption">提示：把「说话人 1」改成真实姓名、或直接从右侧下拉框绑定音色库已有成员，都会自动记住/融合声纹，以后录制进来自动认出！</text>
+                                            @foreach (var grp in speakerGroups)
+                                            {
+                                                string spk = grp.Key;
+                                                int count = grp.Count();
+                                                string sampleQuote = string.Join(" / ", grp
+                                                    .Where(s => !string.IsNullOrWhiteSpace(s.Text))
+                                                    .Take(2)
+                                                    .Select(s => s.Text.Length > 26 ? s.Text[..26] + "…" : s.Text));
+                                                bool enrolled = knownVps.Any(v => string.Equals(v.Name, spk, StringComparison.OrdinalIgnoreCase));
+                                                <div @key="spk" class="oc-model-row">
+                                                    <div class="@SpeakerPalette.PillClass(spk)">
+                                                        <text>@spk</text>
+                                                    </div>
+                                                    <div class="oc-col-tight oc-grow min-w-0">
+                                                        <InlineEdit Value="@spk"
+                                                                    ValueChanged="@(newName => RenameSpeaker(detail, spk, newName))"
+                                                                    Placeholder="输入真实姓名…"
+                                                                    Class="self-start text-left" />
+                                                        @if (!string.IsNullOrWhiteSpace(sampleQuote))
+                                                        {
+                                                            <text class="oc-caption oc-truncate">例句：@sampleQuote</text>
+                                                        }
+                                                    </div>
+                                                    <Badge Variant="BadgeVariant.Outline">@($"{count} 句")</Badge>
+                                                    @if (vpPickOptions.Length > 0)
+                                                    {
+                                                        <Select Size="ControlSize.Small"
+                                                                Disabled="@busy"
+                                                                Options="@vpPickOptions"
+                                                                Value="@(enrolled ? spk : "")"
+                                                                ValueChanged="@(pickedName => RenameSpeaker(detail, spk, pickedName))"
+                                                                Placeholder="从音色库选人…"
+                                                                Class="w-36" />
+                                                    }
+                                                    <Button Variant="@(enrolled ? ButtonVariant.Ghost : ButtonVariant.Secondary)"
+                                                            Size="ControlSize.Small"
+                                                            Disabled="@(busy || !hasMedia || spkModels.Count == 0)"
+                                                            OnClick="@(e => _ = EnrollSpeakerFromMeetingAsync(detail, spk, spkModels.FirstOrDefault()))">
+                                                        <Icon Document="@ArcIcons.Users" Size="13px" />
+                                                        <text>@(enrolled ? "更新音色 ✓" : "存入音色库")</text>
+                                                    </Button>
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+                            </div>
+                        }
+                        else if (tab == "splice")
+                        {
+                            List<string> clips = _spliceClips.Value;
+                            <div class="flex flex-col flex-1 min-h-0">
+                                <div class="oc-pane-head">
+                                    <text class="oc-h2">多段音视频拼接（已添加 @clips.Count 段）</text>
+                                    <div class="oc-row-tight">
+                                        @if (hasMedia)
+                                        {
+                                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => AddClipPath(meta.MediaPath))">
+                                                <Icon Document="@ArcIcons.Plus" Size="13px" />
+                                                <text>加入当前会议</text>
+                                            </Button>
+                                        }
+                                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@busy" OnClick="@(e => _ = AddSpliceFilesAsync())">
+                                            <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                            <text>添加文件</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(busy || clips.Count == 0)" OnClick="@(_ => _spliceClips.Value = [])">
+                                            <text>清空</text>
+                                        </Button>
+                                        <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" Disabled="@(busy || clips.Count < 2)" IsLoading="@busy" OnClick="@(e => _ = RunSpliceAsync())">
+                                            <Icon Document="@ArcIcons.Download" Size="13px" />
+                                            <text>一键拼接导出</text>
+                                        </Button>
+                                    </div>
+                                </div>
+                                <div class="oc-scroll p-4">
+                                    @if (clips.Count == 0)
+                                    {
+                                        <div class="oc-empty">
+                                            <div class="oc-icon-box">
+                                                <Icon Document="@ArcIcons.Layers" Size="20px" />
+                                            </div>
+                                            <text class="oc-h2">多段音视频无缝拼接</text>
+                                            <text class="oc-caption">添加 2 个及以上录屏或音频文件，排序后由 FFmpeg 自动统一分辨率与采样率合并导出。</text>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <div class="oc-col max-w-3xl">
+                                            @for (int i = 0; i < clips.Count; i++)
+                                            {
+                                                int idx = i;
+                                                string path = clips[idx];
+                                                <div @key="@($"{idx}:{path}")" class="oc-model-row">
+                                                    <Badge Variant="BadgeVariant.Outline">@(idx + 1)</Badge>
+                                                    <div class="oc-col-tight oc-grow min-w-0">
+                                                        <text class="oc-h2 oc-truncate">@Path.GetFileName(path)</text>
+                                                        <text class="oc-caption oc-truncate">@path</text>
+                                                    </div>
+                                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(idx == 0 || busy)" OnClick="@(_ => MoveClip(idx, -1))">
+                                                        <Icon Document="@ArcIcons.ArrowUp" Size="13px" />
+                                                    </Button>
+                                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(idx == clips.Count - 1 || busy)" OnClick="@(_ => MoveClip(idx, 1))">
+                                                        <Icon Document="@ArcIcons.ArrowDown" Size="13px" />
+                                                    </Button>
+                                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => RemoveClip(idx))">
+                                                        <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                                                    </Button>
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="flex flex-col flex-1 min-h-0 p-4">
+                                <Textarea Value="@detail.Notes"
+                                          ValueChanged="@(v => SaveNotesInline(detail, v))"
+                                          Placeholder="会议个人笔记（实时自动保存至 notes.txt）…"
+                                          Rows="20"
+                                          Class="flex-1 min-h-0" />
+                            </div>
+                        }
+                    </div>
+                }
+        </div>
+    </SplitPanels>
+</div>
+
+@code {
+    public AppState State { get; set; } = null!;
+
+    private readonly MediaController _media = new(MediaKind.Video);
+    private readonly State<MediaSource?> _mediaSource = new((MediaSource?)null);
+    private readonly State<string> _query = new("");
+    private readonly State<string> _groupMode = new("all");
+    private readonly State<string> _tab = new("transcript");
+    private readonly State<int> _rev = new(0);
+    private readonly State<bool> _busy = new(false);
+    private readonly State<string> _status = new("");
+    private readonly State<bool> _isPlaying = new(false);
+    private readonly State<double> _positionSec = new(0);
+    private readonly State<double> _durationSec = new(0);
+    private readonly State<double?> _loopStartSec = new((double?)null);
+    private readonly State<double?> _loopEndSec = new((double?)null);
+    private readonly State<bool> _loopEnabled = new(false);
+    private readonly State<string> _speedValue = new("1.0");
+    private readonly State<double> _volume = new(100);
+    private readonly State<bool> _followPlayback = new(true);
+    private readonly State<bool> _showVideo = new(true);
+    private readonly State<bool> _modalOpen = new(false);
+    private readonly State<float[]> _waveformPeaks = new([]);
+    private readonly State<string> _activeSegId = new("");
+    private readonly State<string> _editingSegId = new("");
+    private readonly State<string> _segTextDraft = new("");
+    private readonly State<bool> _hasCorrectionSnapshot = new(false);
+    private readonly State<bool> _hasMedia = new(false);
+    private readonly State<bool> _hasDualTracks = new(false);
+    private readonly State<bool> _editSummary = new(false);
+    private readonly State<int> _speakerCount = new(0);
+    private readonly State<bool> _diarizeAllTracks = new(true);
+    private readonly State<List<string>> _spliceClips = new([]);
+    private readonly State<IReadOnlyList<ChatMessage>> _chatMessages = new([]);
+
+    private readonly HashSet<string> _collapsedMonths = new(StringComparer.Ordinal);
+    private Dictionary<string, string> _searchSnippets = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string>? _searchHitIds;
+
+    private MeetingDetail? _detail;
+    private string _loadedFolder = "";
+    private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _waveCts;
+    private long _lastPosTickMs;
+
+    private static readonly IReadOnlyList<SegmentedOption> _groupModeOptions =
+    [
+        new("all", "全部"),
+        new("month", "按月")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _studioTabs =
+    [
+        new("transcript", "逐字稿与快剪", ArcIcons.ScanText),
+        new("ai", "AI 纪要与对话", ArcIcons.Sparkles),
+        new("speakers", "说话人", ArcIcons.Users),
+        new("splice", "多段拼接", ArcIcons.Layers),
+        new("notes", "笔记", ArcIcons.Pencil)
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _speedOptions =
+    [
+        new("0.75", "0.75x"),
+        new("1.0", "1.0x"),
+        new("1.25", "1.25x"),
+        new("1.5", "1.5x"),
+        new("2.0", "2.0x")
+    ];
+
+    private static readonly string[] _quickPrompts =
+    [
+        "提取待办事项与负责人",
+        "总结 3 条核心结论",
+        "列出未决风险与争议点",
+        "按时间线梳理主要议题"
+    ];
+
+    private static readonly ChatParticipant[] _chatParticipants =
+    [
+        new("user", "我", ""),
+        new("ai", "OpenCap AI", "")
+    ];
+
+    protected override void OnMount()
+    {
+        MeetingMeta? initial = State.SelectedMeeting.Peek() ?? State.Meetings.Peek().FirstOrDefault();
+        if (initial is not null)
+        {
+            if (State.SelectedMeeting.Peek() is null)
+                State.SelectedMeeting.Value = initial;
+            LoadMeeting(initial);
+        }
+    }
+
+    protected override void OnUnmount()
+    {
+        _cts?.Cancel();
+        _waveCts?.Cancel();
+        try { _media.Pause(); } catch { }
+        _media.Dispose();
+    }
+
+    private void LoadMeeting(MeetingMeta meta)
+    {
+        _loadedFolder = meta.FolderPath;
+        _waveCts?.Cancel();
+        _waveCts = new CancellationTokenSource();
+        CancellationToken waveCt = _waveCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            MeetingDetail loadedDetail = State.Store.LoadDetail(meta);
+            bool hasSnap = State.Store.LoadCorrectionSnapshot(meta) is not null;
+            string mediaPath = meta.MediaPath;
+            bool hasFile = !string.IsNullOrWhiteSpace(mediaPath) && File.Exists(mediaPath);
+            bool hasDual = File.Exists(Path.Combine(meta.FolderPath, "tracks", "system.m4a"))
+                || File.Exists(Path.Combine(meta.FolderPath, "system.m4a"));
+
+            if (waveCt.IsCancellationRequested) return;
+
+            UiDispatcher.Post(() =>
+            {
+                if (waveCt.IsCancellationRequested) return;
+                _detail = loadedDetail;
+                Reactive.Batch(() =>
+                {
+                    _status.Value = "";
+                    _editingSegId.Value = "";
+                    _activeSegId.Value = "";
+                    _isPlaying.Value = false;
+                    _positionSec.Value = 0;
+                    _durationSec.Value = meta.DurationSeconds;
+                    _loopStartSec.Value = null;
+                    _loopEndSec.Value = null;
+                    _loopEnabled.Value = false;
+                    _hasCorrectionSnapshot.Value = hasSnap;
+                    _hasMedia.Value = hasFile;
+                    _hasDualTracks.Value = hasDual;
+                    _waveformPeaks.Value = [];
+                    _chatMessages.Value = [];
+                    _mediaSource.Value = hasFile ? MediaSource.FromFile(mediaPath) : null;
+                    _rev.Value++;
+                });
+
+                if (hasFile)
+                {
+                    try
+                    {
+                        _media.Pause();
+                        _media.OpenFile(mediaPath);
+                    }
+                    catch { }
+                }
+            });
+
+            if (hasFile && FfmpegCli.IsAvailable)
+            {
+                try
+                {
+                    float[] peaks = await FfmpegCli.ExtractWaveformAsync(mediaPath, barCount: 160, waveCt);
+                    if (!waveCt.IsCancellationRequested)
+                        UiDispatcher.Post(() => _waveformPeaks.Value = peaks);
+                }
+                catch { }
+            }
+        }, waveCt);
+    }
+
+    private void OnQueryChanged(string q)
+    {
+        _query.Value = q;
+        if (string.IsNullOrWhiteSpace(q))
+        {
+            _searchHitIds = null;
+            _searchSnippets = new(StringComparer.OrdinalIgnoreCase);
+            _rev.Value++;
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            List<SearchHit> hits = State.Search.Search(q);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var snips = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SearchHit h in hits)
+            {
+                ids.Add(h.MeetingId);
+                snips.TryAdd(h.MeetingId, $"[{h.Kind}] {h.Snippet}");
+            }
+            UiDispatcher.Post(() =>
+            {
+                if (_query.Peek() == q)
+                {
+                    _searchHitIds = ids;
+                    _searchSnippets = snips;
+                    _rev.Value++;
+                }
+            });
+        });
+    }
+
+    private List<MeetingListEntry> BuildMasterEntries(IReadOnlyList<MeetingMeta> all, MeetingMeta? selected)
+    {
+        string q = _query.Value;
+        IEnumerable<MeetingMeta> filtered = all;
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            HashSet<string>? ids = _searchHitIds;
+            filtered = all.Where(m =>
+                (ids is not null && ids.Contains(m.Id))
+                || m.Title.Contains(q, StringComparison.OrdinalIgnoreCase));
+        }
+
+        List<MeetingMeta> visible = filtered.ToList();
+        var entries = new List<MeetingListEntry>(visible.Count + 12);
+
+        if (_groupMode.Value == "month")
+        {
+            foreach (var grp in visible.GroupBy(m => m.CreatedAt.ToString("yyyy年MM月", CultureInfo.InvariantCulture)))
+            {
+                string label = grp.Key;
+                bool collapsed = _collapsedMonths.Contains(label);
+                entries.Add(new MeetingListEntry($"hdr:{label}", true, $"{label} ({grp.Count()})", collapsed, null, null, false, false));
+                if (collapsed) continue;
+                foreach (MeetingMeta m in grp)
+                    entries.Add(MakeRowEntry(m, selected));
+            }
+        }
+        else
+        {
+            foreach (MeetingMeta m in visible)
+                entries.Add(MakeRowEntry(m, selected));
+        }
+
+        return entries;
+    }
+
+    private MeetingListEntry MakeRowEntry(MeetingMeta m, MeetingMeta? selected)
+    {
+        _searchSnippets.TryGetValue(m.Id, out string? snip);
+        bool active = selected?.FolderPath == m.FolderPath;
+        bool missing = !string.IsNullOrWhiteSpace(m.MediaFileName) && m.FileSizeBytes <= 0;
+        return new MeetingListEntry(m.FolderPath, false, "", false, m, snip, active, missing);
+    }
+
+    private void OnSelectMeeting(MeetingMeta meta)
+    {
+        State.SelectedMeeting.Value = meta;
+        _rev.Value++;
+    }
+
+    private void OnToggleMonthGroup(string headerLabel)
+    {
+        int paren = headerLabel.IndexOf(" (", StringComparison.Ordinal);
+        string key = paren > 0 ? headerLabel[..paren] : headerLabel;
+        if (!_collapsedMonths.Add(key)) _collapsedMonths.Remove(key);
+        _rev.Value++;
+    }
+
+    // ---- Native AwAUI.Media Playback Handlers ----
+
+    private void OnMediaStateChanged(MediaStateChangedEventArgs e)
+    {
+        bool playing = e.CurrentState == MediaPlaybackState.Playing;
+        if (_isPlaying.Peek() != playing)
+            UiDispatcher.Post(() => _isPlaying.Value = playing);
+    }
+
+    private void OnMediaPositionChanged(MediaPositionChangedEventArgs e)
+    {
+        double sec = e.Position.TotalSeconds;
+        if (_loopEnabled.Peek() && _loopStartSec.Peek() is { } ls && _loopEndSec.Peek() is { } le && le > ls && sec >= le)
+        {
+            _media.Seek(TimeSpan.FromSeconds(ls));
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        if (now - _lastPosTickMs < 180) return;
+        _lastPosTickMs = now;
+
+        string activeSeg = "";
+        if (_detail is { Segments.Count: > 0 } d)
+        {
+            long posMs = (long)(sec * 1000);
+            foreach (SimpleSegment s in d.Segments)
+            {
+                long end = s.EndMs > s.StartMs ? s.EndMs : s.StartMs + 2500;
+                if (posMs >= s.StartMs && posMs <= end) { activeSeg = s.Id; break; }
+            }
+        }
+
+        UiDispatcher.Post(() =>
+        {
+            _positionSec.Value = sec;
+            if (e.Duration.TotalSeconds > 0.1) _durationSec.Value = e.Duration.TotalSeconds;
+            if (!string.IsNullOrEmpty(activeSeg) && _activeSegId.Peek() != activeSeg)
+                _activeSegId.Value = activeSeg;
+        });
+    }
+
+    private void OnMediaDurationChanged(TimeSpan duration)
+    {
+        if (duration.TotalSeconds > 0.1)
+            UiDispatcher.Post(() => _durationSec.Value = duration.TotalSeconds);
+    }
+
+    private void OnMediaError(MediaErrorEventArgs e)
+    {
+        UiDispatcher.Post(() => _status.Value = $"媒体回放提示：{e.Message}");
+    }
+
+    private void TogglePlayPause()
+    {
+        try { _media.TogglePlayPause(); }
+        catch (Exception ex) { _status.Value = "播放控制失败：" + ex.Message; }
+    }
+
+    private void SeekToSeconds(double seconds)
+    {
+        double clamped = Math.Max(0, seconds);
+        try { _media.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
+        _positionSec.Value = clamped;
+    }
+
+    private void SeekRelative(double deltaSeconds)
+        => SeekToSeconds(Math.Max(0, _media.Position.TotalSeconds + deltaSeconds));
+
+    private void SeekToSegment(SimpleSegment seg)
+    {
+        SeekToSeconds(seg.StartMs / 1000.0);
+        _activeSegId.Value = seg.Id;
+        if (!_isPlaying.Value) TogglePlayPause();
+    }
+
+    private void SetLoopPointA()
+    {
+        _loopStartSec.Value = _media.Position.TotalSeconds;
+        _rev.Value++;
+    }
+
+    private void SetLoopPointB()
+    {
+        double cur = _media.Position.TotalSeconds;
+        if (_loopStartSec.Value is { } a && cur > a)
+        {
+            _loopEndSec.Value = cur;
+            _loopEnabled.Value = true;
+        }
+        else
+        {
+            _loopStartSec.Value = Math.Max(0, cur - 5);
+            _loopEndSec.Value = cur;
+            _loopEnabled.Value = true;
+        }
+        _rev.Value++;
+    }
+
+    private void ToggleLoop()
+    {
+        if (_loopEnabled.Value)
+        {
+            _loopEnabled.Value = false;
+            _loopStartSec.Value = null;
+            _loopEndSec.Value = null;
+        }
+        else if (_loopStartSec.Value.HasValue && _loopEndSec.Value.HasValue)
+        {
+            _loopEnabled.Value = true;
+        }
+        _rev.Value++;
+    }
+
+    private void OnSpeedChanged(string val)
+    {
+        _speedValue.Value = val;
+        if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double rate))
+            try { _media.PlaybackRate = rate; } catch { }
+    }
+
+    private void OnVolumeChanged(double val)
+    {
+        _volume.Value = val;
+        try { _media.Volume = Math.Clamp(val / 100.0, 0.0, 1.0); } catch { }
+    }
+
+    // ---- Transcript Editing, Capwise Tools & Consolidated Export Menu ----
+
+    private IReadOnlyList<ArcMenuItem> BuildExportMenuItems(MeetingDetail detail, bool hasMedia)
+    {
+        bool hasSegs = detail.Segments.Count > 0;
+        return
+        [
+            new ArcMenuItem("m4a", "导出纯音频 (.m4a)", "", ArcIcons.Volume2, false, false, hasMedia, () => _ = ExtractAudioAsync(detail)),
+            ArcMenuItem.Separator("sep-doc"),
+            new ArcMenuItem("txt", "纯文本逐字稿 (.txt)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "txt")),
+            new ArcMenuItem("md", "Markdown 逐字稿 (.md)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "md")),
+            new ArcMenuItem("srt", "SRT 字幕文件 (.srt)", "", ArcIcons.ScanText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "srt")),
+            new ArcMenuItem("json", "JSON 结构化数据 (.json)", "", ArcIcons.Code, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "json")),
+            new ArcMenuItem("docx", "Word 文档 (.docx)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "docx"))
+        ];
+    }
+
+    private void ToggleSegmentKeep(MeetingDetail detail, SimpleSegment seg, bool keep)
+    {
+        seg.Deleted = !keep;
+        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _rev.Value++;
+    }
+
+    private void BeginSegmentEdit(SimpleSegment seg)
+    {
+        _editingSegId.Value = seg.Id;
+        _segTextDraft.Value = seg.Text;
+        _rev.Value++;
+    }
+
+    private void CommitSegmentEdit(MeetingDetail detail, SimpleSegment seg)
+    {
+        seg.Text = _segTextDraft.Value.Trim();
+        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _editingSegId.Value = "";
+        _rev.Value++;
+    }
+
+    private void CancelSegmentEdit()
+    {
+        _editingSegId.Value = "";
+        _rev.Value++;
+    }
+
+    private void MarkFillers(MeetingDetail detail)
+    {
+        int marked = AiTranscriptCorrector.MarkFillerWords(detail.Segments);
+        if (marked > 0)
+        {
+            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            _status.Value = $"已标记 {marked} 句语气口水词为剪除状态（随时可取消勾选恢复）。";
+            AppHost.Toast("口水词清理完成", $"已标记 {marked} 句", ToastTone.Success);
+            _rev.Value++;
+        }
+        else
+        {
+            _status.Value = "未检测到纯语气口水词句段。";
+        }
+    }
+
+    private async Task RunContextCorrectAsync(MeetingDetail detail)
+    {
+        if (_busy.Value) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = "正在按说话人与整场上下文执行 AI 校对（已自动保存撤销快照）…";
+        try
+        {
+            int changed = await AiTranscriptCorrector.CorrectAsync(State.Settings, State.Secrets, State.Store, detail.Meta, detail.Segments, cts.Token);
+            if (changed > 0)
+            {
+                State.Store.SaveTranscript(detail.Meta, detail.Segments);
+                _hasCorrectionSnapshot.Value = true;
+                _status.Value = $"AI 校对完成，修正 {changed} 处错误（可随时点击「撤销校对」还原）。";
+                AppHost.Toast("AI 校对完成", $"共修正 {changed} 句", ToastTone.Success);
+            }
+            else
+            {
+                _status.Value = "AI 校对完成，当前逐字稿未发现明显错误。";
+            }
+            _rev.Value++;
+        }
+        catch (Exception ex) { _status.Value = "AI 校对失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private void RevertCorrection(MeetingDetail detail)
+    {
+        TranscriptCorrectionSnapshot? snap = State.Store.LoadCorrectionSnapshot(detail.Meta);
+        if (snap is null || snap.OriginalSegments.Count == 0) return;
+        detail.Segments.Clear();
+        detail.Segments.AddRange(snap.OriginalSegments);
+        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        State.Store.ClearCorrectionSnapshot(detail.Meta);
+        _hasCorrectionSnapshot.Value = false;
+        _status.Value = "已撤销 AI 校对，恢复至校对前原文。";
+        AppHost.Toast("已撤销校对", "逐字稿已恢复原版", ToastTone.Info);
+        _rev.Value++;
+    }
+
+    private async Task GenerateBilingualAsync(MeetingDetail detail)
+    {
+        if (_busy.Value) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = "正在使用 AI 为字幕生成中英双语译文…";
+        try
+        {
+            int count = await AiTranscriptCorrector.GenerateBilingualAsync(State.Settings, State.Secrets, detail.Segments, cts.Token);
+            if (count > 0)
+            {
+                State.Store.SaveTranscript(detail.Meta, detail.Segments);
+                _status.Value = $"双语字幕已生成（{count} 句），现在可直接导出双语 SRT / MD / DOCX。";
+                AppHost.Toast("双语字幕已就绪", $"共翻译 {count} 句", ToastTone.Success);
+                _rev.Value++;
+            }
+            else
+            {
+                _status.Value = "所有保留字幕已包含双语内容。";
+            }
+        }
+        catch (Exception ex) { _status.Value = "生成双语字幕失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private async Task TrimByTextAsync(MeetingDetail detail)
+    {
+        if (_busy.Value) return;
+        string ext = Path.GetExtension(detail.Meta.MediaPath).TrimStart('.');
+        if (string.IsNullOrEmpty(ext)) ext = "mp4";
+        string? dest = await AppHost.PickSaveFileAsync("导出文字快剪成品", detail.Meta.Title + "_trimmed." + ext, ext);
+        if (string.IsNullOrWhiteSpace(dest)) return;
+
+        var keepRanges = detail.Segments
+            .Where(s => !s.Deleted)
+            .Select(s => new MediaTimeRange(s.StartMs, s.EndMs > s.StartMs ? s.EndMs : s.StartMs + 2500))
+            .ToList();
+        if (keepRanges.Count == 0) return;
+
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = "正在使用 FFmpeg 按文字勾选范围无缝剪辑导出…";
+        try
+        {
+            await FfmpegCli.TrimKeepRangesAsync(detail.Meta.MediaPath, dest, keepRanges, cts.Token);
+            _status.Value = $"剪辑导出成功：{Path.GetFileName(dest)}";
+            AppHost.Toast("剪辑成品已导出", dest, ToastTone.Success);
+        }
+        catch (Exception ex) { _status.Value = "剪辑导出失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private async Task ExtractAudioAsync(MeetingDetail detail)
+    {
+        if (_busy.Value) return;
+        string? dest = await AppHost.PickSaveFileAsync("导出纯音频 (.m4a)", detail.Meta.Title + ".m4a", "m4a");
+        if (string.IsNullOrWhiteSpace(dest)) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = "正在提取纯音频…";
+        try
+        {
+            await FfmpegCli.ExtractAudioAsync(detail.Meta.MediaPath, dest, cts.Token);
+            _status.Value = $"纯音频已导出：{Path.GetFileName(dest)}";
+            AppHost.Toast("纯音频已导出", dest, ToastTone.Success);
+        }
+        catch (Exception ex) { _status.Value = "提取音频失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private async Task ExportTranscriptAsync(MeetingDetail detail, string ext)
+    {
+        string? dest = await AppHost.PickSaveFileAsync($"导出 {ext.ToUpperInvariant()}", $"{detail.Meta.Title}.{ext}", ext);
+        if (string.IsNullOrWhiteSpace(dest)) return;
+        try
+        {
+            SimpleExporter.ExportTranscript(dest, detail, includeDeleted: false);
+            _status.Value = $"已导出：{Path.GetFileName(dest)}";
+            AppHost.Toast("导出成功", dest, ToastTone.Success);
+        }
+        catch (Exception ex) { _status.Value = "导出失败：" + ex.Message; }
+    }
+
+    // ---- AI Summary & Multi-Turn Chat ----
+
+    private void OnAiProfileSelected(string profileId)
+    {
+        AiProfile? found = State.Settings.AiProfiles.FirstOrDefault(p => p.Id == profileId);
+        if (found is null) return;
+        State.Settings.SyncLegacyAiFields(found);
+        State.Settings.Save();
+        _rev.Value++;
+    }
+
+    private void SaveSummaryInline(MeetingDetail detail, string markdown)
+    {
+        _detail = detail with { SummaryMarkdown = markdown };
+        State.Store.SaveSummary(detail.Meta, markdown);
+    }
+
+    private void SaveNotesInline(MeetingDetail detail, string notes)
+    {
+        _detail = detail with { Notes = notes };
+        State.Store.SaveNotes(detail.Meta, notes);
+    }
+
+    private async Task GenerateSummaryAsync(MeetingDetail detail)
+    {
+        if (_busy.Value) return;
+        AiProfile prof = State.Settings.EnsureActiveAiProfile();
+        string apiKey = await State.Secrets.GetAiKeyAsync(prof);
+        if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(prof.BaseUrl))
+        {
+            AppHost.Toast("请先配置 AI 服务", "前往「设置 → 云端 ASR 与 AI」填写 API 地址与 Key。", ToastTone.Warning);
+            return;
+        }
+
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = $"正在用 {prof.Name} ({prof.Model}) 生成会议纪要…";
+        try
+        {
+            string transcript = BuildSpeakerTranscriptText(detail.Segments);
+            if (transcript.Length > 90_000) transcript = transcript[..90_000];
+            string sysPrompt = string.IsNullOrWhiteSpace(State.Settings.AiTemplate)
+                ? "你是专业会议纪要助手。请根据会议逐字稿输出结构化 Markdown 会议纪要：包含【会议概要】、【核心议题与结论】、【行动项与负责人】、【风险与待跟进】。"
+                : $"你是专业会议纪要助手，请严格按以下模板生成 Markdown 纪要：\n{State.Settings.AiTemplate}";
+
+            var client = new AiStreamClient();
+            AiProtocol proto = prof.Protocol.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+                ? AiProtocol.Responses : AiProtocol.Anthropic;
+            var conn = new AiConnection(proto, prof.BaseUrl, prof.Model);
+            var sb = new System.Text.StringBuilder();
+
+            string final = await client.GenerateAsync(conn, apiKey, sysPrompt, transcript, delta =>
+            {
+                sb.Append(delta);
+                string snap = sb.ToString();
+                UiDispatcher.Post(() =>
+                {
+                    if (_detail is not null && _detail.Meta.FolderPath == detail.Meta.FolderPath)
+                    {
+                        _detail = _detail with { SummaryMarkdown = snap };
+                        _rev.Value++;
+                    }
+                });
+            }, cts.Token);
+
+            _detail = detail with { SummaryMarkdown = final };
+            State.Store.SaveSummary(detail.Meta, final);
+            _status.Value = "会议纪要已生成并保存。";
+            _rev.Value++;
+        }
+        catch (Exception ex) { _status.Value = "生成纪要失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private void HandleChatSend(MeetingDetail detail, ChatSendEventArgs e)
+    {
+        string text = e.Draft?.Text?.Trim() ?? "";
+        if (string.IsNullOrEmpty(text)) return;
+        e.Handled = true;
+        _ = SendChatPromptAsync(detail, text);
+    }
+
+    private async Task SendChatPromptAsync(MeetingDetail detail, string question)
+    {
+        if (_busy.Value || string.IsNullOrWhiteSpace(question)) return;
+        AiProfile prof = State.Settings.EnsureActiveAiProfile();
+        string apiKey = await State.Secrets.GetAiKeyAsync(prof);
+        if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(prof.BaseUrl))
+        {
+            AppHost.Toast("请先配置 AI 服务", "前往「设置 → 云端 ASR 与 AI」填写 API 地址与 Key。", ToastTone.Warning);
+            return;
+        }
+
+        var userMsg = new ChatMessage(Guid.NewGuid().ToString("N")[..8], "user", question, DateTimeOffset.Now)
+        {
+            Format = ChatMessageFormat.PlainText,
+            Status = ChatMessageStatus.Sent
+        };
+        string aiMsgId = Guid.NewGuid().ToString("N")[..8];
+        var aiMsg = new ChatMessage(aiMsgId, "ai", "正在思考…", DateTimeOffset.Now)
+        {
+            Format = ChatMessageFormat.Markdown,
+            Status = ChatMessageStatus.Sending
+        };
+
+        var list = _chatMessages.Value.ToList();
+        list.Add(userMsg);
+        list.Add(aiMsg);
+        _chatMessages.Value = list;
+
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        try
+        {
+            string transcript = BuildSpeakerTranscriptText(detail.Segments);
+            if (transcript.Length > 75_000) transcript = transcript[..75_000];
+            string history = string.Join("\n", list.Take(list.Count - 2).TakeLast(8)
+                .Select(m => $"{(m.AuthorId == "user" ? "用户" : "助手")}：{m.Text}"));
+            string prompt = $"以下是会议《{detail.Meta.Title}》的逐字稿：\n{transcript}\n\n" +
+                (string.IsNullOrWhiteSpace(history) ? "" : $"历史对话：\n{history}\n\n") +
+                $"用户问题：{question}";
+
+            var client = new AiStreamClient();
+            AiProtocol proto = prof.Protocol.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+                ? AiProtocol.Responses : AiProtocol.Anthropic;
+            var conn = new AiConnection(proto, prof.BaseUrl, prof.Model);
+            var sb = new System.Text.StringBuilder();
+
+            string final = await client.GenerateAsync(conn, apiKey,
+                "你是严谨的会议分析助理。仅基于提供的会议逐字稿回答问题，尽量引用时间戳（如 [04:12]）与发言人，使用简洁清晰的 Markdown。",
+                prompt,
+                delta =>
+                {
+                    sb.Append(delta);
+                    string snap = sb.ToString();
+                    UiDispatcher.Post(() =>
+                    {
+                        aiMsg.Text = snap;
+                        _chatMessages.Value = _chatMessages.Value.ToList();
+                    });
+                }, cts.Token);
+
+            aiMsg.Text = final;
+            aiMsg.Status = ChatMessageStatus.Sent;
+            _chatMessages.Value = _chatMessages.Value.ToList();
+        }
+        catch (Exception ex)
+        {
+            aiMsg.Text = $"请求失败：{ex.Message}";
+            aiMsg.Status = ChatMessageStatus.Failed;
+            _chatMessages.Value = _chatMessages.Value.ToList();
+        }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private async Task ExportSummaryAsync(MeetingDetail detail, string ext)
+    {
+        string? dest = await AppHost.PickSaveFileAsync($"导出纪要 (.{ext})", $"{detail.Meta.Title}_纪要.{ext}", ext);
+        if (string.IsNullOrWhiteSpace(dest)) return;
+        try
+        {
+            SimpleExporter.ExportMarkdownOrWord(dest, detail.Meta.Title, detail.SummaryMarkdown);
+            AppHost.Toast("纪要已导出", dest, ToastTone.Success);
+        }
+        catch (Exception ex) { _status.Value = "导出纪要失败：" + ex.Message; }
+    }
+
+    // ---- Track-Aware Speakers, Splice, Rename, Import, Delete ----
+
+    private async Task AnalyzeSpeakersAsync(MeetingDetail detail, InstalledSpeakerModels? model)
+    {
+        if (_busy.Value || model is null) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = "正在启动本地声纹说话人分析…";
+        try
+        {
+            string localUser = string.IsNullOrWhiteSpace(State.Settings.LocalUserSpeakerName)
+                ? "我" : State.Settings.LocalUserSpeakerName.Trim();
+            IReadOnlyList<VoiceprintProfile> knownVoices = State.Voiceprints.GetSnapshot();
+            List<SimpleSpeakerRunner.SpeakerSegmentTurn> turns = await SimpleSpeakerRunner.RunOnSystemTrackAsync(
+                detail.Meta.FolderPath,
+                model,
+                detail.Segments,
+                localUserName: localUser,
+                speakerCount: _speakerCount.Value,
+                threshold: 0.55f,
+                progress: new Progress<string>(m => UiDispatcher.Post(() => _status.Value = m)),
+                cancellationToken: cts.Token,
+                knownProfiles: knownVoices,
+                includeAllTracks: _diarizeAllTracks.Value);
+
+            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            int distinct = detail.Segments.Select(s => s.Speaker).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().Count();
+            _status.Value = $"说话人分析完成！共识别 {distinct} 位发言人（已对照音色库 {knownVoices.Count} 人）。";
+            AppHost.Toast("说话人分析完成", $"识别出 {distinct} 位发言人", ToastTone.Success);
+            _rev.Value++;
+        }
+        catch (Exception ex) { _status.Value = "说话人分析失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private void RenameSpeaker(MeetingDetail detail, string oldName, string newName)
+    {
+        string trimmed = (newName ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed == oldName) return;
+        foreach (SimpleSegment seg in detail.Segments)
+        {
+            if (seg.Speaker == oldName) seg.Speaker = trimmed;
+        }
+        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _rev.Value++;
+
+        // Automatically remember this speaker's voiceprint when renamed to a real name!
+        InstalledSpeakerModels? spkModel = State.SpeakerModels.Value.FirstOrDefault();
+        if (spkModel is not null && !string.IsNullOrWhiteSpace(detail.Meta.MediaPath) && File.Exists(detail.Meta.MediaPath)
+            && !trimmed.StartsWith("说话人", StringComparison.Ordinal))
+        {
+            _ = EnrollSpeakerFromMeetingAsync(detail, trimmed, spkModel, silentOnShort: true);
+        }
+    }
+
+    private async Task EnrollSpeakerFromMeetingAsync(MeetingDetail detail, string speakerName, InstalledSpeakerModels? model, bool silentOnShort = false)
+    {
+        if (model is null || string.IsNullOrWhiteSpace(detail.Meta.MediaPath) || !File.Exists(detail.Meta.MediaPath)) return;
+        var ranges = detail.Segments
+            .Where(s => string.Equals(s.Speaker, speakerName, StringComparison.Ordinal) && s.EndMs > s.StartMs)
+            .Select(s => (s.StartMs, s.EndMs))
+            .ToList();
+        if (ranges.Count == 0) return;
+
+        try
+        {
+            float[] emb = await VoiceprintService.ExtractFromMediaAsync(detail.Meta.MediaPath, model, ranges);
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(speakerName, emb, model.EmbeddingFileName, $"来自「{detail.Meta.Title}」");
+            State.RefreshVoiceprints();
+            _status.Value = $"已将「{saved.Name}」写入音色库（融合 {saved.SampleCount} 次样本），后续录制自动识别！";
+            AppHost.Toast("音色库已记住声纹", $"下次录到「{saved.Name}」的声音将自动标注姓名。", ToastTone.Success);
+            _rev.Value++;
+        }
+        catch (Exception ex)
+        {
+            if (!silentOnShort)
+                AppHost.Toast("存入音色库失败", ex.Message, ToastTone.Warning);
+        }
+    }
+
+    private void CommitTitleRename(MeetingMeta meta, string newTitle)
+    {
+        string trimmed = (newTitle ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed == meta.Title) return;
+        State.Store.RenameMeeting(meta, trimmed);
+        State.RefreshLibrary();
+        _rev.Value++;
+    }
+
+    private async Task ImportMediaAsync()
+    {
+        string? path = await AppHost.PickOpenFileAsync("导入音视频到会议库");
+        if (string.IsNullOrWhiteSpace(path)) return;
+        _busy.Value = true;
+        try
+        {
+            double dur = 0;
+            if (FfmpegCli.IsAvailable)
+            {
+                try { dur = (await FfmpegCli.ProbeAsync(path)).DurationSeconds; } catch { }
+            }
+            MeetingMeta meta = State.Store.CreateMeeting(Path.GetFileNameWithoutExtension(path), path, copyMedia: true, durationSeconds: dur, sourceKind: "imported");
+            State.RefreshLibrary();
+            State.SelectedMeeting.Value = meta;
+            AppHost.Toast("导入成功", meta.Title, ToastTone.Success);
+        }
+        catch (Exception ex) { AppHost.Toast("导入失败", ex.Message, ToastTone.Danger); }
+        finally { _busy.Value = false; }
+    }
+
+    private async Task DeleteCurrentAsync(MeetingMeta meta)
+    {
+        if (AppHost.Platform?.Dialogs is { IsSupported: true } dialogs)
+        {
+            bool confirmed = await dialogs.ConfirmAsync("删除会议", $"确定要永久删除「{meta.Title}」及其媒体文件吗？此操作不可撤销。", "删除", "取消", destructive: true);
+            if (!confirmed) return;
+        }
+        try { _media.Stop(); } catch { }
+        State.Store.DeleteMeeting(meta);
+        _detail = null;
+        _loadedFolder = "";
+        State.SelectedMeeting.Value = null;
+        State.RefreshLibrary();
+        AppHost.Toast("已删除会议", meta.Title, ToastTone.Info);
+    }
+
+    private void AddClipPath(string path)
+    {
+        var next = _spliceClips.Value.ToList();
+        next.Add(path);
+        _spliceClips.Value = next;
+    }
+
+    private async Task AddSpliceFilesAsync()
+    {
+        IReadOnlyList<string> files = await AppHost.PickOpenFilesAsync("添加要拼接的音视频文件", allowMultiple: true);
+        if (files.Count == 0) return;
+        var next = _spliceClips.Value.ToList();
+        next.AddRange(files);
+        _spliceClips.Value = next;
+    }
+
+    private void MoveClip(int index, int delta)
+    {
+        var next = _spliceClips.Value.ToList();
+        int target = index + delta;
+        if (target < 0 || target >= next.Count) return;
+        (next[index], next[target]) = (next[target], next[index]);
+        _spliceClips.Value = next;
+    }
+
+    private void RemoveClip(int index)
+    {
+        var next = _spliceClips.Value.ToList();
+        if (index >= 0 && index < next.Count) next.RemoveAt(index);
+        _spliceClips.Value = next;
+    }
+
+    private async Task RunSpliceAsync()
+    {
+        if (_busy.Value || _spliceClips.Value.Count < 2) return;
+        string? dest = await AppHost.PickSaveFileAsync("保存多段拼接成品", $"拼接成品_{DateTime.Now:MMdd_HHmm}.mp4", "mp4");
+        if (string.IsNullOrWhiteSpace(dest)) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _busy.Value = true;
+        _status.Value = $"正在拼接 {_spliceClips.Value.Count} 段音视频…";
+        try
+        {
+            await FfmpegCli.ConcatMediaAsync(_spliceClips.Value, dest, cts.Token);
+            _status.Value = $"拼接完成：{Path.GetFileName(dest)}";
+            AppHost.Toast("多段拼接完成", dest, ToastTone.Success);
+        }
+        catch (Exception ex) { _status.Value = "拼接失败：" + ex.Message; }
+        finally { _busy.Value = false; cts.Dispose(); }
+    }
+
+    private static string BuildSpeakerTranscriptText(List<SimpleSegment> segs)
+        => string.Join("\n", segs.Where(s => !s.Deleted)
+            .Select(s => $"[{s.TimeLabel}] {(string.IsNullOrWhiteSpace(s.Speaker) ? "" : s.Speaker + "：")}{s.Text}"));
+
+    private static bool IsVideoFile(string path)
+        => path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".webm", StringComparison.OrdinalIgnoreCase);
+
+    private static string FormatSec(double sec)
+        => SimpleSegment.FormatTime((long)(Math.Max(0, sec) * 1000));
+}

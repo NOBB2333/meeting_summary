@@ -1,23 +1,30 @@
-using System.Numerics;
+using OpenCap.Core.Simple;
+using OpenCap.Media;
 
 namespace OpenCap.Speech;
 
 /// <summary>
-/// Lightweight real-time speaker identification using the ALREADY-INSTALLED Sherpa-ONNX CAM++ / ERes2Net model.
-/// Keeps a bounded 20-second 16 kHz mono rolling audio buffer and runs online cosine centroid clustering
-/// on each finalized utterance (~15-30 ms CPU, zero extra downloads, works without NeMo/Sortformer!).
+/// Lightweight real-time speaker identification using the installed Sherpa-ONNX CAM++ / ERes2Net model.
+/// Uses an anti-aliased <see cref="StreamingPcmResampler"/> (48 kHz stereo -> 16 kHz mono) or direct
+/// 16 kHz mono conditioned audio indexed by exact sample clock (zero cumulative frame-modulo drift).
 /// </summary>
 public sealed class LiveVoiceprintSpeakerTagger : IDisposable
 {
     private const int SampleRate16k = 16_000;
-    private const int RingCapacity = SampleRate16k * 20; // 20s (~1.28 MB)
+    private const int RingCapacity = SampleRate16k * 20; // 20 s (~1.28 MB)
     private const int MaxSpeakers = 12;
 
     private readonly object _gate = new();
     private readonly float[] _ring = new float[RingCapacity];
-    private long _ringWriteTotal; // monotonic 16k sample count written
+    private long _ringFirstSample16k;
+    private long _ringNextSample16k;
+    private bool _clockInitialized;
+    private StreamingPcmResampler? _resampler;
+    private float[] _resampleBuffer = new float[4096];
     private readonly List<SpeakerCentroid> _speakers = [];
-    private readonly NativeSpeakerEmbeddingExtractor _extractor;
+    private readonly IReadOnlyList<VoiceprintProfile> _knownProfiles;
+    private readonly float _knownThreshold;
+    private readonly ManagedSpeakerEmbeddingExtractor _extractor;
     private readonly float _threshold;
     private readonly string _prefix;
     private bool _disposed;
@@ -29,106 +36,268 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         public int Count { get; set; } = 1;
     }
 
-    public LiveVoiceprintSpeakerTagger(InstalledSpeakerModels model, float threshold = 0.56f, string prefix = "说话人 ")
+    public LiveVoiceprintSpeakerTagger(
+        InstalledSpeakerModels model,
+        float threshold = 0.56f,
+        string prefix = "说话人 ",
+        IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
+        float knownThreshold = 0.50f)
     {
+        ArgumentNullException.ThrowIfNull(model);
         string embPath = Path.Combine(model.Directory, model.EmbeddingFileName);
         if (!File.Exists(embPath))
             throw new FileNotFoundException("找不到声纹嵌入模型：" + model.EmbeddingFileName, embPath);
-        _extractor = new NativeSpeakerEmbeddingExtractor(embPath, Math.Clamp(Environment.ProcessorCount, 1, 2));
+        _extractor = new ManagedSpeakerEmbeddingExtractor(embPath, Math.Clamp(Environment.ProcessorCount, 1, 2));
         _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
+        _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
         _prefix = prefix;
+        _knownProfiles = knownProfiles ?? [];
     }
 
-    /// <summary>Feeds 48 kHz interleaved stereo PCM (non-blocking, tiny 3:1 downsample into 16 kHz ring buffer).</summary>
+    /// <summary>
+    /// Feeds 48 kHz interleaved stereo PCM through an anti-aliased <see cref="StreamingPcmResampler"/>
+    /// into the sample-clock-indexed 16 kHz ring buffer.
+    /// </summary>
     public void PushStereo48k(ReadOnlySpan<float> interleaved)
+        => PushStereo48kCore(interleaved, startSample48k: null);
+
+    /// <summary>
+    /// Feeds 48 kHz interleaved stereo PCM anchored at <paramref name="startSample48k"/> through an
+    /// anti-aliased <see cref="StreamingPcmResampler"/> with zero cumulative drift.
+    /// </summary>
+    public void PushStereo48k(ReadOnlySpan<float> interleaved, long startSample48k)
+        => PushStereo48kCore(interleaved, startSample48k);
+
+    /// <summary>
+    /// Feeds already-conditioned 16 kHz mono PCM directly at <paramref name="startSample16k"/>
+    /// without redundant resampling.
+    /// </summary>
+    public void PushMono16k(ReadOnlySpan<float> mono16k, long startSample16k)
     {
-        if (_disposed || interleaved.Length < 6) return;
-        int frames = interleaved.Length / 2;
+        if (_disposed || mono16k.IsEmpty) return;
+        if (startSample16k < 0) startSample16k = 0;
+
         lock (_gate)
         {
-            for (int i = 0; i + 2 < frames; i += 3)
-            {
-                float mono = (interleaved[2 * i] + interleaved[2 * i + 1]
-                            + interleaved[2 * (i + 1)] + interleaved[2 * (i + 1) + 1]
-                            + interleaved[2 * (i + 2)] + interleaved[2 * (i + 2) + 1]) / 6f;
-                int pos = (int)(_ringWriteTotal % RingCapacity);
-                _ring[pos] = mono;
-                _ringWriteTotal++;
-            }
+            if (_disposed) return;
+            WriteMono16kLocked(mono16k, startSample16k);
         }
     }
 
-    /// <summary>Extracts voiceprint for the recent utterance [startSample48k, endSample48k] and assigns speaker label.</summary>
+    /// <summary>Extracts voiceprint for the utterance [startSample48k, endSample48k] and assigns speaker label.</summary>
     public string? IdentifyUtterance(long startSample48k, long endSample48k)
+        => IdentifyUtterance16k(Math.Max(0, startSample48k / 3), Math.Max(0, endSample48k / 3));
+
+    /// <summary>Extracts voiceprint for the utterance [startSample16k, endSample16k] at 16 kHz and assigns speaker label.</summary>
+    public string? IdentifyUtterance16k(long startSample16k, long endSample16k)
     {
         if (_disposed) return null;
-        long start16 = Math.Max(0, startSample48k / 3);
-        long end16 = Math.Max(start16, endSample48k / 3);
+        long start16 = Math.Max(0, startSample16k);
+        long end16 = Math.Max(start16, endSample16k);
         int desiredLen = (int)Math.Clamp(end16 - start16, 0, SampleRate16k * 6);
-        if (desiredLen < SampleRate16k * 8 / 10) return null; // need >= 0.8s speech for stable voiceprint
+        if (desiredLen < SampleRate16k * 8 / 10) return null; // need >= 0.8 s speech for stable voiceprint
 
         float[] slice;
         lock (_gate)
         {
-            long availableEnd = _ringWriteTotal;
-            long availableStart = Math.Max(0, availableEnd - RingCapacity);
+            if (!_clockInitialized || _ringNextSample16k <= _ringFirstSample16k) return null;
+            long availableEnd = _ringNextSample16k;
+            long availableStart = _ringFirstSample16k;
             long s = Math.Clamp(start16, availableStart, availableEnd);
             long e = Math.Clamp(end16, s, availableEnd);
             int len = (int)Math.Min(e - s, SampleRate16k * 6);
-            // If exact timeline drifted slightly from ring end, fall back to tail slice
             if (len < SampleRate16k * 8 / 10)
             {
                 len = (int)Math.Min(desiredLen, Math.Min(availableEnd - availableStart, RingCapacity));
                 s = availableEnd - len;
             }
             if (len < SampleRate16k * 8 / 10) return null;
+
             slice = new float[len];
-            for (int i = 0; i < len; i++)
-                slice[i] = _ring[(int)((s + i) % RingCapacity)];
+            int copied = 0;
+            while (copied < len)
+            {
+                int readIdx = (int)((s + copied) % RingCapacity);
+                int chunk = Math.Min(len - copied, RingCapacity - readIdx);
+                _ring.AsSpan(readIdx, chunk).CopyTo(slice.AsSpan(copied, chunk));
+                copied += chunk;
+            }
         }
 
-        // Ignore near-silence
-        double energy = 0;
-        foreach (float v in slice) energy += v * v;
-        if (energy / slice.Length < 0.000015) return null;
-
-        float[]? vec;
-        lock (_gate)
+        try
         {
-            if (_disposed) return null;
-            vec = _extractor.Extract(slice);
+            double energy = 0;
+            foreach (float v in slice)
+            {
+                if (!float.IsFinite(v)) return null;
+                energy += (double)v * v;
+            }
+            if (energy / slice.Length < 0.000015) return null;
+
+            float[]? vec;
+            lock (_gate)
+            {
+                if (_disposed) return null;
+                vec = _extractor.Extract(slice);
+            }
+            if (vec is null || !Normalize(vec)) return null;
+
+            // 1) First match against persistent Voiceprint Library (音色库) so known speakers immediately get their real names!
+            if (_knownProfiles.Count > 0)
+            {
+                (VoiceprintProfile? matched, _) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, _knownThreshold);
+                if (matched is not null && !string.IsNullOrWhiteSpace(matched.Name))
+                    return matched.Name;
+            }
+
+            // 2) Fallback: online session clustering for unknown speakers
+            lock (_gate)
+            {
+                if (_disposed) return null;
+                SpeakerCentroid? best = null;
+                float bestSim = -1f;
+                foreach (SpeakerCentroid c in _speakers)
+                {
+                    float sim = CosineNormalized(vec, c.Vector);
+                    if (sim > bestSim) { bestSim = sim; best = c; }
+                }
+
+                if (best is not null && bestSim >= _threshold)
+                {
+                    float weight = Math.Min(0.25f, 1f / (best.Count + 1));
+                    for (int i = 0; i < best.Vector.Length; i++)
+                        best.Vector[i] = best.Vector[i] * (1f - weight) + vec[i] * weight;
+                    Normalize(best.Vector);
+                    best.Count++;
+                    return $"{_prefix}{best.Id}";
+                }
+
+                if (_speakers.Count < MaxSpeakers)
+                {
+                    var created = new SpeakerCentroid(_speakers.Count + 1, vec);
+                    _speakers.Add(created);
+                    return $"{_prefix}{created.Id}";
+                }
+
+                return best is not null ? $"{_prefix}{best.Id}" : null;
+            }
         }
-        if (vec is null || !Normalize(vec)) return null;
+        finally
+        {
+            Array.Clear(slice);
+        }
+    }
+
+    private void PushStereo48kCore(ReadOnlySpan<float> interleaved, long? startSample48k)
+    {
+        if (_disposed || interleaved.Length < 2) return;
+        int frames = interleaved.Length / 2;
+        if (frames == 0) return;
 
         lock (_gate)
         {
-            SpeakerCentroid? best = null;
-            float bestSim = -1f;
-            foreach (SpeakerCentroid c in _speakers)
+            if (_disposed) return;
+            _resampler ??= new StreamingPcmResampler(48_000, 2, SampleRate16k, 1);
+
+            int needed = _resampler.GetOutputCapacity(frames);
+            if (needed > _resampleBuffer.Length)
+                _resampleBuffer = new float[Math.Max(needed, _resampleBuffer.Length * 2)];
+
+            int produced = _resampler.Convert(interleaved[..(frames * 2)], _resampleBuffer);
+            if (produced <= 0) return;
+
+            long targetStart16k;
+            if (startSample48k.HasValue)
             {
-                float sim = CosineNormalized(vec, c.Vector);
-                if (sim > bestSim) { bestSim = sim; best = c; }
+                long anchored16k = Math.Max(0, startSample48k.Value / 3);
+                // Keep continuous sample clock across small filter group-delay jitter (< 50 ms),
+                // and resync cleanly across larger recording gaps or initial offset.
+                targetStart16k = !_clockInitialized || Math.Abs(anchored16k - _ringNextSample16k) > 800
+                    ? anchored16k
+                    : _ringNextSample16k;
+            }
+            else
+            {
+                targetStart16k = _ringNextSample16k;
             }
 
-            if (best is not null && bestSim >= _threshold)
-            {
-                // Weighted moving centroid update
-                float weight = Math.Min(0.25f, 1f / (best.Count + 1));
-                for (int i = 0; i < best.Vector.Length; i++)
-                    best.Vector[i] = best.Vector[i] * (1f - weight) + vec[i] * weight;
-                Normalize(best.Vector);
-                best.Count++;
-                return $"{_prefix}{best.Id}";
-            }
+            WriteMono16kLocked(_resampleBuffer.AsSpan(0, produced), targetStart16k);
+            Array.Clear(_resampleBuffer, 0, produced);
+        }
+    }
 
-            if (_speakers.Count < MaxSpeakers)
-            {
-                var created = new SpeakerCentroid(_speakers.Count + 1, vec);
-                _speakers.Add(created);
-                return $"{_prefix}{created.Id}";
-            }
+    private void WriteMono16kLocked(ReadOnlySpan<float> samples, long startSample16k)
+    {
+        if (samples.IsEmpty) return;
 
-            return best is not null ? $"{_prefix}{best.Id}" : null;
+        if (!_clockInitialized)
+        {
+            _clockInitialized = true;
+            _ringFirstSample16k = startSample16k;
+            _ringNextSample16k = startSample16k;
+        }
+        else if (startSample16k > _ringNextSample16k)
+        {
+            long gap = startSample16k - _ringNextSample16k;
+            if (gap >= RingCapacity)
+            {
+                Array.Clear(_ring);
+                _ringFirstSample16k = startSample16k;
+                _ringNextSample16k = startSample16k;
+            }
+            else
+            {
+                ZeroFillRingLocked(_ringNextSample16k, (int)gap);
+                _ringNextSample16k = startSample16k;
+                if (_ringNextSample16k - _ringFirstSample16k > RingCapacity)
+                    _ringFirstSample16k = _ringNextSample16k - RingCapacity;
+            }
+        }
+        else if (startSample16k < _ringNextSample16k)
+        {
+            long overlap = _ringNextSample16k - startSample16k;
+            if (overlap >= samples.Length) return;
+            samples = samples[(int)overlap..];
+            startSample16k = _ringNextSample16k;
+        }
+
+        if (samples.Length >= RingCapacity)
+        {
+            long writeStart = checked(startSample16k + samples.Length - RingCapacity);
+            ReadOnlySpan<float> tail = samples[^RingCapacity..];
+            CopyToRingLocked(writeStart, tail);
+            _ringNextSample16k = checked(startSample16k + samples.Length);
+            _ringFirstSample16k = _ringNextSample16k - RingCapacity;
+            return;
+        }
+
+        CopyToRingLocked(startSample16k, samples);
+        _ringNextSample16k = checked(startSample16k + samples.Length);
+        if (_ringNextSample16k - _ringFirstSample16k > RingCapacity)
+            _ringFirstSample16k = _ringNextSample16k - RingCapacity;
+    }
+
+    private void CopyToRingLocked(long startSample16k, ReadOnlySpan<float> source)
+    {
+        int offset = 0;
+        while (offset < source.Length)
+        {
+            int writeIdx = (int)((startSample16k + offset) % RingCapacity);
+            int chunk = Math.Min(source.Length - offset, RingCapacity - writeIdx);
+            source.Slice(offset, chunk).CopyTo(_ring.AsSpan(writeIdx, chunk));
+            offset += chunk;
+        }
+    }
+
+    private void ZeroFillRingLocked(long startSample16k, int count)
+    {
+        int offset = 0;
+        while (offset < count)
+        {
+            int writeIdx = (int)((startSample16k + offset) % RingCapacity);
+            int chunk = Math.Min(count - offset, RingCapacity - writeIdx);
+            _ring.AsSpan(writeIdx, chunk).Clear();
+            offset += chunk;
         }
     }
 
@@ -156,7 +325,11 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _resampler?.Dispose();
+            _resampler = null;
             _extractor.Dispose();
+            Array.Clear(_ring);
+            Array.Clear(_resampleBuffer);
         }
     }
 }

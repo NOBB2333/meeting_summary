@@ -1,0 +1,205 @@
+/* ==========================================================================
+   OpenCap Shared Components — O(1) StyleSharing Compliant Rows,
+   Zero-Reflow GPU Meters, Speaker Pills, Tactile CTA & Floating Controls
+   ========================================================================== */
+.oc-page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.oc-scroll { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
+.oc-grow { flex: 1; min-width: 0; min-height: 0; }
+.oc-row { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.oc-row-tight { display: flex; flex-direction: row; align-items: center; gap: 5px; }
+.oc-row-wrap { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.oc-col { display: flex; flex-direction: column; gap: 8px; }
+.oc-col-tight { display: flex; flex-direction: column; gap: 2px; }
+.oc-nowrap { white-space: nowrap; flex-shrink: 0; }
+.oc-truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.oc-h1 { font-size: 16px; font-weight: 700; color: var(--arc-foreground); }
+.oc-h2 { font-size: 13.5px; font-weight: 650; color: var(--arc-foreground); }
+.oc-caption { font-size: 11.5px; color: var(--arc-text-muted); line-height: 1.45; }
+.oc-accent { color: var(--arc-accent); font-weight: 600; }
+.oc-tabular { font-variant-numeric: tabular-nums; }
+.oc-mono { font-family: var(--oc-font-mono); font-variant-numeric: tabular-nums; }
+.oc-clock-leaf { font-family: var(--oc-font-mono); font-variant-numeric: tabular-nums; contain: layout size; }
+
+.oc-dot { width: 7px; height: 7px; border-radius: var(--oc-r-pill); background: var(--arc-text-muted); flex-shrink: 0; }
+.oc-dot-rec { background: var(--oc-rec); }
+.oc-dot-ok { background: var(--arc-success); }
+
+.oc-pill {
+  display: flex; flex-direction: row; align-items: center; gap: 6px;
+  padding: 3px 10px; border-radius: var(--oc-r-pill);
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border);
+  font-size: 11.5px; color: var(--arc-text-secondary);
+}
+.oc-pill-rec {
+  background: var(--oc-rec-subtle); border-color: var(--oc-rec-border);
+  color: var(--oc-rec); font-weight: 650;
+}
+
+/* Studio Crimson Recording CTA */
+.oc-btn-rec {
+  background-color: var(--oc-rec) !important;
+  color: var(--oc-rec-fg) !important;
+  border-color: var(--oc-rec) !important;
+  font-weight: 600;
+  transition: background-color var(--oc-dur-fast) var(--oc-ease-out),
+              transform var(--oc-dur-press) var(--oc-ease-out);
+}
+.oc-btn-rec:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  .oc-btn-rec:hover { background-color: var(--oc-rec-hover) !important; }
+}
+
+/* Zero-Reflow GPU Studio Audio Meter Bar (DrawingSurface + live dB readout) */
+.oc-meter-pair { display: flex; flex-direction: row; align-items: center; gap: 6px; }
+.oc-meter-row { display: flex; flex-direction: row; align-items: center; gap: 8px; width: 100%; height: 18px; }
+.oc-meter-label { font-size: 11px; font-weight: 600; color: var(--arc-text-muted); width: 28px; flex-shrink: 0; }
+.oc-meter-readout {
+  font-family: var(--oc-font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11px; color: var(--arc-text-secondary);
+  width: 48px; height: 16px; line-height: 16px; text-align: right; flex-shrink: 0;
+}
+.oc-meter-surface-compact { width: 72px; height: 8px; flex-shrink: 0; }
+.oc-meter-surface-full { flex: 1; min-width: 80px; height: 9px; }
+
+/* 6 Deterministic Speaker Pills (static classes -> O(1) StyleSharing) */
+.oc-spk-pill {
+  display: inline-flex; align-items: center; align-self: flex-start; width: fit-content;
+  height: 20px; padding: 0 7px;
+  border-radius: var(--oc-r-pill); font-size: 11px; font-weight: 600;
+  white-space: nowrap; flex-shrink: 0;
+}
+.oc-spk-0 { background: var(--oc-spk-0-bg); color: var(--oc-spk-0-fg); }
+.oc-spk-1 { background: var(--oc-spk-1-bg); color: var(--oc-spk-1-fg); }
+.oc-spk-2 { background: var(--oc-spk-2-bg); color: var(--oc-spk-2-fg); }
+.oc-spk-3 { background: var(--oc-spk-3-bg); color: var(--oc-spk-3-fg); }
+.oc-spk-4 { background: var(--oc-spk-4-bg); color: var(--oc-spk-4-fg); }
+.oc-spk-5 { background: var(--oc-spk-5-bg); color: var(--oc-spk-5-fg); }
+
+/* Virtualized Transcript & Text-Cut Rows (zero per-row style, zero opacity<1, zero position:relative) */
+.oc-tx-row {
+  width: 100%; box-sizing: border-box;
+  display: flex; flex-direction: row; align-items: flex-start; gap: 10px;
+  padding: 8px 12px; border-radius: var(--oc-r-md);
+  background: transparent; border: 1px solid transparent;
+}
+.oc-tx-row-playing { background: var(--oc-playing-bg); border-color: var(--arc-accent); }
+.oc-tx-row-cut { background: var(--oc-cut-bg); border-color: var(--oc-rec-border); }
+.oc-tx-row-cut .oc-tx-text { color: var(--oc-cut-fg); text-decoration: line-through; }
+.oc-tx-time {
+  font-family: var(--oc-font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11.5px; color: var(--arc-accent);
+  width: 50px; flex-shrink: 0; padding-top: 2px; cursor: pointer;
+}
+.oc-tx-text { font-size: 13.5px; line-height: 1.55; color: var(--arc-foreground); white-space: normal; word-break: break-word; }
+.oc-tx-text-interim { font-size: 13.5px; line-height: 1.55; color: var(--arc-text-muted); white-space: normal; word-break: break-word; }
+.oc-tx-draft-diff {
+  font-size: 11.5px; line-height: 1.45; color: var(--arc-text-muted);
+  white-space: normal; word-break: break-word;
+  padding: 3px 8px; margin-top: 3px; border-radius: var(--oc-r-sm);
+  background: var(--oc-surface-1); border-left: 2px solid var(--oc-border-strong);
+}
+.oc-track-tag {
+  font-size: 10.5px; font-weight: 600; padding: 1px 6px;
+  border-radius: var(--oc-r-pill); background: var(--oc-surface-1);
+  border: 1px solid var(--oc-border-subtle); color: var(--arc-text-secondary);
+}
+.oc-pass-badge {
+  font-size: 10.5px; font-weight: 600; padding: 1px 6px;
+  border-radius: var(--oc-r-pill); color: var(--arc-text-muted);
+}
+.oc-pass-badge-ok { background: var(--arc-accent-subtle); color: var(--arc-accent); }
+.oc-pass-badge-pending { background: var(--oc-surface-1); color: var(--arc-text-secondary); }
+
+/* Incremental Topic Summary Cards */
+.oc-topic-status-bar {
+  display: flex; flex-direction: row; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: var(--oc-r-md);
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
+  flex-shrink: 0;
+}
+.oc-topic-card {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 11px 13px; border-radius: var(--oc-r-md);
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border);
+}
+.oc-topic-card-locked { border-left: 3px solid var(--arc-success); }
+.oc-topic-card-active { border-left: 3px solid var(--arc-accent); background: var(--oc-surface-2); }
+.oc-topic-bullet { font-size: 13px; line-height: 1.5; color: var(--arc-foreground); padding-left: 4px; }
+.oc-topic-actions {
+  display: flex; flex-direction: column; gap: 3px;
+  padding-top: 6px; margin-top: 2px; border-top: 1px dashed var(--oc-border-subtle);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .oc-tx-row:hover { background: var(--oc-surface-1); }
+  .oc-tx-row-playing:hover { background: var(--oc-playing-bg); }
+}
+
+/* Floating "↓ 回到最新字幕" Pill */
+.oc-jump-latest {
+  position: absolute; bottom: 14px; left: 50%;
+  transform: translateX(-50%);
+  display: flex; flex-direction: row; align-items: center; gap: 6px;
+  height: 32px; padding: 0 14px; border-radius: var(--oc-r-pill);
+  background: var(--oc-surface-3); color: var(--arc-accent);
+  border: 1px solid var(--arc-accent);
+  box-shadow: var(--oc-shadow-float);
+  font-size: 12px; font-weight: 600; cursor: pointer; z-index: 20;
+  transition: transform var(--oc-dur-base) var(--oc-ease-out);
+}
+.oc-jump-latest:active { transform: translateX(-50%) scale(0.97); }
+
+/* Empty State & Icon Well */
+.oc-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 28px 18px; text-align: center; flex: 1;
+}
+.oc-icon-box {
+  width: 42px; height: 42px; border-radius: 10px;
+  background: var(--arc-accent-subtle); border: 1px solid var(--oc-border-subtle);
+  display: flex; align-items: center; justify-content: center;
+}
+
+/* Modal Backdrop & Target Thumbnail Picker */
+.oc-modal-backdrop {
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  background: var(--oc-backdrop);
+  display: flex; align-items: center; justify-content: center;
+  padding: 28px; z-index: 900;
+}
+.oc-modal {
+  width: 100%; max-width: 1120px; height: 84%;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;
+  box-shadow: var(--oc-shadow-float);
+}
+.oc-modal-dialog {
+  width: 100%; max-width: 640px; max-height: 86%;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;
+  box-shadow: var(--oc-shadow-float);
+}
+.oc-guide-card {
+  padding: 12px 14px; border-radius: var(--oc-r-md);
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.oc-thumb-grid {
+  display: flex; flex-direction: row; flex-wrap: wrap; gap: 14px;
+  padding: 16px 20px; align-content: flex-start;
+}
+.oc-thumb-card {
+  width: 320px; flex-grow: 1; max-width: 360px;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px; border-radius: 10px;
+  background: var(--oc-surface-1); border: 2px solid var(--oc-border-subtle);
+  cursor: pointer;
+}
+.oc-thumb-card:hover { border-color: var(--arc-accent); background: var(--oc-surface-2); }
+.oc-thumb-card-active { border-color: var(--arc-accent); background: var(--arc-accent-subtle); }
+.oc-thumb-box {
+  width: 100%; height: 176px; border-radius: 7px;
+  background: var(--oc-stage-bg); overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+}

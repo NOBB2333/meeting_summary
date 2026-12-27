@@ -87,6 +87,20 @@ public sealed class SharedRecordingClock
         }
     }
 
+    /// <summary>
+    /// Reads the current host &amp; pause-adjusted timestamps WITHOUT stopping this shared clock,
+    /// used when hot-switching an individual track segment while sibling tracks stay live.
+    /// </summary>
+    public (long HostMicroseconds, long AdjustedMicroseconds) SnapshotCurrentBoundary()
+    {
+        lock (Gate)
+        {
+            long host = _stop ?? TransitionTime();
+            long effective = _pauseStart ?? host;
+            return (host, checked(effective - _removed));
+        }
+    }
+
     /// <summary>Gets a checked host and pause-adjusted boundary on this same clock.</summary>
     public (long HostMicroseconds, long AdjustedMicroseconds) CaptureBoundary()
     {

@@ -1,11 +1,11 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using OpenCap.Core;
 using OpenCap.Core.Meetings;
 using OpenCap.Media;
 using OpenCap.Storage.Meetings;
+using SherpaOnnx;
 
 namespace OpenCap.Speech;
 
@@ -34,11 +34,11 @@ public static class OfflineSpeakerAnalyzer
         new(SpeakerModelKind.CamPlusZh, "diarization-campplus", "CAM++ 中文说话人 (28 MB)",
             "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx", 28_281_139,
             "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",
-            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/7829dca2f727a909e19d5553561ed25/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"),
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"),
         new(SpeakerModelKind.CamPlusZhEn, "diarization-campplus-en", "CAM++ 中英增强说话人 (28 MB)",
             "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", 28_281_165,
             "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
-            "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/7829dca2f727a909e19d5553561ed25/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
         new(SpeakerModelKind.ERes2NetBase, "diarization", "ERes2Net 中文说话人 (40 MB)",
             DefaultEmbedding, 39_593_761, DefaultEmbeddingHash,
             "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx")
@@ -135,7 +135,7 @@ public static class OfflineSpeakerAnalyzer
         SpeakerEmbeddingProfile profile = Profiles.FirstOrDefault(item => item.Kind == models.Kind)
             ?? Profiles.First(item => item.Kind == SpeakerModelKind.ERes2NetBase);
         VerifyModel(modelDirectory, profile, cancellationToken);
-        using var diarizer = new NativeOfflineSpeakerDiarizer(Path.Combine(modelDirectory, Segmentation), Path.Combine(modelDirectory, profile.FileName),
+        using var diarizer = new ManagedOfflineSpeakerDiarizer(Path.Combine(modelDirectory, Segmentation), Path.Combine(modelDirectory, profile.FileName),
             Math.Clamp(Environment.ProcessorCount, 1, 4), speakers, threshold);
         VerifyModel(modelDirectory, profile, cancellationToken);
         if (diarizer.SampleRate != 16_000) throw new InvalidDataException("说话人模型采样率不匹配。");
@@ -183,8 +183,8 @@ public static class OfflineSpeakerAnalyzer
         }
         if (gapStart >= 0) { gapCount++; gapSamples = checked(gapSamples + gapEnd - gapStart); }
         if (source.Fingerprint(cancellationToken) != before) throw new IOException("媒体在解码期间发生变化。");
-        progress?.Report($"本机 CPU 正在分析说话人，音频 {audio.Count / 960_000d:F1} 分钟；模型阶段不能立即中断。");
-        SpeakerTurn[] turns = diarizer.Process(audio.Samples, cancellationToken);
+        progress?.Report($"本机 CPU 正在分析说话人，音频 {audio.Count / 960_000d:F1} 分钟…");
+        SpeakerTurn[] turns = diarizer.Process(audio.Samples, cancellationToken, progress);
         cancellationToken.ThrowIfCancellationRequested();
         if (turns.Length == 0) throw new InvalidDataException("没有检测到可区分的说话人。");
         Dictionary<uint, SpeakerVoiceprint>? voiceprints = null;
@@ -276,87 +276,107 @@ internal sealed class SpeakerSampleBuffer : IDisposable
     public void Dispose() { Array.Clear(_buffer); _buffer = []; Count = 0; }
 }
 
-internal sealed unsafe partial class NativeOfflineSpeakerDiarizer : IDisposable
+internal sealed class ManagedOfflineSpeakerDiarizer : IDisposable
 {
-    private const string Library = "sherpa-onnx-c-api";
-    private nint _handle;
+    private readonly OfflineSpeakerDiarization _diarizer;
+    private bool _disposed;
 
-    [StructLayout(LayoutKind.Sequential)] private struct Pyannote { public nint Model; public float WindowShiftRatio; }
-    [StructLayout(LayoutKind.Sequential)] private struct SegmentationConfig { public Pyannote Pyannote; public int Threads; public int Debug; public nint Provider; }
-    [StructLayout(LayoutKind.Sequential)] private struct EmbeddingConfig { public nint Model; public int Threads; public int Debug; public nint Provider; }
-    [StructLayout(LayoutKind.Sequential)] private struct ClusteringConfig { public int Clusters; public float Threshold; public int Confidence; }
-    [StructLayout(LayoutKind.Sequential)] private struct Config
-    { public SegmentationConfig Segmentation; public EmbeddingConfig Embedding; public ClusteringConfig Clustering; public float MinOn; public float MinOff; }
-    [StructLayout(LayoutKind.Sequential)] private struct Segment { public float Start; public float End; public int Speaker; public float Confidence; }
-
-    public NativeOfflineSpeakerDiarizer(string segmentation, string embedding, int threads, int speakers, float threshold)
+    public ManagedOfflineSpeakerDiarizer(string segmentation, string embedding, int threads, int speakers, float threshold)
     {
-        nint segmentationPath = Marshal.StringToCoTaskMemUTF8(segmentation);
-        nint embeddingPath = Marshal.StringToCoTaskMemUTF8(embedding);
-        nint provider = Marshal.StringToCoTaskMemUTF8("cpu");
-        try
+        var config = new OfflineSpeakerDiarizationConfig();
+        config.Segmentation.Pyannote.Model = segmentation;
+        config.Segmentation.Pyannote.WindowShiftRatio = 0.1f;
+        config.Segmentation.NumThreads = Math.Clamp(threads, 1, 8);
+        config.Segmentation.Provider = "cpu";
+        config.Embedding.Model = embedding;
+        config.Embedding.NumThreads = Math.Clamp(threads, 1, 8);
+        config.Embedding.Provider = "cpu";
+        config.Clustering.NumClusters = speakers == 0 ? -1 : speakers;
+        config.Clustering.Threshold = threshold;
+        config.MinDurationOn = 0.3f;
+        config.MinDurationOff = 0.5f;
+
+        _diarizer = new OfflineSpeakerDiarization(config);
+        if (_diarizer.SampleRate <= 0)
         {
-            var config = new Config
-            {
-                Segmentation = new SegmentationConfig { Pyannote = new Pyannote { Model = segmentationPath, WindowShiftRatio = 0.1f }, Threads = threads, Provider = provider },
-                Embedding = new EmbeddingConfig { Model = embeddingPath, Threads = threads, Provider = provider },
-                Clustering = new ClusteringConfig { Clusters = speakers == 0 ? -1 : speakers, Threshold = threshold },
-                MinOn = 0.3f, MinOff = 0.5f
-            };
-            _handle = Create(&config);
-            if (_handle == 0) throw new InvalidOperationException("无法创建本地说话人分析器。");
+            _diarizer.Dispose();
+            throw new InvalidOperationException("无法创建本地说话人分析器。");
         }
-        finally { Marshal.FreeCoTaskMem(segmentationPath); Marshal.FreeCoTaskMem(embeddingPath); Marshal.FreeCoTaskMem(provider); }
     }
 
-    public int SampleRate => GetSampleRate(_handle);
-
-    public SpeakerTurn[] Process(ReadOnlySpan<float> samples, CancellationToken cancellationToken)
+    public int SampleRate
     {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _diarizer.SampleRate;
+        }
+    }
+
+    public SpeakerTurn[] Process(ReadOnlySpan<float> samples, CancellationToken cancellationToken, IProgress<string>? progress = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        nint result;
-        fixed (float* pointer = samples) result = Analyze(_handle, pointer, samples.Length);
-        if (result == 0) throw new InvalidOperationException("本地说话人分析失败。");
-        try
+        float[] audio = samples.ToArray();
+        try { return ProcessArray(audio, cancellationToken, progress); }
+        finally { Array.Clear(audio); }
+    }
+
+    public SpeakerTurn[] ProcessArray(float[] samples, CancellationToken cancellationToken, IProgress<string>? progress = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(samples);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long lastReportTick = 0;
+        int lastPercent = -1;
+        OfflineSpeakerDiarizationProgressCallback callback = (processed, total, _) =>
+        {
+            if (cancellationToken.IsCancellationRequested) return 1;
+            if (progress is not null && total > 0)
+            {
+                int pct = Math.Clamp(processed * 100 / total, 0, 100);
+                long now = Stopwatch.GetTimestamp();
+                if (pct != lastPercent && (pct == 100 || Stopwatch.GetElapsedTime(lastReportTick, now).TotalMilliseconds >= 200))
+                {
+                    lastPercent = pct;
+                    lastReportTick = now;
+                    progress.Report($"说话人分析进度：{processed}/{total}（{pct}%）…");
+                }
+            }
+            return 0;
+        };
+
+        OfflineSpeakerDiarizationSegment[] raw = _diarizer.ProcessWithCallback(samples, callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (raw.Length > 1_000_000) throw new InvalidDataException("说话人分段数量无效。");
+        if (raw.Length == 0) return [];
+
+        var turns = new List<SpeakerTurn>(raw.Length);
+        var labels = new Dictionary<int, uint>();
+        ulong maxMs = checked((ulong)((long)samples.Length * 1000 / 16_000));
+        for (int i = 0; i < raw.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int count = GetSegmentCount(result);
-            if (count < 0 || count > 1_000_000) throw new InvalidDataException("说话人分段数量无效。");
-            if (count == 0) return [];
-            Segment* native = SortSegments(result);
-            if (native is null) throw new InvalidDataException("无法读取说话人分段。");
-            try
-            {
-                var turns = new List<SpeakerTurn>(count);
-                var labels = new Dictionary<int, uint>();
-                ulong maxMs = checked((ulong)((long)samples.Length * 1000 / 16_000));
-                for (int i = 0; i < count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    Segment segment = native[i];
-                    if (!float.IsFinite(segment.Start) || !float.IsFinite(segment.End) || segment.Speaker < 0
-                        || segment.Start < 0 || segment.End <= segment.Start || segment.Start * 1000d >= maxMs) continue;
-                    ulong start = (ulong)(segment.Start * 1000d);
-                    ulong end = (ulong)Math.Min(maxMs, segment.End * 1000d);
-                    if (end <= start) continue;
-                    if (!labels.TryGetValue(segment.Speaker, out uint label)) labels.Add(segment.Speaker, label = checked((uint)labels.Count + 1));
-                    turns.Add(new SpeakerTurn(start, end, label));
-                }
-                return turns.ToArray();
-            }
-            finally { DestroySegments(native); }
+            OfflineSpeakerDiarizationSegment segment = raw[i];
+            if (!float.IsFinite(segment.Start) || !float.IsFinite(segment.End) || segment.Speaker < 0
+                || segment.Start < 0 || segment.End <= segment.Start || segment.Start * 1000d >= maxMs) continue;
+            ulong start = (ulong)(segment.Start * 1000d);
+            ulong end = (ulong)Math.Min(maxMs, segment.End * 1000d);
+            if (end <= start) continue;
+            if (!labels.TryGetValue(segment.Speaker, out uint label))
+                labels.Add(segment.Speaker, label = checked((uint)labels.Count + 1));
+            turns.Add(new SpeakerTurn(start, end, label));
         }
-        finally { DestroyResult(result); }
+        return turns.ToArray();
     }
 
-    public void Dispose() { if (_handle != 0) { Destroy(_handle); _handle = 0; } }
-
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxCreateOfflineSpeakerDiarization")] private static partial nint Create(Config* config);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxDestroyOfflineSpeakerDiarization")] private static partial void Destroy(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationGetSampleRate")] private static partial int GetSampleRate(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationProcess")] private static partial nint Analyze(nint handle, float* samples, int count);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments")] private static partial int GetSegmentCount(nint result);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime")] private static partial Segment* SortSegments(nint result);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationDestroySegment")] private static partial void DestroySegments(Segment* segments);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOfflineSpeakerDiarizationDestroyResult")] private static partial void DestroyResult(nint result);
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _diarizer.Dispose();
+    }
 }

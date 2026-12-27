@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -107,8 +108,8 @@ public static class FfmpegCli
     public static Task MixAudioAsync(string pathA, string pathB, string outputM4a, int offsetMs = 0, CancellationToken ct = default)
     {
         string filter = offsetMs >= 0
-            ? $"[1:a]adelay={offsetMs}|{offsetMs}[b];[0:a][b]amix=inputs=2:duration=longest:dropout_transition=0[out]"
-            : $"[0:a]adelay={-offsetMs}|{-offsetMs}[a];[a][1:a]amix=inputs=2:duration=longest:dropout_transition=0[out]";
+            ? $"[1:a]adelay={offsetMs}|{offsetMs}[b];[0:a][b]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]"
+            : $"[0:a]adelay={-offsetMs}|{-offsetMs}[a];[a][1:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[out]";
         return RunAsync(["-y", "-i", pathA, "-i", pathB, "-filter_complex", filter, "-map", "[out]", "-c:a", "aac", "-b:a", "128k", outputM4a], ct);
     }
 
@@ -350,17 +351,64 @@ public static class FfmpegCli
     private static string? FindTool(string winName, string unixName)
     {
         string target = OperatingSystem.IsWindows() ? winName : unixName;
-        string local = Path.Combine(AppContext.BaseDirectory, target);
+        string baseDir = AppContext.BaseDirectory;
+
+        string local = Path.Combine(baseDir, target);
         if (File.Exists(local)) return local;
-        string runtime = Path.Combine(AppContext.BaseDirectory, "runtimes", "win-x64", "native", target);
-        if (File.Exists(runtime)) return runtime;
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (pathEnv is null) return null;
-        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+
+        if (OperatingSystem.IsMacOS())
         {
-            string p = Path.Combine(dir.Trim(), target);
-            if (File.Exists(p)) return p;
+            string trimmed = Path.TrimEndingDirectorySeparator(baseDir);
+            DirectoryInfo? macOsDir = new DirectoryInfo(trimmed);
+            DirectoryInfo? contentsDir = macOsDir.Parent;
+            if (macOsDir.Name == "MacOS" && contentsDir?.Name == "Contents"
+                && contentsDir.Parent?.Name.EndsWith(".app", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                string monoBundle = Path.Combine(contentsDir.FullName, "MonoBundle", target);
+                if (File.Exists(monoBundle)) return monoBundle;
+            }
         }
+
+        string currentRid = RuntimeInformation.RuntimeIdentifier;
+        if (!string.IsNullOrWhiteSpace(currentRid))
+        {
+            string currentRuntime = Path.Combine(baseDir, "runtimes", currentRid, "native", target);
+            if (File.Exists(currentRuntime)) return currentRuntime;
+        }
+
+        ReadOnlySpan<string> knownRids =
+        [
+            "osx-arm64",
+            "osx-x64",
+            "win-x64",
+            "win-arm64",
+            "linux-x64",
+            "linux-arm64"
+        ];
+        foreach (string rid in knownRids)
+        {
+            string candidate = Path.Combine(baseDir, "runtimes", rid, "native", target);
+            if (File.Exists(candidate)) return candidate;
+        }
+
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (pathEnv is not null)
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string p = Path.Combine(dir.Trim(), target);
+                if (File.Exists(p)) return p;
+            }
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            string homebrew = Path.Combine("/opt/homebrew/bin", target);
+            if (File.Exists(homebrew)) return homebrew;
+            string usrLocal = Path.Combine("/usr/local/bin", target);
+            if (File.Exists(usrLocal)) return usrLocal;
+        }
+
         return null;
     }
 }

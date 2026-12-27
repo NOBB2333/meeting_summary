@@ -1,0 +1,220 @@
+@namespace OpenCap.App.Shell
+
+<div class="oc-shell">
+    @{
+        StudioPage page = State.ActivePage.Value;
+        bool compact = State.RailCollapsed.Value;
+        bool isRec = State.Recorder.IsRecording.Value;
+        bool isPaused = State.Recorder.IsPaused.Value;
+        ModelCatalogSnapshot cat = State.ModelCatalog.Value;
+        ImageSource? brandIcon = isRec ? AppIconHelper.RecordingImageSource : AppIconHelper.IdleImageSource;
+
+        string pageTitle = page switch
+        {
+            StudioPage.Library => "会议与剪辑工作室",
+            StudioPage.Transcribe => "批量文件转写",
+            StudioPage.Settings => "设置与模型中心",
+            _ => "录制工作台"
+        };
+        string pageSub = page switch
+        {
+            StudioPage.Library => "搜索、文字快剪、多段拼接、AI 纪要与说话人",
+            StudioPage.Transcribe => "批量导入音视频，自动发闷检测与离线/云端精转",
+            StudioPage.Settings => "统一管理模型中心、转写渠道、AEC/降噪与 AI 服务",
+            _ => "第一屏：实时预览与配置 · 向下滚动第二屏：实时转录与纪要"
+        };
+    }
+
+    <div class="@(compact ? "oc-rail oc-rail-compact" : "oc-rail")">
+        <div class="oc-rail-brand">
+            <div class="oc-brand-group">
+                @if (brandIcon is not null)
+                {
+                    <Image Source="@brandIcon" Class="oc-brand-icon" />
+                }
+                else
+                {
+                    <Icon Document="@ArcIcons.Mic" Size="24px" Class="shrink-0" />
+                }
+                @if (!compact)
+                {
+                    <div class="oc-col-tight min-w-0">
+                        <text class="oc-brand-title">OpenCap</text>
+                        <text class="oc-brand-sub">本地隐私会议工作台</text>
+                    </div>
+                }
+            </div>
+            @if (!compact)
+            {
+                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.RailCollapsed.Value = true)">
+                    <Icon Document="@ArcIcons.PanelLeft" Size="15px" />
+                </Button>
+            }
+        </div>
+
+        <div class="oc-rail-nav">
+            @if (compact)
+            {
+                <div class="oc-nav-item oc-nav-item-compact" @onclick="@(() => State.RailCollapsed.Value = false)">
+                    <Icon Document="@ArcIcons.PanelLeft" Size="16px" />
+                </div>
+            }
+
+            <div class="@NavClass(page == StudioPage.Record, compact)" @onclick="@(() => State.ActivePage.Value = StudioPage.Record)">
+                <Icon Document="@ArcIcons.Monitor" Size="19px" Class="shrink-0" />
+                @if (!compact)
+                {
+                    <text class="oc-grow">录制工作台</text>
+                    @if (isRec)
+                    {
+                        <StatusDot Tone="@(isPaused ? StatusDotTone.Warning : StatusDotTone.Danger)" Pulse="@(!isPaused)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                    }
+                    else if (State.Recorder.IsListeningOnly.Value)
+                    {
+                        <StatusDot Tone="StatusDotTone.Success" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
+                    }
+                }
+            </div>
+
+            <div class="@NavClass(page == StudioPage.Library, compact)" @onclick="@(() => State.ActivePage.Value = StudioPage.Library)">
+                <Icon Document="@ArcIcons.Folder" Size="19px" Class="shrink-0" />
+                @if (!compact)
+                {
+                    <text class="oc-grow">会议与剪辑</text>
+                    @if (State.Meetings.Value.Count > 0)
+                    {
+                        <Badge Variant="BadgeVariant.Outline">@State.Meetings.Value.Count</Badge>
+                    }
+                }
+            </div>
+
+            <div class="@NavClass(page == StudioPage.Transcribe, compact)" @onclick="@(() => State.ActivePage.Value = StudioPage.Transcribe)">
+                <Icon Document="@ArcIcons.FilePlay" Size="19px" Class="shrink-0" />
+                @if (!compact)
+                {
+                    <text>文件转写</text>
+                }
+            </div>
+
+            <div class="@NavClass(page == StudioPage.Settings, compact)" @onclick="@(() => State.ActivePage.Value = StudioPage.Settings)">
+                <Icon Document="@ArcIcons.Settings" Size="19px" Class="shrink-0" />
+                @if (!compact)
+                {
+                    <text class="oc-grow">设置与模型</text>
+                    @if (State.Updater.HasUpdateBadge.Value)
+                    {
+                        <Badge Variant="BadgeVariant.Accent">新</Badge>
+                    }
+                }
+            </div>
+        </div>
+
+        <div class="oc-rail-footer">
+            @if (!compact)
+            {
+                <div class="oc-model-chip" @onclick="@(() => State.ActivePage.Value = StudioPage.Settings)">
+                    <div class="oc-row-tight">
+                        <StatusDot Tone="@(cat.TotalInstalled > 0 ? StatusDotTone.Success : StatusDotTone.Warning)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text class="oc-h2 text-xs">本地模型健康</text>
+                        <div class="oc-grow"></div>
+                        <Badge Variant="BadgeVariant.Outline">@cat.TotalInstalled</Badge>
+                    </div>
+                    <text class="oc-caption oc-truncate">离线 @cat.OfflineCount · 流式 @cat.OnlineCount · 声纹 @cat.SpeakerCount · 降噪 @cat.DenoiserCount</text>
+                </div>
+            }
+
+            <div class="oc-rail-utils">
+                <ThemeSwitcher Size="ControlSize.Small"
+                               Variant="ButtonVariant.Ghost"
+                               IsIconOnly="@compact"
+                               ShowLabel="@(!compact)"
+                               Text="@(State.IsDark.Value ? "深色主题" : "浅色主题")"
+                               OnToggle="@OnThemeToggled" />
+                @if (!compact)
+                {
+                    <Badge Variant="BadgeVariant.Outline">@ShortPlatformName()</Badge>
+                }
+            </div>
+        </div>
+    </div>
+
+    <div class="oc-workspace">
+        <div class="oc-topbar">
+            <div class="oc-topbar-left">
+                <text class="oc-topbar-title">@pageTitle</text>
+                <text class="oc-caption oc-truncate">@pageSub</text>
+                <Badge Variant="BadgeVariant.Outline">@State.Recorder.ActiveChannelLabel.Value</Badge>
+            </div>
+            <div class="oc-topbar-right">
+                @if (isRec)
+                {
+                    <div class="oc-pill oc-pill-rec">
+                        <StatusDot Tone="@(isPaused ? StatusDotTone.Warning : StatusDotTone.Danger)" Pulse="@(!isPaused)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>@(isPaused ? "录制已暂停" : "共享时钟录制中")</text>
+                    </div>
+                }
+                else if (State.Recorder.IsListeningOnly.Value)
+                {
+                    <div class="oc-pill">
+                        <StatusDot Tone="StatusDotTone.Success" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>实时听写中（不录文件）</text>
+                    </div>
+                }
+                else
+                {
+                    <div class="oc-pill">
+                        <StatusDot Tone="StatusDotTone.Success" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>@(State.Recorder.AsrWarmReady.Value ? "模型已预热 ✓" : "模型预热中") · AEC: @State.Recorder.ActiveAecBackend.Value</text>
+                    </div>
+                }
+            </div>
+        </div>
+
+        <div class="oc-viewport">
+            @if (page == StudioPage.Library)
+            {
+                <LibraryPage State="@State" />
+            }
+            else if (page == StudioPage.Transcribe)
+            {
+                <TranscribePage State="@State" />
+            }
+            else if (page == StudioPage.Settings)
+            {
+                <SettingsPage State="@State" />
+            }
+            else
+            {
+                <RecordPage State="@State" />
+            }
+        </div>
+
+        <GlobalRecordingDock State="@State" />
+    </div>
+
+    <ToastStack Store="@AppHost.Toasts" Position="ToastPosition.BottomRight" />
+</div>
+
+@code {
+    public AppState State { get; set; } = null!;
+
+    private static string NavClass(bool active, bool compact)
+    {
+        if (compact) return active ? "oc-nav-item oc-nav-item-compact oc-nav-item-active" : "oc-nav-item oc-nav-item-compact";
+        return active ? "oc-nav-item oc-nav-item-active" : "oc-nav-item";
+    }
+
+    private string ShortPlatformName()
+    {
+        if (OperatingSystem.IsMacOS()) return "macOS";
+        if (OperatingSystem.IsWindows()) return "Windows";
+        return "Desktop";
+    }
+
+    private void OnThemeToggled(bool isDark)
+    {
+        State.Settings.Theme = isDark ? "dark" : "light";
+        State.Settings.Save();
+        AppThemeController.Apply(State.Settings.Theme, State.Settings.UiDensity, State.Settings.MotionLevel);
+    }
+}

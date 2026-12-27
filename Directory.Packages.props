@@ -1,28 +1,29 @@
 <Project>
   <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
   <ItemGroup>
-    <!-- AwAUI 0.3.8 Core & Desktop hosts -->
-    <PackageVersion Include="AwAUI.Desktop" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Desktop.Windows" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Desktop.Linux" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Desktop.macOS" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.UI" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Mvvm" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Icons.Lucide" Version="0.3.8" />
-    <PackageVersion Include="AwAUI.Headless" Version="0.3.8" />
-    <!-- AwA.Arc 0.3.3 Design System & Controls -->
-    <PackageVersion Include="AwAUI.Arc" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.Themes.Corners" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.Markdown" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.StreamMark" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.Audio" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.Video" Version="0.3.3" />
-    <PackageVersion Include="AwAUI.Arc.Chat" Version="0.3.3" />
-    <!-- Core app dependencies -->
-    <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.14" />
-    <PackageVersion Include="org.k2fsa.sherpa.onnx" Version="1.13.8" />
+    <!-- AwAUI 0.3.25 Desktop Entry, Markup (.awaui), Tailwind v4, Media, Icons, DevTools, Headless -->
+    <PackageVersion Include="AwAUI.Desktop.App" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Desktop" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.UI" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Controls" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Markup" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Tailwind" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Icons.Lucide" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Media" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Media.Desktop" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.DevTools" Version="0.3.25" />
+    <PackageVersion Include="AwAUI.Headless" Version="0.3.25" />
+
+    <!-- AwA.Arc 0.3.10 Design System, Streaming Markdown & AI Chat (compatible with AwAUI >= 0.3.23) -->
+    <PackageVersion Include="AwAUI.Arc" Version="0.3.10" />
+    <PackageVersion Include="AwAUI.Arc.Themes.Corners" Version="0.3.10" />
+    <PackageVersion Include="AwAUI.Arc.Markdown" Version="0.3.10" />
+    <PackageVersion Include="AwAUI.Arc.StreamMark" Version="0.3.10" />
+    <PackageVersion Include="AwAUI.Arc.Chat" Version="0.3.10" />
+
+    <!-- Audio DSP, Speech Recognition, Media & Data (.NET 11 aligned) -->
+    <PackageVersion Include="org.k2fsa.sherpa.onnx" Version="2.0.4" />
+    <PackageVersion Include="SoundFlow.Extensions.WebRtc.Apm" Version="1.4.2" />
     <PackageVersion Include="FFmpeg.AutoGen.Bindings.DynamicallyLoaded" Version="9.0.1.1" />
     <PackageVersion Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.osx-arm64" Version="9.0.2.1800" />
     <PackageVersion Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.osx-x64" Version="9.0.2.1800" />
@@ -30,9 +31,12 @@
     <PackageVersion Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.win-arm64" Version="9.0.2.1800" />
     <PackageVersion Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.linux-x64" Version="9.0.2.1800" />
     <PackageVersion Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.linux-arm64" Version="9.0.2.1800" />
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
-    <PackageVersion Include="xunit" Version="2.9.3" />
-    <PackageVersion Include="xunit.v3" Version="3.2.2" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.1" />
+
+    <!-- Testing -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
   </ItemGroup>
 </Project>

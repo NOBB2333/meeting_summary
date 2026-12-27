@@ -2,99 +2,335 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (without leading v, e.g. 4.0.0)
+        description: 'Release version (e.g. 3.0.0 or 3.1.0-beta.1; leading v is optional)'
         required: true
-        default: 4.0.0
+        default: '3.0.0'
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release (auto-enabled when version contains "-")'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create GitHub Release as a draft'
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: 'Publish GitHub Release on manual run (tag pushes always publish)'
+        required: false
+        default: true
+        type: boolean
       flavor:
-        description: Build identity
+        description: 'Build identity'
+        required: false
+        default: 'Production'
         type: choice
-        options: [Production, Development]
-        default: Production
-        required: true
+        options:
+          - Production
+          - Development
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
-  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
-  FLAVOR: ${{ github.ref_type == 'tag' && 'Production' || inputs.flavor }}
 
 jobs:
-  build-packages:
-    name: Build (${{ matrix.rid }})
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      flavor: ${{ steps.meta.outputs.flavor }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_FLAVOR: ${{ inputs.flavor }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            RAW_VERSION="$REF_NAME"
+            FLAVOR="Production"
+            DRAFT="false"
+            PUBLISH_RELEASE="true"
+            PRERELEASE="false"
+          else
+            RAW_VERSION="$INPUT_VERSION"
+            FLAVOR="${INPUT_FLAVOR:-Production}"
+            DRAFT="${INPUT_DRAFT:-false}"
+            PUBLISH_RELEASE="${INPUT_PUBLISH_RELEASE:-true}"
+            PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+
+          VERSION="${RAW_VERSION#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version: '$RAW_VERSION' (normalized: '$VERSION'). Expected e.g. 3.0.0 or 3.1.0-beta.1." >&2
+            exit 1
+          fi
+
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          TAG="v${VERSION}"
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "flavor=$FLAVOR"
+            echo "prerelease=$PRERELEASE"
+            echo "draft=$DRAFT"
+            echo "publish_release=$PUBLISH_RELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release: tag=$TAG version=$VERSION flavor=$FLAVOR prerelease=$PRERELEASE draft=$DRAFT publish_release=$PUBLISH_RELEASE"
+
+  test:
+    name: Test (${{ matrix.target_os }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            rid: win-x64
           - os: macos-15
-            rid: osx-arm64
-          - os: ubuntu-24.04
-            rid: linux-x64
-          - os: ubuntu-24.04-arm
-            rid: linux-arm64
+            target_os: macOS
+          - os: windows-latest
+            target_os: Windows
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-          include-prerelease: true
+          cache: true
+          cache-dependency-path: |
+            Directory.Packages.props
+            Directory.Build.props
+            **/*.csproj
 
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang zlib1g-dev libglib2.0-0t64 libfontconfig1 libice6 libsm6 libx11-6 libxcb1 libxcb-randr0 libxcb-xfixes0
+      - name: Restore solution
+        run: dotnet restore OpenCap.slnx -p:OpenCapTargetOS=${{ matrix.target_os }}
 
-      - name: Install macOS workload
-        if: runner.os == 'macOS'
-        run: dotnet workload install macos
+      - name: Build solution (Release)
+        run: dotnet build OpenCap.slnx -c Release --no-restore -p:OpenCapTargetOS=${{ matrix.target_os }}
 
-      - name: Package Release (${{ matrix.rid }})
-        shell: pwsh
-        run: |
-          $v = $env:VERSION.TrimStart('v')
-          pwsh -File scripts/package-release.ps1 -Rid ${{ matrix.rid }} -Version $v -Flavor $env:FLAVOR -OutputDir dist
+      - name: Run unit & integration tests
+        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build -p:OpenCapTargetOS=${{ matrix.target_os }}
 
-      - name: Upload platform artifact
-        uses: actions/upload-artifact@v4
+  package-macos:
+    name: Package macOS (${{ matrix.rid }})
+    needs: [prepare, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [osx-arm64, osx-x64]
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v6
         with:
-          name: release-${{ matrix.rid }}
-          path: dist/*
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            Directory.Packages.props
+            Directory.Build.props
+            **/*.csproj
+
+      - name: Import Apple signing certificate (optional)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" || -z "${APPLE_SIGN_IDENTITY:-}" ]]; then
+            echo "No Apple Developer ID signing secrets configured — using ad-hoc signing ('-')."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/opencap-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/opencap-cert.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "APPLE_SIGN_IDENTITY=$APPLE_SIGN_IDENTITY" >> "$GITHUB_ENV"
+          echo "Imported signing identity into temporary keychain."
+
+      - name: Package macOS app bundle, DMG & ZIP (${{ matrix.rid }})
+        shell: bash
+        run: |
+          bash scripts/package-macos-app.sh \
+            "${{ matrix.rid }}" \
+            "${{ needs.prepare.outputs.version }}" \
+            "${{ needs.prepare.outputs.flavor }}" \
+            dist
+
+      - name: Notarize macOS DMG (optional)
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_SIGN_IDENTITY:-}" || -z "${APPLE_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Notarization secrets not configured — skipping notarization."
+            exit 0
+          fi
+          DMG_PATH="dist/OpenCap-${{ needs.prepare.outputs.version }}-${{ matrix.rid }}.dmg"
+          xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/opencap-cert.p12"
+          if [[ -f "$RUNNER_TEMP/opencap-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/opencap-signing.keychain-db" || true
+          fi
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencap-${{ matrix.rid }}
+          path: |
+            dist/OpenCap-*.dmg
+            dist/OpenCap-*.zip
           if-no-files-found: error
 
-  publish-github-release:
-    name: Publish GitHub Release
-    needs: build-packages
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
+  package-windows:
+    name: Package Windows (${{ matrix.rid }})
+    needs: [prepare, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64]
+    runs-on: windows-latest
     steps:
-      - name: Download all platform packages
-        uses: actions/download-artifact@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v6
         with:
-          path: artifacts-all
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            Directory.Packages.props
+            Directory.Build.props
+            **/*.csproj
+
+      - name: Package Windows ZIP (${{ matrix.rid }})
+        shell: pwsh
+        run: |
+          pwsh -File scripts/package-release.ps1 `
+            -Rid "${{ matrix.rid }}" `
+            -Version "${{ needs.prepare.outputs.version }}" `
+            -Flavor "${{ needs.prepare.outputs.flavor }}" `
+            -OutputDir dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencap-${{ matrix.rid }}
+          path: dist/OpenCap-*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, package-macos, package-windows]
+    if: ${{ needs.prepare.outputs.publish_release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (for manifest generator)
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/generate-update-manifest.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download all platform packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: opencap-*
+          path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+      - name: Generate unified SHA256SUMS.txt and update.json
+        shell: bash
         run: |
-          cd artifacts-all
-          sha256sum OpenCap4-* > SHA256SUMS.txt
-          ls -lh
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber OpenCap4-* SHA256SUMS.txt
-          else
-            gh release create "$TAG" --generate-notes --title "OpenCap $TAG" OpenCap4-* SHA256SUMS.txt
+          set -euo pipefail
+          python3 scripts/generate-update-manifest.py \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --dist release-assets \
+            --repo "${{ github.repository }}"
+          cd release-assets
+          shopt -s nullglob
+          files=(OpenCap-*.dmg OpenCap-*.zip)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No release assets found in release-assets/." >&2
+            exit 1
           fi
+          mapfile -t sorted < <(printf '%s\n' "${files[@]}" | sort)
+          sha256sum "${sorted[@]}" > SHA256SUMS.txt
+          echo "=== Release Assets ==="
+          ls -lh "${sorted[@]}" SHA256SUMS.txt update.json
+          echo "=== update.json ==="
+          cat update.json
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: OpenCap ${{ needs.prepare.outputs.tag }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/OpenCap-*.dmg
+            release-assets/OpenCap-*.zip
+            release-assets/SHA256SUMS.txt
+            release-assets/update.json

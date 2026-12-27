@@ -1,9 +1,10 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using OpenCap.Core;
 using OpenCap.Core.Meetings;
 using OpenCap.Storage.Meetings;
+using SherpaOfflinePunctuation = SherpaOnnx.OfflinePunctuation;
+using SherpaOfflinePunctuationConfig = SherpaOnnx.OfflinePunctuationConfig;
 
 namespace OpenCap.Speech;
 
@@ -73,7 +74,7 @@ public static class OfflinePunctuation
         progress?.Report("正在校验并加载本地标点模型…");
         using ReadOnlyMediaSession source = ReadOnlyMediaFile.OpenSession(path);
         MediaFingerprint fingerprint = Verify(source, token);
-        using var punctuator = new NativeOfflinePunctuation(path);
+        using var punctuator = new ManagedOfflinePunctuation(path);
         if (source.Fingerprint(token) != fingerprint) throw new IOException("标点模型在加载期间发生变化。");
         var suggestions = new List<PunctuationSuggestion>();
         for (int index = 0; index < eligible.Length; index++)
@@ -110,7 +111,7 @@ public static class OfflinePunctuation
 internal sealed class VerifiedOfflinePunctuationSession : IDisposable
 {
     private readonly ReadOnlyMediaSession _source;
-    private readonly NativeOfflinePunctuation _punctuator;
+    private readonly ManagedOfflinePunctuation _punctuator;
     private readonly MediaFingerprint _fingerprint;
 
     public VerifiedOfflinePunctuationSession(string directory, CancellationToken token)
@@ -118,11 +119,11 @@ internal sealed class VerifiedOfflinePunctuationSession : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         string path = Path.Combine(Path.GetFullPath(directory), "model.int8.onnx");
         _source = ReadOnlyMediaFile.OpenSession(path);
-        NativeOfflinePunctuation? punctuator = null;
+        ManagedOfflinePunctuation? punctuator = null;
         try
         {
             _fingerprint = OfflinePunctuation.Verify(_source, token);
-            punctuator = new NativeOfflinePunctuation(path);
+            punctuator = new ManagedOfflinePunctuation(path);
             if (_source.Fingerprint(token) != _fingerprint)
                 throw new IOException("标点模型在加载期间发生变化。");
             _punctuator = punctuator;
@@ -234,62 +235,33 @@ public static class PunctuationProjection
     }
 }
 
-internal sealed unsafe partial class NativeOfflinePunctuation : IDisposable
+internal sealed class ManagedOfflinePunctuation : IDisposable
 {
-    private const string Library = "sherpa-onnx-c-api";
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private nint _handle;
+    private readonly SherpaOfflinePunctuation _punctuator;
+    private bool _disposed;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ModelConfig { public nint CtTransformer; public int NumThreads; public int Debug; public nint Provider; }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Configuration { public ModelConfig Model; }
-
-    public NativeOfflinePunctuation(string path)
+    public ManagedOfflinePunctuation(string path)
     {
-        nint model = 0;
-        nint provider = 0;
-        try
-        {
-            model = Marshal.StringToCoTaskMemUTF8(path);
-            provider = Marshal.StringToCoTaskMemUTF8("cpu");
-            var config = new Configuration { Model = new ModelConfig { CtTransformer = model, NumThreads = 1, Provider = provider } };
-            _handle = Create(ref config);
-            if (_handle == 0) throw new InvalidOperationException("无法创建本地标点模型。");
-        }
-        finally { Marshal.FreeCoTaskMem(model); Marshal.FreeCoTaskMem(provider); }
+        if (!File.Exists(path)) throw new FileNotFoundException("找不到本地标点模型文件。", path);
+        var config = new SherpaOfflinePunctuationConfig();
+        config.Model.CtTransformer = path;
+        config.Model.NumThreads = 1;
+        config.Model.Provider = "cpu";
+        _punctuator = new SherpaOfflinePunctuation(config);
     }
 
     public string Predict(string input)
     {
-        ObjectDisposedException.ThrowIf(_handle == 0, this);
-        nint result = AddPunctuation(_handle, input);
-        if (result == 0) throw new InvalidDataException("本地标点模型未返回结果。");
-        try
-        {
-            byte* bytes = (byte*)result;
-            int length = 0;
-            while (length < 8192 && bytes[length] != 0) length++;
-            if (length == 8192) throw new InvalidDataException("本地标点结果过长。");
-            try { return StrictUtf8.GetString(new ReadOnlySpan<byte>(bytes, length)); }
-            catch (DecoderFallbackException error) { throw new InvalidDataException("本地标点结果不是有效 UTF-8。", error); }
-        }
-        finally { FreeText(result); }
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        string result = _punctuator.AddPunct(input) ?? throw new InvalidDataException("本地标点模型未返回结果。");
+        if (Encoding.UTF8.GetByteCount(result) > 8192) throw new InvalidDataException("本地标点结果过长。");
+        return result;
     }
 
     public void Dispose()
     {
-        if (_handle == 0) return;
-        Destroy(_handle);
-        _handle = 0;
+        if (_disposed) return;
+        _disposed = true;
+        _punctuator.Dispose();
     }
-
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxCreateOfflinePunctuation")]
-    private static partial nint Create(ref Configuration config);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxDestroyOfflinePunctuation")]
-    private static partial void Destroy(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOfflinePunctuationAddPunct", StringMarshalling = StringMarshalling.Utf8)]
-    private static partial nint AddPunctuation(nint handle, string text);
-    [LibraryImport(Library, EntryPoint = "SherpaOfflinePunctuationFreeText")]
-    private static partial void FreeText(nint text);
 }

@@ -15,7 +15,9 @@ public enum OfflineModelKind
     FireRedAsrLarge,
     FireRedAsr2,
     FireRedAsr2Ctc,
-    FunAsrNano
+    FunAsrNano,
+    Qwen3Asr,
+    WhisperTurbo
 }
 
 public sealed record OfflineModelIdentity(string ModelId, string Sha256, bool HasNativePunctuation, string TokensSha256 = "");
@@ -87,6 +89,8 @@ internal static class OfflineModelValidation
             OfflineModelKind.FireRedAsr2 => new("sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26", "", false, ""),
             OfflineModelKind.FireRedAsr2Ctc => new("sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25", "", false, ""),
             OfflineModelKind.FunAsrNano => new("sherpa-onnx-funasr-nano-int8-2025-12-30", "", true, ""),
+            OfflineModelKind.Qwen3Asr => new("sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", "", true, ""),
+            OfflineModelKind.WhisperTurbo => new("sherpa-onnx-whisper-turbo", "", true, ""),
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
     }
@@ -105,7 +109,7 @@ internal static class OfflineModelValidation
         if (TryReadReceipt(directory, cancellationToken) is { } receipt)
         {
             VerifyArchiveReceipt(directory, receipt, cancellationToken);
-            if (includeVad) VerifyFile(directory, Vad, cancellationToken);
+            if (includeVad) VerifyAnyVad(directory, cancellationToken);
             return receipt.Kind;
         }
 
@@ -114,8 +118,38 @@ internal static class OfflineModelValidation
         VerifyFile(directory, profile.Value.Primary, cancellationToken);
         if (profile.Value.Secondary is { } secondary) VerifyFile(directory, secondary, cancellationToken);
         VerifyFile(directory, profile.Value.Tokens, cancellationToken);
-        if (includeVad) VerifyFile(directory, Vad, cancellationToken);
+        if (includeVad) VerifyAnyVad(directory, cancellationToken);
         return profile.Value.Kind;
+    }
+
+    private static void VerifyAnyVad(string directory, CancellationToken cancellationToken)
+    {
+        string localSilero = Path.Combine(directory, Vad.Name);
+        if (File.Exists(localSilero))
+        {
+            VerifyFile(directory, Vad, cancellationToken);
+            return;
+        }
+
+        string? tenVad = AuxiliaryModelCatalog.FindTenVadPath(directory);
+        if (!string.IsNullOrEmpty(tenVad) && File.Exists(tenVad))
+        {
+            AuxiliaryModelCatalog.VerifyKnownTenVadIfPinned(tenVad, cancellationToken);
+            return;
+        }
+
+        string? sharedSilero = AuxiliaryModelCatalog.FindSileroVadPath(directory);
+        if (!string.IsNullOrEmpty(sharedSilero) && File.Exists(sharedSilero))
+        {
+            if (string.Equals(Path.GetFileName(sharedSilero), Vad.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                using ReadOnlyMediaSession session = ReadOnlyMediaFile.OpenSession(sharedSilero);
+                VerifyOpened(session, Vad, cancellationToken);
+            }
+            return;
+        }
+
+        throw InvalidModel(Vad.Name);
     }
 
     private static ModelProfile? MatchPinnedProfile(string directory)

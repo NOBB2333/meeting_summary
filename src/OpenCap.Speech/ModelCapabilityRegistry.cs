@@ -40,8 +40,16 @@ public static class ModelCapabilityRegistry
             "CT 标点、会后说话人分析", "CPU 多核"),
         OfflineModelKind.FunAsrNano => new("VAD 分段离线识别 (FunASR-Nano LLM)",
             "中文/方言/英/日多语大模型，支持原生标点与热词增强", "模型原生输出，无需 CT", "启用 ITN",
-            "支持热词与背景提示", "VAD 句段时间，非逐词对齐", "EncoderAdaptor/LLM/Embedding、Tokenizer、Silero VAD",
+            "支持热词与背景提示", "VAD 句段时间，非逐词对齐", "EncoderAdaptor/LLM/Embedding、Tokenizer、VAD",
             "会后说话人分析", "CPU 多核"),
+        OfflineModelKind.Qwen3Asr => new("VAD 分段离线识别 (Qwen3-ASR 0.6B)",
+            "30+ 语言与中文方言大模型，支持原生标点、ITN 与热词", "模型原生输出，无需 CT", "模型原生 ITN",
+            "支持热词与术语提示", "VAD 句段时间，非逐词对齐", "ConvFrontend/Encoder/Decoder、Tokenizer、VAD",
+            "会后说话人分析、神经降噪", "CPU 多核"),
+        OfflineModelKind.WhisperTurbo => new("VAD 分段离线识别 (Whisper Large-v3 Turbo)",
+            "多语言高精度模型（英文及跨语会议强项），支持语言提示", "模型原生输出，无需 CT", "模型原生",
+            "通过后处理术语表增强", "VAD 句段时间，非逐词对齐", "Encoder/Decoder、Tokens、VAD",
+            "会后说话人分析、神经降噪", "CPU 多核"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -69,6 +77,8 @@ public static class ModelCapabilityRegistry
             "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26" => OfflineModelKind.FireRedAsr2,
             "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25" => OfflineModelKind.FireRedAsr2Ctc,
             "sherpa-onnx-funasr-nano-int8-2025-12-30" => OfflineModelKind.FunAsrNano,
+            "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" => OfflineModelKind.Qwen3Asr,
+            "sherpa-onnx-whisper-turbo" => OfflineModelKind.WhisperTurbo,
             _ => null
         };
     }

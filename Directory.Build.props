@@ -8,9 +8,17 @@
     <AnalysisLevel>latest</AnalysisLevel>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <Deterministic>true</Deterministic>
-    <!-- A plain build remains isolated from production and from OpenCap 3.x. -->
+    <Version Condition="'$(Version)' == ''">3.0.0</Version>
+    <!-- A plain build remains isolated from production and from legacy OpenCap. -->
     <OpenCapBuildFlavor Condition="'$(OpenCapBuildFlavor)' == ''">Development</OpenCapBuildFlavor>
     <DefineConstants Condition="'$(OpenCapBuildFlavor)' == 'Production'">$(DefineConstants);OPENCAP_PRODUCTION</DefineConstants>
+    <!-- Compute target desktop OS early (before restore) matching AwAUI.Desktop.App semantics -->
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))">Windows</OpenCapTargetOS>
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx'))">macOS</OpenCapTargetOS>
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux'))">Linux</OpenCapTargetOS>
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">Windows</OpenCapTargetOS>
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">macOS</OpenCapTargetOS>
+    <OpenCapTargetOS Condition="'$(OpenCapTargetOS)' == '' and $([MSBuild]::IsOSPlatform('Linux'))">Linux</OpenCapTargetOS>
   </PropertyGroup>
   <Target Name="ValidateOpenCapBuildFlavor" BeforeTargets="PrepareForBuild"
           Condition="'$(OpenCapBuildFlavor)' != 'Development' and '$(OpenCapBuildFlavor)' != 'Production'">

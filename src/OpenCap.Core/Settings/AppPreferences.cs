@@ -47,9 +47,9 @@ public sealed class AppPreferences
     public string RecordingReviewLanguage { get; set; } = "auto";
     public bool RecordingReviewPunctuation { get; set; }
     public long RecordingReviewQuotaBytes { get; set; } = 2L * 1024 * 1024 * 1024;
-    public string AiProtocol { get; set; } = "anthropic";
-    public string AiBaseUrl { get; set; } = "https://api.deepseek.com/anthropic/v1";
-    public string AiModel { get; set; } = "deepseek-chat";
+    public string AiProtocol { get; set; } = "openai";
+    public string AiBaseUrl { get; set; } = "";
+    public string AiModel { get; set; } = "";
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
 }
 

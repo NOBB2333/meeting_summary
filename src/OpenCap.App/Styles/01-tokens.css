@@ -1,0 +1,93 @@
+/* ==========================================================================
+   OpenCap Design Tokens — Layered on AwA.Arc 0.3.10 OKLCH Reactive Engine
+   Cross-platform font stacks, 3-tier surfaces, studio crimson CTA, 6-speaker
+   OKLCH pill ramp, and Emil Kowalski motion timing.
+   ========================================================================== */
+:root {
+  --oc-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+                  "Segoe UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --oc-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono",
+                  Consolas, Menlo, monospace;
+
+  /* 3-Tier Surface Hierarchy */
+  --oc-surface-0: var(--arc-background);
+  --oc-surface-1: var(--arc-surface-muted);
+  --oc-surface-2: var(--arc-surface);
+  --oc-surface-3: var(--arc-popover, var(--arc-surface));
+
+  --oc-border: var(--arc-border);
+  --oc-border-subtle: var(--arc-border-subtle);
+  --oc-border-strong: var(--arc-border-strong, var(--arc-border));
+
+  /* Semantic Recording, Dual-Track & Status Tokens (Light) */
+  --oc-rec: oklch(0.577 0.215 24.5);
+  --oc-rec-hover: oklch(0.515 0.215 24.5);
+  --oc-rec-subtle: oklch(0.955 0.032 20);
+  --oc-rec-border: oklch(0.82 0.11 22);
+  --oc-rec-fg: oklch(0.99 0 0);
+
+  --oc-track-sys: oklch(0.60 0.15 162);
+  --oc-track-mic: oklch(0.55 0.19 262);
+  --oc-cut-bg: oklch(0.965 0.018 22);
+  --oc-cut-fg: oklch(0.58 0.03 250);
+  --oc-playing-bg: oklch(0.945 0.035 262);
+  --oc-stage-bg: oklch(0.15 0.014 255);
+  --oc-stage-fg: oklch(0.86 0.012 255);
+  --oc-stage-pill-bg: oklch(0.16 0.014 255 / 0.82);
+  --oc-stage-pill-border: oklch(0.98 0 0 / 0.18);
+  --oc-backdrop: oklch(0.14 0.015 255 / 0.56);
+
+  /* Deterministic 6-Speaker OKLCH Pill Ramp (Light) */
+  --oc-spk-0-bg: oklch(0.94 0.045 260); --oc-spk-0-fg: oklch(0.42 0.15 260);
+  --oc-spk-1-bg: oklch(0.94 0.050 162); --oc-spk-1-fg: oklch(0.40 0.13 162);
+  --oc-spk-2-bg: oklch(0.94 0.055 310); --oc-spk-2-fg: oklch(0.43 0.15 310);
+  --oc-spk-3-bg: oklch(0.95 0.055 68);  --oc-spk-3-fg: oklch(0.46 0.13 62);
+  --oc-spk-4-bg: oklch(0.94 0.048 210); --oc-spk-4-fg: oklch(0.41 0.13 210);
+  --oc-spk-5-bg: oklch(0.94 0.048 15);  --oc-spk-5-fg: oklch(0.45 0.15 18);
+
+  --oc-r-sm: 6px;
+  --oc-r-md: 8px;
+  --oc-r-lg: 12px;
+  --oc-r-pill: 999px;
+
+  --oc-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --oc-dur-press: 120ms;
+  --oc-dur-fast: 150ms;
+  --oc-dur-base: 200ms;
+
+  --oc-shadow-float: 0 8px 24px -4px oklch(0.18 0.02 255 / 0.14),
+                     0 2px 6px -1px oklch(0.18 0.02 255 / 0.08);
+  --oc-shadow-dock: 0 -4px 16px -4px oklch(0.18 0.02 255 / 0.08);
+}
+
+/* Verified AwA.Arc 0.3.10 dark-mode root selector */
+[data-arc-theme="dark"] {
+  --oc-rec: oklch(0.64 0.21 24);
+  --oc-rec-hover: oklch(0.69 0.20 24);
+  --oc-rec-subtle: oklch(0.26 0.065 24);
+  --oc-rec-border: oklch(0.45 0.13 24);
+
+  --oc-track-sys: oklch(0.70 0.15 162);
+  --oc-track-mic: oklch(0.68 0.17 262);
+  --oc-cut-bg: oklch(0.23 0.028 24);
+  --oc-cut-fg: oklch(0.56 0.015 255);
+  --oc-playing-bg: oklch(0.27 0.055 262);
+
+  --oc-spk-0-bg: oklch(0.27 0.06 260); --oc-spk-0-fg: oklch(0.78 0.12 260);
+  --oc-spk-1-bg: oklch(0.26 0.05 162); --oc-spk-1-fg: oklch(0.78 0.12 162);
+  --oc-spk-2-bg: oklch(0.27 0.06 310); --oc-spk-2-fg: oklch(0.80 0.12 310);
+  --oc-spk-3-bg: oklch(0.28 0.06 68);  --oc-spk-3-fg: oklch(0.82 0.12 72);
+  --oc-spk-4-bg: oklch(0.26 0.05 210); --oc-spk-4-fg: oklch(0.78 0.11 210);
+  --oc-spk-5-bg: oklch(0.27 0.06 18);  --oc-spk-5-fg: oklch(0.80 0.12 20);
+
+  --oc-shadow-float: 0 12px 32px -4px oklch(0.05 0 0 / 0.55),
+                     0 2px 8px -1px oklch(0.05 0 0 / 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --oc-dur-press: 0ms;
+    --oc-dur-fast: 0ms;
+    --oc-dur-base: 120ms;
+  }
+}

@@ -1,5 +1,6 @@
-using OpenCap.Media;
 using OpenCap.Core.Meetings;
+using OpenCap.Core.Simple;
+using OpenCap.Media;
 using SherpaOnnx;
 
 namespace OpenCap.Speech;
@@ -13,8 +14,16 @@ public sealed record FileTranscriptionResult(DecodedAudioInfo Audio, int NonEmpt
 }
 
 /// <summary>Language is a requested model mode, not a claim about the detected language.</summary>
-public sealed record OfflineTranscriptionOptions(string Language = "auto", bool PunctuationRequested = false,
-    string? PunctuationModelDirectory = null, string? ExpectedModelId = null, string Hotwords = "", int? Threads = null);
+public sealed record OfflineTranscriptionOptions(
+    string Language = "auto",
+    bool PunctuationRequested = false,
+    string? PunctuationModelDirectory = null,
+    string? ExpectedModelId = null,
+    string Hotwords = "",
+    int? Threads = null,
+    VadProfile VadProfile = VadProfile.MeetingRobust,
+    bool PreferTenVad = true,
+    IReadOnlyList<(string Wrong, string Correct)>? Glossary = null);
 
 public interface IOfflineFileTranscriber
 {
@@ -54,7 +63,6 @@ public sealed class OfflineFileTranscriberService : IOfflineFileTranscriber
 public static class OfflineFileTranscriber
 {
     private const int SampleRate = 16000;
-    private const int VadWindowSize = 512;
     // Sherpa's VAD segment offsets are int32. Reset long before overflow.
     private const long MaxEpochSamples = 6L * 60 * 60 * SampleRate;
 
@@ -69,7 +77,6 @@ public static class OfflineFileTranscriber
         options ??= new OfflineTranscriptionOptions();
         if (options.Language is not ("auto" or "zh" or "en"))
             throw new ArgumentException("识别语言只支持自动、中文或英文。", nameof(options));
-        string vadModel = Path.Combine(modelDirectory, "silero_vad.onnx");
         OfflineModelKind modelKind = OfflineModelValidation.Verify(modelDirectory, includeVad: true, cancellationToken);
         OfflineModelIdentity identity = OfflineModelValidation.Inspect(modelDirectory, modelKind, cancellationToken);
         if (options.ExpectedModelId is not null && !string.Equals(options.ExpectedModelId, identity.ModelId, StringComparison.Ordinal))
@@ -80,19 +87,13 @@ public static class OfflineFileTranscriber
         OfflineRecognizerConfig config = OfflineModelRuntime.CreateConfig(modelDirectory, modelKind, options.Language, threads, options.Hotwords);
         bool nativePunctuation = OfflineModelRuntime.HasNativePunctuation(modelKind);
         bool languageHint = OfflineModelRuntime.SupportsLanguageHint(modelKind);
-        var vadConfig = new VadModelConfig();
-        vadConfig.SileroVad.Model = vadModel;
-        vadConfig.SileroVad.Threshold = 0.5f;
-        vadConfig.SileroVad.MinSilenceDuration = 0.5f;
-        vadConfig.SileroVad.MinSpeechDuration = 0.25f;
-        vadConfig.SileroVad.MaxSpeechDuration = 15f;
-        vadConfig.SileroVad.WindowSize = VadWindowSize;
-        vadConfig.SampleRate = SampleRate;
-        vadConfig.NumThreads = 1;
-        vadConfig.Provider = "cpu";
+        VadProfile effectiveProfile = strictLegacy ? VadProfile.StudioClean : options.VadProfile;
+        bool effectivePreferTenVad = !strictLegacy && options.PreferTenVad;
+        VadSelection vadSelection = VadModelFactory.Create(modelDirectory, effectiveProfile, effectivePreferTenVad, cancellationToken: cancellationToken);
+        var glossary = new GlossaryPostProcessor(options.Glossary);
 
         using var recognizer = new OfflineRecognizer(config);
-        using var vad = new VoiceActivityDetector(vadConfig, 30);
+        using var vad = VadModelFactory.CreateDetector(vadSelection, 30);
         using VerifiedOfflinePunctuationSession? punctuation = !nativePunctuation && options.PunctuationRequested
             ? new VerifiedOfflinePunctuationSession(options.PunctuationModelDirectory
                 ?? throw new InvalidDataException("当前模型的自动标点需要先安装并选择中英标点模型。"), cancellationToken)
@@ -103,11 +104,13 @@ public static class OfflineFileTranscriber
             languageHint ? options.Language : "model_default",
             nativePunctuation ? true : null, options.PunctuationRequested,
             nativePunctuation ? "model_native" : punctuation is null ? "disabled" : "ct_transformer",
-            punctuation is null ? null : OfflinePunctuation.ModelHash, identity.TokensSha256, OfflineModelValidation.VadSha256,
-            0.5f, 0.5f, 0.25f, 15f, VadWindowSize);
+            punctuation is null ? null : OfflinePunctuation.ModelHash, identity.TokensSha256, vadSelection.VadSha256,
+            vadSelection.Threshold, vadSelection.MinSilenceDuration, vadSelection.MinSpeechDuration,
+            vadSelection.MaxSpeechDuration, vadSelection.WindowSize);
         long epochOrigin = 0, epochFed = 0;
         int generation = 0, count = 0;
-        var window = new float[VadWindowSize];
+        var window = new float[vadSelection.WindowSize];
+        var history = new SpeechHistoryRing();
         int pending = 0;
         bool active = false, anchored = false;
 
@@ -122,21 +125,44 @@ public static class OfflineFileTranscriber
                 // The final window may have been padded; never expose synthetic tail samples.
                 int realSamples = (int)Math.Min(speech.Samples.Length, Math.Max(0, epochFed - speech.Start));
                 if (realSamples == 0) { vad.Pop(); continue; }
-                float[] samples = realSamples == speech.Samples.Length ? speech.Samples : speech.Samples[..realSamples];
-                using var stream = recognizer.CreateStream();
-                stream.AcceptWaveform(SampleRate, samples);
-                recognizer.Decode(stream);
-                cancellationToken.ThrowIfCancellationRequested();
-                string text = stream.Result.Text.Trim();
-                if (text.Length > 0)
+                float[] samples = history.ExtractPaddedSegment(
+                    speech.Start,
+                    speech.Samples.AsSpan(0, realSamples),
+                    out long paddedStart,
+                    out long paddedEnd);
+                if (samples.Length == 0) { vad.Pop(); continue; }
+                try
                 {
-                    if (text.Length > 100_000) throw new InvalidDataException("单个识别句段超过长度限制。");
-                    if (punctuation is not null) text = punctuation.Restore(text, cancellationToken);
-                    long start = checked(epochOrigin + speech.Start);
-                    long end = checked(start + samples.Length);
-                    accept(new FileSpeechSegment(start, end, generation, anchored, text));
-                    count = checked(count + 1);
+                    using var stream = recognizer.CreateStream();
+                    if (modelKind == OfflineModelKind.FireRedAsr2Ctc)
+                    {
+                        // FireRedASR2 CTC needs ~200 ms leading/trailing silence padding so speech starting at
+                        // sample 0 (or tight VAD edges) never drops its opening/closing character!
+                        const int pad = 3_200; // 200 ms @ 16 kHz
+                        float[] padded = new float[samples.Length + pad * 2];
+                        samples.CopyTo(padded, pad);
+                        stream.AcceptWaveform(SampleRate, padded);
+                        Array.Clear(padded);
+                    }
+                    else
+                    {
+                        stream.AcceptWaveform(SampleRate, samples);
+                    }
+                    recognizer.Decode(stream);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string text = SharedOfflineInferenceScheduler.StripControlTokens((stream.Result.Text ?? "").Trim());
+                    if (text.Length > 0)
+                    {
+                        if (text.Length > 100_000) throw new InvalidDataException("单个识别句段超过长度限制。");
+                        if (punctuation is not null) text = SharedOfflineInferenceScheduler.StripControlTokens(punctuation.Restore(text, cancellationToken));
+                        if (!strictLegacy) text = SharedOfflineInferenceScheduler.StripControlTokens(glossary.Process(text));
+                        long start = checked(epochOrigin + paddedStart);
+                        long end = checked(epochOrigin + paddedEnd);
+                        accept(new FileSpeechSegment(start, end, generation, anchored, text));
+                        count = checked(count + 1);
+                    }
                 }
+                finally { Array.Clear(samples); }
                 vad.Pop();
             }
         }
@@ -155,51 +181,62 @@ public static class OfflineFileTranscriber
             vad.Flush();
             Drain();
             vad.Reset();
+            history.Reset();
             active = false;
         }
 
-        DecodedAudioInfo info = FfmpegAudioDecoder.Decode(source, streamIndex, block =>
+        try
         {
-            try
+            DecodedAudioInfo info = FfmpegAudioDecoder.Decode(source, streamIndex, block =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                int offset = 0;
-                while (offset < block.Samples.Length)
+                try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (active && (block.Generation != generation || epochFed >= MaxEpochSamples)) FinishEpoch();
-                    long position = checked(block.StartSample + offset);
-                    if (!active)
+                    int offset = 0;
+                    while (offset < block.Samples.Length)
                     {
-                        active = true;
-                        epochOrigin = position;
-                        epochFed = 0;
-                        generation = block.Generation;
-                        anchored = block.TimelineAnchored;
-                    }
-                    else if (position != checked(epochOrigin + epochFed))
-                        throw new InvalidDataException("音频时间线不连续，不能生成转写结果。");
-                    anchored &= block.TimelineAnchored;
-                    int length = Math.Min(window.Length - pending, block.Samples.Length - offset);
-                    block.Samples.AsSpan(offset, length).CopyTo(window.AsSpan(pending));
-                    pending += length;
-                    offset += length;
-                    epochFed = checked(epochFed + length);
-                    if (pending == window.Length)
-                    {
-                        vad.AcceptWaveform(window);
-                        pending = 0;
-                        Drain();
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (active && (block.Generation != generation || epochFed >= MaxEpochSamples)) FinishEpoch();
+                        long position = checked(block.StartSample + offset);
+                        if (!active)
+                        {
+                            active = true;
+                            epochOrigin = position;
+                            epochFed = 0;
+                            generation = block.Generation;
+                            anchored = block.TimelineAnchored;
+                        }
+                        else if (position != checked(epochOrigin + epochFed))
+                            throw new InvalidDataException("音频时间线不连续，不能生成转写结果。");
+                        anchored &= block.TimelineAnchored;
+                        int length = Math.Min(window.Length - pending, block.Samples.Length - offset);
+                        ReadOnlySpan<float> slice = block.Samples.AsSpan(offset, length);
+                        history.Push(slice);
+                        slice.CopyTo(window.AsSpan(pending));
+                        pending += length;
+                        offset += length;
+                        epochFed = checked(epochFed + length);
+                        if (pending == window.Length)
+                        {
+                            vad.AcceptWaveform(window);
+                            pending = 0;
+                            Drain();
+                        }
                     }
                 }
-            }
-            finally { Array.Clear(block.Samples); }
-        }, cancellationToken, progress);
-        FinishEpoch();
-        cancellationToken.ThrowIfCancellationRequested();
-        if (OfflineModelValidation.Verify(modelDirectory, includeVad: true, cancellationToken) != modelKind)
-            throw new IOException("离线模型在识别期间发生变化。");
-        punctuation?.VerifyUnchanged(cancellationToken);
-        return new FileTranscriptionResult(info, count, modelKind, configuration);
+                finally { Array.Clear(block.Samples); }
+            }, cancellationToken, progress);
+            FinishEpoch();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (OfflineModelValidation.Verify(modelDirectory, includeVad: true, cancellationToken) != modelKind)
+                throw new IOException("离线模型在识别期间发生变化。");
+            punctuation?.VerifyUnchanged(cancellationToken);
+            return new FileTranscriptionResult(info, count, modelKind, configuration);
+        }
+        finally
+        {
+            history.Clear();
+            Array.Clear(window);
+        }
     }
 }

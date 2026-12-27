@@ -1,0 +1,232 @@
+/* ==========================================================================
+   OpenCap Page Layouts — Synchronized Two-Screen Recording Workbench,
+   Master-Detail Library & Native Media Deck, Batch Transcribe, Flat Settings
+   ========================================================================== */
+
+/* ---- Page 1: Synchronized Two-Screen Recording Workbench ----
+   Screen 1: Left Live Preview + Capture Mode | Drag Divider | Right Audio/AEC/Quality/ASR Config & CTA
+   Screen 2 (scroll down): Left Live Transcript | Synced Drag Divider | Right Meeting Notes & Live AI Summary */
+.oc-rec-scroll {
+  flex: 1; min-width: 0; min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 24px 18px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.oc-rec-screen1 {
+  height: 688px; flex-shrink: 0;
+  display: flex; flex-direction: column;
+}
+.oc-rec-screen2 {
+  height: 560px; flex-shrink: 0;
+  display: flex; flex-direction: column;
+}
+.oc-rec-split {
+  flex: 1; min-width: 0; min-height: 0; height: 100%;
+}
+.oc-rec-pane-left {
+  height: 100%; min-width: 0; padding-right: 8px;
+  display: flex; flex-direction: column;
+}
+.oc-rec-pane-right {
+  height: 100%; min-width: 0; padding-left: 8px;
+  display: flex; flex-direction: column;
+}
+.oc-rec-config-card {
+  flex: 1; min-height: 0; overflow-y: auto;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: var(--oc-r-lg); padding: 14px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.oc-rec-subcard {
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
+  border-radius: var(--oc-r-md); padding: 12px;
+  display: flex; flex-direction: column; gap: 9px;
+}
+.oc-rec-controls-bar {
+  padding: 10px 14px; gap: 8px; flex-shrink: 0;
+  display: flex; flex-direction: column;
+  border-bottom: 1px solid var(--oc-border-subtle);
+}
+.oc-pane-card {
+  flex: 1; min-width: 0; min-height: 0;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: var(--oc-r-lg);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-pane-head {
+  min-height: 44px; flex-shrink: 0; padding: 6px 14px;
+  background: var(--oc-surface-1); border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
+.oc-pane-subbar {
+  flex-shrink: 0; padding: 6px 14px;
+  background: var(--oc-surface-0); border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px;
+}
+.oc-tx-viewport {
+  flex: 1; min-width: 0; min-height: 0;
+  position: relative; display: flex; flex-direction: column; overflow: hidden;
+}
+
+/* Video Preview Stage (embedded inside Screen 1 Left Card) */
+.oc-stage-embedded {
+  flex: 1; min-height: 330px;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-stage-card {
+  flex: 0 0 38%; min-height: 180px; max-height: 310px;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: var(--oc-r-lg);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-stage-card-collapsed { flex: 0 0 auto; min-height: 40px; max-height: 40px; }
+.oc-stage-canvas {
+  flex: 1; min-height: 0; background: var(--oc-stage-bg); color: var(--oc-stage-fg);
+  display: flex; align-items: center; justify-content: center;
+  position: relative; overflow: hidden;
+}
+.oc-stage-badge {
+  position: absolute; top: 10px; right: 10px;
+  background: var(--oc-stage-pill-bg); border: 1px solid var(--oc-stage-pill-border);
+  color: var(--oc-stage-fg); border-radius: var(--oc-r-pill);
+  padding: 3px 10px; font-size: 11px; font-weight: 600;
+}
+.oc-stage-badge-rec { background: var(--oc-rec); border-color: var(--oc-rec-border); color: var(--oc-rec-fg); }
+
+.oc-audio-stage {
+  flex: 1; min-height: 330px; padding: 24px 28px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+}
+.oc-telemetry-wave { width: 100%; max-width: 560px; height: 56px; }
+.oc-field-label { font-size: 12px; font-weight: 600; color: var(--arc-text-secondary); }
+.oc-rec-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.oc-region-num { width: 64px; }
+
+/* ---- Page 2: Library Master-Detail & Native Media Studio ---- */
+.oc-lib-master {
+  height: 100%; width: 100%; min-width: 210px;
+  background: var(--oc-surface-1); border-right: 1px solid var(--oc-border);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-master-search { padding: 10px 10px 6px 10px; display: flex; flex-direction: row; gap: 6px; flex-shrink: 0; }
+.oc-master-controls {
+  padding: 0 10px 8px 10px; border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0;
+}
+.oc-group-hdr {
+  height: 28px; padding: 0 8px;
+  display: flex; flex-direction: row; align-items: center; gap: 6px;
+  font-size: 11.5px; font-weight: 650; color: var(--arc-text-muted); cursor: pointer;
+}
+.oc-m-row {
+  min-height: 62px; width: 100%; box-sizing: border-box; padding: 8px 10px;
+  border-radius: var(--oc-r-md); border: 1px solid transparent;
+  display: flex; flex-direction: column; justify-content: center; gap: 3px; cursor: pointer;
+  transition: background-color var(--oc-dur-fast) var(--oc-ease-out),
+              border-color var(--oc-dur-fast) var(--oc-ease-out);
+}
+.oc-m-row-active { background: var(--arc-accent-subtle); border-color: var(--arc-accent); }
+.oc-m-row-missing { background: var(--oc-cut-bg); border-color: var(--oc-rec-border); }
+
+.oc-lib-studio {
+  height: 100%; width: 100%; flex: 1; min-width: 0; min-height: 0;
+  background: var(--oc-surface-2);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-studio-head {
+  min-height: 54px; flex-shrink: 0; padding: 6px 18px;
+  border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px;
+}
+.oc-player-deck {
+  flex-shrink: 0; padding: 10px 18px;
+  background: var(--oc-surface-1); border-bottom: 1px solid var(--oc-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.oc-video-stage {
+  height: 196px; flex-shrink: 0; border-radius: var(--oc-r-md);
+  background: var(--oc-stage-bg); overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+}
+.oc-waveform-canvas {
+  width: 100%; height: 42px; border-radius: var(--oc-r-sm);
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border-subtle);
+  cursor: pointer;
+}
+.oc-studio-tabs {
+  min-height: 44px; flex-shrink: 0; padding: 6px 18px;
+  border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
+.oc-studio-toolbar {
+  flex-shrink: 0; padding: 6px 18px;
+  background: var(--oc-surface-1); border-bottom: 1px solid var(--oc-border-subtle);
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+}
+.oc-studio-body {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+
+/* ---- Page 3: Batch Transcribe ---- */
+.oc-tr-root {
+  flex: 1; min-height: 0; padding: 16px 20px;
+  display: flex; flex-direction: column; gap: 12px; overflow: hidden;
+}
+.oc-tr-deck {
+  flex-shrink: 0; display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px;
+}
+.oc-tr-panel {
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: var(--oc-r-lg); padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.oc-tr-progress {
+  flex-shrink: 0; padding: 12px 16px;
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border);
+  border-radius: var(--oc-r-lg);
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+/* ---- Page 4: Flat Hairline Settings & Model Center ---- */
+.oc-settings-root {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: row; overflow: hidden;
+}
+.oc-set-nav {
+  width: 212px; flex-shrink: 0;
+  background: var(--oc-surface-1); border-right: 1px solid var(--oc-border);
+  padding: 12px 8px; display: flex; flex-direction: column; gap: 3px;
+}
+.oc-set-nav-item {
+  padding: 8px 10px; border-radius: var(--oc-r-md); border: 1px solid transparent;
+  display: flex; flex-direction: column; gap: 2px; cursor: pointer;
+  color: var(--arc-text-secondary);
+}
+.oc-set-nav-item:hover { background: var(--arc-ghost-raised-hover); color: var(--arc-foreground); }
+.oc-set-nav-item-active { background: var(--arc-accent-subtle); color: var(--arc-accent); border-color: var(--oc-border-subtle); }
+
+.oc-set-body { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 20px 28px; }
+.oc-set-container { max-width: 860px; display: flex; flex-direction: column; gap: 22px; padding-bottom: 36px; }
+.oc-set-section {
+  display: flex; flex-direction: column; gap: 12px;
+  padding-bottom: 20px; border-bottom: 1px solid var(--oc-border-subtle);
+}
+.oc-set-section:last-child { border-bottom: none; }
+.oc-form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+.oc-model-row {
+  display: flex; flex-direction: row; align-items: center; gap: 12px;
+  padding: 9px 12px; border-radius: var(--oc-r-md);
+  border: 1px solid var(--oc-border-subtle); background: var(--oc-surface-2);
+}
+.oc-model-row-active { border-color: var(--arc-accent); background: var(--arc-accent-subtle); }
+
+/* Responsive Breakpoints */
+@media (max-width: 1199px) {
+  .oc-tr-deck { grid-template-columns: 1fr; }
+}
+@media (max-width: 899px) {
+  .oc-form-grid-2 { grid-template-columns: 1fr; }
+  .oc-set-nav { width: 164px; }
+}

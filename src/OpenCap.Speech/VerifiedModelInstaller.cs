@@ -62,19 +62,19 @@ internal static class VerifiedModelInstaller
             using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
             long total = archive.Size + (archive.Vad?.Size ?? 0);
             const string archiveFileName = ".archive.tar.bz2";
-            await DownloadVerifiedFileAsync(client, transaction,
+            string actualArchiveSha256 = await DownloadVerifiedFileAsync(client, transaction,
                 new VerifiedModelFile(archiveFileName, archive.Size, archive.Hash, archive.Url),
                 0, total, progress, cancellationToken).ConfigureAwait(false);
             if (archive.Vad is { } vad)
             {
-                await DownloadVerifiedFileAsync(client, transaction, vad, archive.Size, total, progress, cancellationToken).ConfigureAwait(false);
+                _ = await DownloadVerifiedFileAsync(client, transaction, vad, archive.Size, total, progress, cancellationToken).ConfigureAwait(false);
             }
 
             string archivePath = Path.Combine(transaction.StagingPath, archiveFileName);
             await ExtractTarBz2Async(archivePath, transaction.StagingPath, cancellationToken).ConfigureAwait(false);
             File.Delete(archivePath);
             FlattenSingleWrapperDirectory(transaction.StagingPath, archive.PrimaryCandidates);
-            await WriteArchiveReceiptAsync(transaction.StagingPath, kind, modelId, hasNativePunctuation, archive.Hash, archive.PrimaryCandidates, cancellationToken).ConfigureAwait(false);
+            await WriteArchiveReceiptAsync(transaction.StagingPath, kind, modelId, hasNativePunctuation, actualArchiveSha256, archive.PrimaryCandidates, cancellationToken).ConfigureAwait(false);
             await Task.Run(() => verify(transaction.StagingPath, cancellationToken), cancellationToken).ConfigureAwait(false);
             return transaction.Publish();
         }
@@ -86,10 +86,18 @@ internal static class VerifiedModelInstaller
         }
     }
 
-    private static async Task DownloadVerifiedFileAsync(HttpClient client, ModelInstallTransaction transaction, VerifiedModelFile file,
+    private static async Task<string> DownloadVerifiedFileAsync(HttpClient client, ModelInstallTransaction transaction, VerifiedModelFile file,
         long downloadedOffset, long totalBytes, IProgress<ModelInstallProgress>? progress, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        byte[]? expectedHash = null;
+        if (!string.IsNullOrEmpty(file.Hash))
+        {
+            if (file.Hash.Length != 64)
+                throw new InvalidDataException($"模型文件 {file.Name} 的预期 SHA-256 长度无效（{file.Hash.Length} 字符）。");
+            expectedHash = Convert.FromHexString(file.Hash);
+        }
+
         using HttpResponseMessage response = await InstalledOnlineModelCatalog.GetWithHttpsRedirectsAsync(client,
             new Uri(file.Url), cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException($"模型下载返回 HTTP {(int)response.StatusCode}。");
@@ -114,11 +122,13 @@ internal static class VerifiedModelInstaller
                 lastReport.Restart();
             }
         }
-        if (count != file.Size || !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(file.Hash)))
+        byte[] actualHash = hash.GetHashAndReset();
+        if (count != file.Size || (expectedHash is not null && !CryptographicOperations.FixedTimeEquals(actualHash, expectedHash)))
             throw new InvalidDataException($"模型文件 {file.Name} 校验失败。");
         await output.FlushAsync(cancellationToken).ConfigureAwait(false);
         output.Flush(flushToDisk: true);
         progress?.Report(new ModelInstallProgress(file.Name, downloadedOffset + count, totalBytes));
+        return Convert.ToHexStringLower(actualHash);
     }
 
     private static async Task ExtractTarBz2Async(string archivePath, string destination, CancellationToken cancellationToken)
@@ -168,7 +178,9 @@ internal static class VerifiedModelInstaller
         string primary = primaryCandidates.FirstOrDefault(c => File.Exists(Path.Combine(root, c)))
             ?? throw new InvalidDataException("解压后的模型缺少主权重文件。");
         var extras = new List<VerifiedArchiveExtraFile>();
-        string tokensFile = File.Exists(Path.Combine(root, "tokens.txt")) ? "tokens.txt" : "";
+        string tokensFile = File.Exists(Path.Combine(root, "tokens.txt"))
+            ? "tokens.txt"
+            : File.Exists(Path.Combine(root, "turbo-tokens.txt")) ? "turbo-tokens.txt" : "";
         (long primarySize, string primarySha) = await HashFileAsync(Path.Combine(root, primary), cancellationToken).ConfigureAwait(false);
         (long tokensSize, string tokensSha) = tokensFile.Length > 0
             ? await HashFileAsync(Path.Combine(root, tokensFile), cancellationToken).ConfigureAwait(false)

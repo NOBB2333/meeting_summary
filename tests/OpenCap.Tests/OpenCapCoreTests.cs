@@ -194,4 +194,163 @@ public sealed class OpenCapCoreTests : IDisposable
         Assert.Equal("deepseek-chat", reloaded.EnsureActiveAiProfile().Model);
         Assert.Equal(2, reloaded.EnsureActiveAiProfile().CachedModels.Count);
     }
+
+    [Fact]
+    public void VideoEncodingOptions_FitWithin_Caps4KAndRetinaEvenly()
+    {
+        // 4K 16:9 -> 1080p exact
+        Assert.Equal((1920, 1080), OpenCap.Core.Recording.VideoEncodingOptions.FitWithin(3840, 2160, 1920, 1080));
+        // MacBook Retina 16:10 (3360x2100) -> 1728x1080 (aspect preserved, even)
+        Assert.Equal((1728, 1080), OpenCap.Core.Recording.VideoEncodingOptions.FitWithin(3360, 2100, 1920, 1080));
+        // 4K -> 720p exact
+        Assert.Equal((1280, 720), OpenCap.Core.Recording.VideoEncodingOptions.FitWithin(3840, 2160, 1280, 720));
+        // Smaller window never upscaled
+        Assert.Equal((800, 600), OpenCap.Core.Recording.VideoEncodingOptions.FitWithin(800, 600, 1920, 1080));
+        // Native (null cap) preserves original dimensions
+        Assert.Equal((3840, 2160), OpenCap.Core.Recording.VideoEncodingOptions.FitWithin(3840, 2160, null, null));
+    }
+
+    [Fact]
+    public void SharedRecordingClock_SnapshotCurrentBoundary_DoesNotStopClock()
+    {
+        long nowUs = 1_000_000;
+        var clock = new OpenCap.Core.Recording.SharedRecordingClock("test-clock", () => nowUs);
+        Assert.True(clock.TryMap(1_000_000, out long firstAdj));
+        Assert.Equal(1_000_000, firstAdj);
+
+        // Hot-switching video segment snapshots boundary WITHOUT stopping the shared clock
+        nowUs = 5_000_000;
+        (long host, long adj) = clock.SnapshotCurrentBoundary();
+        Assert.Equal(5_000_000, host);
+        Assert.Equal(5_000_000, adj);
+        Assert.Null(clock.StopHostMicroseconds);
+
+        // New video & existing audio tracks MUST keep mapping timestamps cleanly after segment switch!
+        Assert.True(clock.TryMap(6_000_000, out long nextAdj));
+        Assert.Equal(6_000_000, nextAdj);
+
+        var runs = new List<OpenCap.Core.Recording.SharedAudioRun>();
+        clock.MapAudio(OpenCap.Core.Recording.SharedRecordingClock.ToSamples(6_000_000), 960, 48_000, runs);
+        Assert.Single(runs);
+        Assert.Equal(960, runs[0].Frames);
+    }
+
+    [Fact]
+    public void SimpleSegment_DraftText_And_TrackLabel_RoundTrip_And_BackwardCompat()
+    {
+        var store = new MeetingStore(_tempDir);
+        MeetingMeta meta = store.CreateMeeting("TwoPass RoundTrip");
+        var segments = new List<SimpleSegment>
+        {
+            new()
+            {
+                Id = "mic1:1",
+                StartMs = 0,
+                EndMs = 3500,
+                Speaker = "我",
+                TrackLabel = "麦克风",
+                DraftText = "十字字幕能不能不要每次录制开始才加载",
+                Text = "实时字幕能不能不要每次录制开始才加载？"
+            }
+        };
+        store.SaveTranscript(meta, segments);
+        List<SimpleSegment> reloaded = store.LoadDetail(meta).Segments;
+        Assert.Single(reloaded);
+        Assert.Equal("麦克风", reloaded[0].TrackLabel);
+        Assert.Equal("十字字幕能不能不要每次录制开始才加载", reloaded[0].DraftText);
+        Assert.Equal("实时字幕能不能不要每次录制开始才加载？", reloaded[0].Text);
+
+        // Legacy transcript.json without DraftText / TrackLabel must load cleanly with empty defaults
+        string txPath = Path.Combine(meta.FolderPath, "transcript.json");
+        File.WriteAllText(txPath, """[{"id":"old1","startMs":0,"endMs":1200,"speaker":"对方","text":"旧版字幕"}]""");
+        List<SimpleSegment> legacy = store.LoadDetail(meta).Segments;
+        Assert.Single(legacy);
+        Assert.Equal("旧版字幕", legacy[0].Text);
+        Assert.Equal("", legacy[0].DraftText);
+        Assert.Equal("", legacy[0].TrackLabel);
+    }
+
+    [Fact]
+    public void VoiceprintLibrary_Enroll_Average_Match_Rename_Persist_Works()
+    {
+        string vpPath = Path.Combine(_tempDir, "voiceprints.json");
+        var lib = new VoiceprintLibrary(vpPath);
+
+        float[] aliceVec = new float[64];
+        aliceVec[0] = 1f; aliceVec[1] = 0.2f;
+        float[] bobVec = new float[64];
+        bobVec[10] = 1f; bobVec[11] = -0.3f;
+
+        VoiceprintProfile p1 = lib.EnrollOrUpdate("老张", aliceVec, "campplus.onnx", "测试录入");
+        Assert.Equal(1, p1.SampleCount);
+        lib.EnrollOrUpdate("李虎", bobVec, "campplus.onnx", "测试录入");
+
+        // Second sample for 老张 averages cleanly and increases SampleCount
+        float[] aliceVec2 = new float[64];
+        aliceVec2[0] = 0.95f; aliceVec2[1] = 0.25f;
+        VoiceprintProfile p1Updated = lib.EnrollOrUpdate("老张", aliceVec2);
+        Assert.Equal(2, p1Updated.SampleCount);
+
+        // Reload from disk and verify cosine matching
+        var reloaded = new VoiceprintLibrary(vpPath);
+        Assert.Equal(2, reloaded.GetSnapshot().Count);
+
+        float[] queryAlice = new float[64];
+        queryAlice[0] = 0.98f; queryAlice[1] = 0.22f;
+        VoiceprintLibrary.Normalize(queryAlice);
+        (VoiceprintProfile? hit, float sim) = reloaded.Match(queryAlice, threshold: 0.50f);
+        Assert.NotNull(hit);
+        Assert.Equal("老张", hit!.Name);
+        Assert.True(sim > 0.95f);
+
+        // Unrelated vector must not falsely match
+        float[] stranger = new float[64];
+        stranger[40] = 1f;
+        (VoiceprintProfile? miss, _) = reloaded.Match(stranger, threshold: 0.50f);
+        Assert.Null(miss);
+
+        // Rename & delete
+        Assert.True(reloaded.Rename(hit.Id, "张经理"));
+        Assert.Contains(reloaded.GetSnapshot(), x => x.Name == "张经理");
+        Assert.True(reloaded.Delete(hit.Id));
+        Assert.Single(reloaded.GetSnapshot());
+    }
+
+    [Fact]
+    public void AppSemVer_And_UpdateManifest_RoundTrip_Work()
+    {
+        Assert.True(AppSemVer.TryParse("v3.0.0", out AppSemVer v300));
+        Assert.True(AppSemVer.TryParse("3.0.1", out AppSemVer v301));
+        Assert.True(AppSemVer.TryParse("3.1.0-beta.1", out AppSemVer v310Beta));
+        Assert.True(AppSemVer.TryParse("3.1.0", out AppSemVer v310));
+        Assert.True(v301 > v300);
+        Assert.True(v310Beta > v301);
+        Assert.True(v310 > v310Beta);
+        Assert.Equal("3.0.0", v300.ToString());
+        Assert.True(v310Beta.IsPrerelease);
+
+        string json = """
+        {
+          "schema": 1,
+          "version": "3.1.0",
+          "channel": "stable",
+          "notesUrl": "https://github.com/NOBB2333/meeting_summary/releases/tag/v3.1.0",
+          "assets": {
+            "osx-arm64": {
+              "name": "OpenCap-3.1.0-osx-arm64.dmg",
+              "url": "https://github.com/NOBB2333/meeting_summary/releases/download/v3.1.0/OpenCap-3.1.0-osx-arm64.dmg",
+              "size": 99614720,
+              "sha256": "deadbeef"
+            }
+          }
+        }
+        """;
+        UpdateManifest? manifest = System.Text.Json.JsonSerializer.Deserialize(json, SimpleJsonContext.Default.UpdateManifest);
+        Assert.NotNull(manifest);
+        Assert.Equal("3.1.0", manifest!.Version);
+        UpdateAsset? asset = manifest.FindAsset("OSX-ARM64");
+        Assert.NotNull(asset);
+        Assert.Equal("OpenCap-3.1.0-osx-arm64.dmg", asset!.Name);
+        Assert.Equal("deadbeef", asset.Sha256);
+    }
 }

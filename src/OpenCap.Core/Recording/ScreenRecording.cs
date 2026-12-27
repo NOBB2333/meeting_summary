@@ -43,6 +43,8 @@ public interface IScreenRecordingSession
     bool CanCancelFinalization => false;
     Task<ScreenRecordingResult> Completion { get; }
     Task<ScreenRecordingResult> StopAsync();
+    /// <summary>Stops only this video segment without stopping a shared recording clock used by active audio tracks.</summary>
+    Task<ScreenRecordingResult> StopSegmentAsync() => StopAsync();
     void Pause() => throw new NotSupportedException("当前平台不支持暂停录制。");
     void Resume() => throw new NotSupportedException("当前平台不支持继续录制。");
     void CancelFinalization() { }

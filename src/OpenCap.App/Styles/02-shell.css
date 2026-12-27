@@ -1,0 +1,115 @@
+/* ==========================================================================
+   OpenCap Studio Shell — Viewport-Locked Frame, Collapsible Rail,
+   48px Topbar & Persistent 48px Global Recording Dock
+   ========================================================================== */
+.oc-shell {
+  width: 100%; height: 100%;
+  display: flex; flex-direction: row;
+  background: var(--oc-surface-0);
+  color: var(--arc-foreground);
+  font-family: var(--oc-font-sans);
+  font-size: 13px; line-height: 1.45;
+  overflow: hidden;
+}
+
+.oc-rail {
+  width: 228px; flex-shrink: 0;
+  display: flex; flex-direction: column;
+  background: var(--oc-surface-1);
+  border-right: 1px solid var(--oc-border);
+  padding: 0 10px 12px 10px; gap: 8px;
+}
+.oc-rail-compact { width: 68px; align-items: center; }
+
+.oc-rail-brand {
+  height: 56px; flex-shrink: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  padding: 0 6px; gap: 8px;
+}
+.oc-brand-group { display: flex; flex-direction: row; align-items: center; gap: 10px; min-width: 0; }
+.oc-brand-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; }
+.oc-brand-title { font-size: 16px; font-weight: 700; color: var(--arc-foreground); white-space: nowrap; }
+.oc-brand-sub { font-size: 11.5px; color: var(--arc-text-muted); white-space: nowrap; }
+
+.oc-rail-nav { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
+
+.oc-nav-item {
+  height: 48px; width: 100%; padding: 0 14px;
+  display: flex; flex-direction: row; align-items: center; gap: 12px;
+  border-radius: var(--oc-r-md); border: 1px solid transparent; border-left: 3px solid transparent;
+  color: var(--arc-text-secondary); font-size: 14.5px; font-weight: 550;
+  cursor: pointer;
+  transition: background-color var(--oc-dur-fast) var(--oc-ease-out),
+              color var(--oc-dur-fast) var(--oc-ease-out),
+              transform var(--oc-dur-press) var(--oc-ease-out);
+}
+.oc-nav-item-compact { width: 46px; height: 46px; padding: 0; border-left-width: 1px; justify-content: center; }
+.oc-nav-item:active { transform: scale(0.97); }
+.oc-nav-item-active {
+  background: var(--arc-accent-subtle);
+  color: var(--arc-accent);
+  border-color: var(--oc-border-subtle);
+  border-left-color: var(--arc-accent);
+  font-weight: 650;
+}
+@media (hover: hover) and (pointer: fine) {
+  .oc-nav-item:hover { background: var(--arc-ghost-raised-hover); color: var(--arc-foreground); }
+  .oc-nav-item-active:hover { background: var(--arc-accent-subtle); color: var(--arc-accent); }
+}
+
+.oc-rail-footer {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 6px;
+  padding-top: 8px; border-top: 1px solid var(--oc-border-subtle);
+}
+.oc-model-chip {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 8px 10px; border-radius: var(--oc-r-md);
+  background: var(--oc-surface-2); border: 1px solid var(--oc-border-subtle);
+  cursor: pointer;
+}
+.oc-model-chip:hover { border-color: var(--oc-border-strong); }
+.oc-rail-utils { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 4px; }
+
+.oc-workspace {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+
+.oc-topbar {
+  height: 48px; flex-shrink: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  padding: 0 18px; gap: 12px;
+  background: var(--oc-surface-2);
+  border-bottom: 1px solid var(--oc-border);
+}
+.oc-topbar-left { display: flex; flex-direction: row; align-items: center; gap: 10px; min-width: 0; }
+.oc-topbar-right { display: flex; flex-direction: row; align-items: center; gap: 8px; flex-shrink: 0; }
+.oc-topbar-title { font-size: 15px; font-weight: 650; color: var(--arc-foreground); white-space: nowrap; }
+
+.oc-viewport {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+
+/* Persistent 48px Global Recording Dock (always accessible across ALL pages while recording) */
+.oc-rec-dock {
+  height: 48px; flex-shrink: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  padding: 0 16px; gap: 14px;
+  background: var(--oc-surface-3);
+  border-top: 1px solid var(--oc-rec-border);
+  box-shadow: var(--oc-shadow-dock);
+}
+.oc-dock-group { display: flex; flex-direction: row; align-items: center; gap: 10px; flex-shrink: 0; }
+.oc-dock-timer {
+  font-family: var(--oc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px; font-weight: 700;
+  color: var(--oc-rec);
+  min-width: 72px;
+  contain: layout size;
+}
+
+@media (max-width: 960px) {
+  .oc-rail { width: 68px; align-items: center; }
+}

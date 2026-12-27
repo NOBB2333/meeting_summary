@@ -1,5 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Collections.Concurrent;
+using System.Text;
 using OpenCap.Core.Recording;
 using OpenCap.Media;
 using SherpaOnnx;
@@ -69,7 +69,7 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
     private readonly float[] _right = new float[BoundedPlanarAudioQueue.MaximumFramesPerBlock];
     private readonly TaskCompletionSource<LiveTranscriptionResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<long, LiveTranscriptionUpdate> _recoverySegments = new();
-    private readonly NativeOnlineRecognizer _recognizer;
+    private readonly ManagedOnlineRecognizer _recognizer;
     private readonly HotwordSelection _hotwords;
     private readonly bool _punctuationRequested;
     private readonly VerifiedOfflinePunctuationSession? _standalonePunctuation;
@@ -83,7 +83,7 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
     private int _cancelled;
     private int _workerFinished;
 
-    private LiveAudioTranscriber(InstalledOnlineModel installedModel, OnlineModelIdentity model, NativeOnlineRecognizer recognizer, IProgress<LiveTranscriptionUpdate>? progress,
+    private LiveAudioTranscriber(InstalledOnlineModel installedModel, OnlineModelIdentity model, ManagedOnlineRecognizer recognizer, IProgress<LiveTranscriptionUpdate>? progress,
         LiveReviewOptions? reviewOptions, LiveSentenceReviewWorker? reviewWorker, string? reviewStartupError,
         bool punctuationRequested, VerifiedOfflinePunctuationSession? standalonePunctuation, HotwordSelection hotwords)
     {
@@ -140,13 +140,13 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
         {
             OnlineModelIdentity identity = InstalledOnlineModelCatalog.Verify(model, cancellationToken);
             HotwordSelection hotwords = HotwordVocabulary.Read(identity, options.Hotwords, cancellationToken);
-            NativeOnlineRecognizer? recognizer = null;
+            ManagedOnlineRecognizer? recognizer = null;
             LiveSentenceReviewWorker? review = null;
             VerifiedOfflinePunctuationSession? standalone = null;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                recognizer = new NativeOnlineRecognizer(identity, hotwords);
+                recognizer = new ManagedOnlineRecognizer(identity, hotwords, rule3MinUtteranceLength: 18.0f);
                 if (InstalledOnlineModelCatalog.Verify(model, cancellationToken) != identity)
                     throw new IOException("实时模型在加载期间发生变化。");
                 bool punctuationRequested = options.PunctuationRequested || options.Review?.PunctuationRequested == true;
@@ -256,8 +256,22 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
             utteranceLength += samples.Length;
         }
 
-        void ClearUtterance()
+        // Zipformer's OnlineRecognizer keeps ~350-450 ms of lookahead frames inside OnlineStream across Reset().
+        // Keep a matching 400 ms (6,400 samples @ 16 kHz) handoff window so Pass 2 neither steals the opening
+        // syllable of sentence B onto sentence A's tail nor drops sentence B's opening syllable on ClearUtterance()!
+        const int EndpointLookaheadSamples = 6_400; // 400 ms @ 16 kHz
+
+        void ClearUtterance(bool preserveLookahead = false)
         {
+            if (preserveLookahead && _reviewWorker is not null && !utteranceTooLong && utteranceLength > EndpointLookaheadSamples)
+            {
+                int keep = EndpointLookaheadSamples;
+                Buffer.BlockCopy(utterance, (utteranceLength - keep) * sizeof(float), utterance, 0, keep * sizeof(float));
+                Array.Clear(utterance, keep, utteranceLength - keep);
+                utteranceLength = keep;
+                utteranceTooLong = false;
+                return;
+            }
             Array.Clear(utterance, 0, utteranceLength);
             utteranceLength = 0;
             utteranceTooLong = false;
@@ -332,7 +346,7 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
             _reviewWorker?.Dispose();
         }
 
-        void Report(bool finalized, string state)
+        void Report(bool finalized, string state, bool trimEndpointLookahead = false)
         {
             string text = _recognizer.Text.Trim();
             if (string.IsNullOrEmpty(text)) return;
@@ -352,7 +366,10 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
             }
             if (!finalized && state != "输入中断" && text == lastText) return;
             lastText = text;
-            var update = new LiveTranscriptionUpdate(nextId, ++revision, segmentStart, Math.Max(segmentStart, expected), text, finalized, state);
+            long reportedEnd = Math.Max(segmentStart, trimEndpointLookahead
+                ? Math.Max(segmentStart, expected - (long)EndpointLookaheadSamples * 3)
+                : expected);
+            var update = new LiveTranscriptionUpdate(nextId, ++revision, segmentStart, reportedEnd, text, finalized, state);
             if ((finalized || state == "输入中断") && _reviewOptions is not null)
             {
                 OfflineModelIdentity? identity = _reviewWorker?.Identity;
@@ -362,7 +379,10 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
                     identity?.Sha256 ?? "", identity?.TokensSha256 ?? "", reason, null, null, null, null, null);
                 if (reason is null && _reviewWorker is not null)
                 {
-                    float[] pcm = utterance.AsSpan(0, utteranceLength).ToArray();
+                    int submitLen = trimEndpointLookahead && utteranceLength > EndpointLookaheadSamples + 4_800
+                        ? utteranceLength - EndpointLookaheadSamples
+                        : utteranceLength;
+                    float[] pcm = utterance.AsSpan(0, submitLen).ToArray();
                     if (_reviewWorker.TrySubmit(update, pcm))
                     {
                         review = review with { State = "pending" };
@@ -385,17 +405,18 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
         {
             _recognizer.DecodeReady();
             bool endpoint = _recognizer.IsEndpoint;
-            if (endpoint || expected - lastReported >= 9_600)
+            if (endpoint || expected - lastReported >= 4_800)
             {
-                Report(endpoint, endpoint ? "实时定稿，未经过会后复核" : "实时识别中");
+                Report(endpoint, endpoint ? "实时定稿，未经过会后复核" : "实时识别中", trimEndpointLookahead: endpoint);
                 lastReported = expected;
             }
             if (endpoint)
             {
                 _recognizer.Reset();
-                segmentStart = expected;
+                long carry48k = Math.Min((long)EndpointLookaheadSamples * 3, Math.Max(0, expected - segmentStart));
+                segmentStart = Math.Max(0, expected - carry48k);
                 lastText = "";
-                ClearUtterance();
+                ClearUtterance(preserveLookahead: true);
             }
         }
 
@@ -430,10 +451,36 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
                 if (Volatile.Read(ref _cancelled) != 0) throw new OperationCanceledException();
                 if (start > expected)
                 {
-                    FinishEpoch(false);
-                    AddGap(expected, start);
-                    expected = start;
-                    segmentStart = start;
+                    long gapFrames = start - expected;
+                    // Absorb sub-second clock jitter / AEC framing drift with silence so streaming
+                    // sentences and 2nd-pass flagship review stay continuous instead of aborting.
+                    if (gapFrames <= 48_000)
+                    {
+                        converter ??= new StreamingPcmResampler(48_000, 2, 16_000, 1);
+                        long remaining = gapFrames;
+                        while (remaining > 0)
+                        {
+                            int chunk = (int)Math.Min(BoundedPlanarAudioQueue.MaximumFramesPerBlock, remaining);
+                            Array.Clear(input, 0, chunk * 2);
+                            int padProduced = converter.Convert(input.AsSpan(0, chunk * 2), output);
+                            if (padProduced > 0)
+                            {
+                                AddReviewSamples(output.AsSpan(0, padProduced));
+                                _recognizer.Accept(output.AsSpan(0, padProduced));
+                                Array.Clear(output, 0, padProduced);
+                            }
+                            expected = checked(expected + chunk);
+                            remaining -= chunk;
+                        }
+                        DecodeAvailable();
+                    }
+                    else
+                    {
+                        FinishEpoch(false);
+                        AddGap(expected, start);
+                        expected = start;
+                        segmentStart = start;
+                    }
                 }
                 int skip = (int)Math.Min(left.Length, Math.Max(0, expected - start));
                 if (skip == left.Length) return;
@@ -538,16 +585,19 @@ public sealed class LiveAudioTranscriber : ILiveTranscriptionSession
     }
 }
 
-internal sealed unsafe partial class NativeOnlineRecognizer : IDisposable
+internal sealed class ManagedOnlineRecognizer : IDisposable
 {
-    private const string Library = "sherpa-onnx-c-api";
-    private nint _recognizer;
-    private nint _stream;
-    private readonly string _hotwords;
+    private readonly OnlineRecognizer _recognizer;
+    private OnlineStream? _stream;
+    private readonly string? _hotwordsTempFile;
+    private bool _disposed;
 
-    public NativeOnlineRecognizer(OnlineModelIdentity model, HotwordSelection hotwords)
+    public ManagedOnlineRecognizer(
+        OnlineModelIdentity model,
+        HotwordSelection hotwords,
+        float rule3MinUtteranceLength = 18.0f,
+        int numThreads = 2)
     {
-        _hotwords = hotwords.NativeText;
         var config = new OnlineRecognizerConfig();
         config.FeatConfig.SampleRate = 16_000;
         config.FeatConfig.FeatureDim = 80;
@@ -556,7 +606,7 @@ internal sealed unsafe partial class NativeOnlineRecognizer : IDisposable
         config.ModelConfig.Transducer.Joiner = model.Joiner;
         config.ModelConfig.Tokens = model.Tokens;
         config.ModelConfig.Provider = "cpu";
-        config.ModelConfig.NumThreads = 1;
+        config.ModelConfig.NumThreads = Math.Clamp(numThreads, 1, 4);
         config.DecodingMethod = "modified_beam_search";
         config.MaxActivePaths = 4;
         config.ModelConfig.ModelingUnit = "cjkchar";
@@ -564,78 +614,131 @@ internal sealed unsafe partial class NativeOnlineRecognizer : IDisposable
         config.EnableEndpoint = 1;
         config.Rule1MinTrailingSilence = 2.4f;
         config.Rule2MinTrailingSilence = 0.8f;
-        config.Rule3MinUtteranceLength = float.MaxValue;
+        config.Rule3MinUtteranceLength = rule3MinUtteranceLength;
+
+        if (hotwords.Accepted.Length > 0)
+        {
+            string lines = hotwords.FileLines;
+            if (OperatingSystem.IsWindows() && TryWriteAsciiTempHotwordsFile(lines, out string? tempPath))
+            {
+                _hotwordsTempFile = tempPath;
+                config.HotwordsFile = tempPath;
+            }
+            else
+            {
+                config.HotwordsBuf = lines;
+                config.HotwordsBufSize = Encoding.UTF8.GetByteCount(lines);
+            }
+        }
+
         try
         {
-            _recognizer = SherpaOnnxCreateOnlineRecognizer(ref config);
-            if (_recognizer == 0) throw new InvalidOperationException("无法创建实时识别模型。");
+            _recognizer = new OnlineRecognizer(config);
             NewStream();
         }
-        catch { Dispose(); throw; }
+        catch
+        {
+            CleanupTempHotwordsFile();
+            throw;
+        }
     }
 
-    public bool IsEndpoint => SherpaOnnxOnlineStreamIsEndpoint(_recognizer, _stream) != 0;
+    public bool IsEndpoint
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _stream is not null && _recognizer.IsEndpoint(_stream);
+        }
+    }
 
     public string Text
     {
         get
         {
-            nint result = SherpaOnnxGetOnlineStreamResult(_recognizer, _stream);
-            if (result == 0) throw new InvalidOperationException("实时识别未返回有效结果。");
-            try
-            {
-                string text = Marshal.PtrToStringUTF8(Marshal.ReadIntPtr(result)) ?? "";
-                if (text.Length > 100_000) throw new InvalidDataException("实时识别单句过长。");
-                return text;
-            }
-            finally { SherpaOnnxDestroyOnlineRecognizerResult(result); }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_stream is null) throw new InvalidOperationException("实时识别流尚未初始化。");
+            OnlineRecognizerResult result = _recognizer.GetResult(_stream);
+            string text = result.Text ?? "";
+            if (text.Length > 100_000) throw new InvalidDataException("实时识别单句过长。");
+            return text;
         }
     }
 
     public void Accept(ReadOnlySpan<float> samples)
     {
-        fixed (float* pointer = samples) SherpaOnnxOnlineStreamAcceptWaveform(_stream, 16_000, pointer, samples.Length);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stream is null || samples.Length == 0) return;
+        float[] copy = samples.ToArray();
+        try { _stream.AcceptWaveform(16_000, copy); }
+        finally { Array.Clear(copy); }
     }
 
     public void DecodeReady()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stream is null) return;
         int count = 0;
-        while (SherpaOnnxIsOnlineStreamReady(_recognizer, _stream) != 0)
+        while (_recognizer.IsReady(_stream))
         {
             if (++count > 4096) throw new InvalidDataException("实时识别器未能排空输入。");
-            SherpaOnnxDecodeOnlineStream(_recognizer, _stream);
+            _recognizer.Decode(_stream);
         }
     }
 
-    public void Reset() => SherpaOnnxOnlineStreamReset(_recognizer, _stream);
-    public void FinishInput() => SherpaOnnxOnlineStreamInputFinished(_stream);
+    public void Reset()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stream is not null) _recognizer.Reset(_stream);
+    }
+
+    public void FinishInput()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _stream?.InputFinished();
+    }
 
     public void NewStream()
     {
-        if (_stream != 0) { SherpaOnnxDestroyOnlineStream(_stream); _stream = 0; }
-        _stream = _hotwords.Length == 0 ? SherpaOnnxCreateOnlineStream(_recognizer)
-            : SherpaOnnxCreateOnlineStreamWithHotwords(_recognizer, _hotwords);
-        if (_stream == 0) throw new InvalidOperationException("无法创建实时识别流。");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _stream?.Dispose();
+        _stream = _recognizer.CreateStream();
+        if (_stream.Handle == IntPtr.Zero)
+        {
+            _stream.Dispose();
+            _stream = null;
+            throw new InvalidOperationException("无法创建实时识别流。");
+        }
     }
 
     public void Dispose()
     {
-        if (_stream != 0) { SherpaOnnxDestroyOnlineStream(_stream); _stream = 0; }
-        if (_recognizer != 0) { SherpaOnnxDestroyOnlineRecognizer(_recognizer); _recognizer = 0; }
+        if (_disposed) return;
+        _disposed = true;
+        _stream?.Dispose();
+        _stream = null;
+        _recognizer.Dispose();
+        CleanupTempHotwordsFile();
     }
 
-    [DllImport(Library)] private static extern nint SherpaOnnxCreateOnlineRecognizer(ref OnlineRecognizerConfig config);
-    [DllImport(Library)] private static extern void SherpaOnnxDestroyOnlineRecognizer(nint recognizer);
-    [DllImport(Library)] private static extern nint SherpaOnnxCreateOnlineStream(nint recognizer);
-    [DllImport(Library)] private static extern nint SherpaOnnxCreateOnlineStreamWithHotwords(nint recognizer,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string hotwords);
-    [DllImport(Library)] private static extern void SherpaOnnxDestroyOnlineStream(nint stream);
-    [DllImport(Library)] private static extern void SherpaOnnxOnlineStreamAcceptWaveform(nint stream, int sampleRate, float* samples, int count);
-    [DllImport(Library)] private static extern void SherpaOnnxOnlineStreamInputFinished(nint stream);
-    [DllImport(Library)] private static extern int SherpaOnnxIsOnlineStreamReady(nint recognizer, nint stream);
-    [DllImport(Library)] private static extern void SherpaOnnxDecodeOnlineStream(nint recognizer, nint stream);
-    [DllImport(Library)] private static extern nint SherpaOnnxGetOnlineStreamResult(nint recognizer, nint stream);
-    [DllImport(Library)] private static extern void SherpaOnnxDestroyOnlineRecognizerResult(nint result);
-    [DllImport(Library)] private static extern void SherpaOnnxOnlineStreamReset(nint recognizer, nint stream);
-    [DllImport(Library)] private static extern int SherpaOnnxOnlineStreamIsEndpoint(nint recognizer, nint stream);
+    private void CleanupTempHotwordsFile()
+    {
+        if (string.IsNullOrEmpty(_hotwordsTempFile)) return;
+        try { if (File.Exists(_hotwordsTempFile)) File.Delete(_hotwordsTempFile); }
+        catch { }
+    }
+
+    private static bool TryWriteAsciiTempHotwordsFile(string content, out string? path)
+    {
+        path = null;
+        try
+        {
+            string candidate = Path.Combine(Path.GetTempPath(), $"opencap_hw_{Guid.NewGuid():N}.txt");
+            if (!candidate.All(char.IsAscii)) return false;
+            File.WriteAllText(candidate, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            path = candidate;
+            return true;
+        }
+        catch { return false; }
+    }
 }

@@ -10,6 +10,12 @@ public sealed class SimpleSegment
     public long EndMs { get; set; }
     public string Speaker { get; set; } = "";
     public string Text { get; set; } = "";
+    /// <summary>First-pass streaming/raw draft text preserved when second-pass offline review revises the segment.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string DraftText { get; set; } = "";
+    /// <summary>Origin track tag (e.g. "系统声" / "麦克风") for dual-track transparency.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string TrackLabel { get; set; } = "";
     /// <summary>When true, excluded from trimmed Capwise-style FFmpeg exports.</summary>
     public bool Deleted { get; set; }
 
@@ -192,6 +198,38 @@ public sealed class MeetingStore
         => WriteAtomic(Path.Combine(meta.FolderPath, "transcript.json"), JsonSerializer.Serialize(segments as List<SimpleSegment> ?? segments.ToList(), SimpleJsonContext.Utf8.ListSimpleSegment));
     public void SaveSummary(MeetingMeta meta, string markdown) => WriteAtomic(Path.Combine(meta.FolderPath, "summary.md"), markdown);
     public void SaveNotes(MeetingMeta meta, string notes) => WriteAtomic(Path.Combine(meta.FolderPath, "notes.txt"), notes);
+
+    public void SaveDualTrackManifest(MeetingMeta meta, DualTrackManifest manifest)
+    {
+        string dir = Path.Combine(meta.FolderPath, "tracks");
+        Directory.CreateDirectory(dir);
+        WriteAtomic(Path.Combine(dir, "tracks.json"), JsonSerializer.Serialize(manifest, SimpleJsonContext.Utf8.DualTrackManifest));
+    }
+
+    public DualTrackManifest? LoadDualTrackManifest(MeetingMeta meta)
+    {
+        string path = Path.Combine(meta.FolderPath, "tracks", "tracks.json");
+        if (!File.Exists(path)) return null;
+        try { return JsonSerializer.Deserialize(File.ReadAllText(path), SimpleJsonContext.Utf8.DualTrackManifest); }
+        catch { return null; }
+    }
+
+    public void SaveCorrectionSnapshot(MeetingMeta meta, TranscriptCorrectionSnapshot snapshot)
+        => WriteAtomic(Path.Combine(meta.FolderPath, "transcript_correction.json"), JsonSerializer.Serialize(snapshot, SimpleJsonContext.Utf8.TranscriptCorrectionSnapshot));
+
+    public TranscriptCorrectionSnapshot? LoadCorrectionSnapshot(MeetingMeta meta)
+    {
+        string path = Path.Combine(meta.FolderPath, "transcript_correction.json");
+        if (!File.Exists(path)) return null;
+        try { return JsonSerializer.Deserialize(File.ReadAllText(path), SimpleJsonContext.Utf8.TranscriptCorrectionSnapshot); }
+        catch { return null; }
+    }
+
+    public void ClearCorrectionSnapshot(MeetingMeta meta)
+    {
+        string path = Path.Combine(meta.FolderPath, "transcript_correction.json");
+        if (File.Exists(path)) File.Delete(path);
+    }
 
     public MeetingMeta RenameMeeting(MeetingMeta meta, string newTitle)
     {

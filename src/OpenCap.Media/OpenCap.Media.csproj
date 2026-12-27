@@ -1,12 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <IsAotCompatible>true</IsAotCompatible><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <OpenCapFFmpegRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</OpenCapFFmpegRid>
     <OpenCapFFmpegRid Condition="'$(OpenCapFFmpegRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</OpenCapFFmpegRid>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="FFmpeg.AutoGen.Bindings.DynamicallyLoaded" />
     <PackageReference Include="DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.$(OpenCapFFmpegRid)" />
+    <PackageReference Include="SoundFlow.Extensions.WebRtc.Apm" />
     <ProjectReference Include="../OpenCap.Core/OpenCap.Core.csproj" />
   </ItemGroup>
 </Project>

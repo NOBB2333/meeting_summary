@@ -1,5 +1,5 @@
-using System.Runtime.InteropServices;
 using OpenCap.Core.Meetings;
+using SherpaOnnx;
 
 namespace OpenCap.Speech;
 
@@ -15,7 +15,7 @@ internal static class SpeakerVoiceprintExtractor
         IReadOnlyDictionary<uint, IReadOnlyList<SpeakerSpeechRange>> regions = SpeakerCleanSpeech.Find(turns, gapRanges, token);
 
         var prints = new Dictionary<uint, SpeakerVoiceprint>();
-        using var extractor = new NativeSpeakerEmbeddingExtractor(modelPath, threads);
+        using var extractor = new ManagedSpeakerEmbeddingExtractor(modelPath, threads);
         foreach ((uint id, IReadOnlyList<SpeakerSpeechRange> ranges) in regions)
         {
             token.ThrowIfCancellationRequested();
@@ -50,52 +50,50 @@ internal static class SpeakerVoiceprintExtractor
     }
 }
 
-internal sealed unsafe partial class NativeSpeakerEmbeddingExtractor : IDisposable
+internal sealed class ManagedSpeakerEmbeddingExtractor : IDisposable
 {
-    private const string Library = "sherpa-onnx-c-api";
-    private nint _handle;
-    [StructLayout(LayoutKind.Sequential)] private struct Config { public nint Model; public int Threads; public int Debug; public nint Provider; }
+    private readonly SpeakerEmbeddingExtractor _extractor;
+    private bool _disposed;
 
-    public NativeSpeakerEmbeddingExtractor(string modelPath, int threads)
+    public ManagedSpeakerEmbeddingExtractor(string modelPath, int threads)
     {
-        nint model = Marshal.StringToCoTaskMemUTF8(modelPath), provider = Marshal.StringToCoTaskMemUTF8("cpu");
-        try
+        if (!File.Exists(modelPath)) throw new FileNotFoundException("找不到声纹嵌入模型文件。", modelPath);
+        var config = new SpeakerEmbeddingExtractorConfig();
+        config.Model = modelPath;
+        config.NumThreads = Math.Clamp(threads, 1, 8);
+        config.Provider = "cpu";
+        _extractor = new SpeakerEmbeddingExtractor(config);
+        int dim = _extractor.Dim;
+        if (dim is < 1 or > 4096)
         {
-            var config = new Config { Model = model, Threads = threads, Provider = provider };
-            _handle = Create(&config);
-            if (_handle == 0) throw new InvalidOperationException("无法创建声纹提取器。");
+            _extractor.Dispose();
+            throw new InvalidOperationException("无法创建声纹提取器或声纹维度无效。");
         }
-        finally { Marshal.FreeCoTaskMem(model); Marshal.FreeCoTaskMem(provider); }
     }
 
     public float[]? Extract(ReadOnlySpan<float> samples)
     {
-        nint stream = CreateStream(_handle);
-        if (stream == 0) throw new InvalidOperationException("无法创建声纹音频流。");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (samples.Length == 0) return null;
+        using OnlineStream stream = _extractor.CreateStream();
+        if (stream.Handle == IntPtr.Zero) throw new InvalidOperationException("无法创建声纹音频流。");
+        float[] copy = samples.ToArray();
         try
         {
-            fixed (float* pointer = samples) AcceptWaveform(stream, 16_000, pointer, samples.Length);
-            InputFinished(stream);
-            if (IsReady(_handle, stream) == 0) return null;
-            int dimension = GetDimension(_handle);
-            if (dimension is < 1 or > 4096) throw new InvalidDataException("声纹维度无效。");
-            nint data = Compute(_handle, stream);
-            if (data == 0) throw new InvalidOperationException("声纹模型没有返回向量。");
-            try { var result = new float[dimension]; Marshal.Copy(data, result, 0, dimension); return result; }
-            finally { DestroyEmbedding(data); }
+            stream.AcceptWaveform(16_000, copy);
+            stream.InputFinished();
+            if (!_extractor.IsReady(stream)) return null;
+            float[] result = _extractor.Compute(stream);
+            if (result.Length is < 1 or > 4096) throw new InvalidDataException("声纹维度无效。");
+            return result;
         }
-        finally { DestroyStream(stream); }
+        finally { Array.Clear(copy); }
     }
 
-    public void Dispose() { if (_handle != 0) { Destroy(_handle); _handle = 0; } }
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxCreateSpeakerEmbeddingExtractor")] private static partial nint Create(Config* config);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxDestroySpeakerEmbeddingExtractor")] private static partial void Destroy(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxSpeakerEmbeddingExtractorCreateStream")] private static partial nint CreateStream(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxDestroyOnlineStream")] private static partial void DestroyStream(nint stream);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOnlineStreamAcceptWaveform")] private static partial void AcceptWaveform(nint stream, int sampleRate, float* samples, int count);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxOnlineStreamInputFinished")] private static partial void InputFinished(nint stream);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxSpeakerEmbeddingExtractorIsReady")] private static partial int IsReady(nint handle, nint stream);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxSpeakerEmbeddingExtractorDim")] private static partial int GetDimension(nint handle);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding")] private static partial nint Compute(nint handle, nint stream);
-    [LibraryImport(Library, EntryPoint = "SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding")] private static partial void DestroyEmbedding(nint embedding);
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _extractor.Dispose();
+    }
 }

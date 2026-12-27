@@ -1,5 +1,14 @@
-# 第三方依赖与发布注意事项
+# 第三方依赖与许可声明
 
-工程声明的集中版本包括 Avalonia / Avalonia.Themes.Fluent 12.2.0、TKCode.Arc 1.3.2、TKCode.Arc.Markdown / TKCode.Arc.StreamMark 1.3.2、TKCode.Arc.Video / TKCode.Arc.Video.Native 1.3.2、CommunityToolkit.Mvvm 8.4.2、Microsoft.Extensions.DependencyInjection 10.0.0、Microsoft.Data.Sqlite 10.0.14、Sherpa-ONNX 1.13.8、FFmpeg.AutoGen.Bindings.DynamicallyLoaded 9.0.1.1 和 DevEnvy FFmpeg GPLv3 原生库 9.0.2.1800。SQLite 随 Microsoft.Data.Sqlite 使用 SQLitePCLRaw 2.1.13 原生包。完整依赖与版本见 `Directory.Packages.props` 及实际 NuGet 还原结果；Markdown / StreamMark 为本次新加入依赖，尚需在集中检查中确认还原、AOT 与对应许可证。
+本项目自有源码采用 **MIT License**（详见 [LICENSE](LICENSE)）。以下列出当前 `Directory.Packages.props` 声明的核心第三方运行库与对应许可（以 `dotnet restore` 实际还原为准）：
 
-FFmpeg 原生库声明来自 DevEnvy 的 GPLv3 9.0.2 构建，包中含 `FFmpeg-THIRD-PARTY-NOTICES.txt`；与 AutoGen 的 9.x ABI 匹配必须在每个目标平台实测。Sherpa 的模型与运行时各有独立许可，模型不纳入本仓库。正式发布前仍需审核各 RID 的实际原生库来源、所有传递依赖及其许可证和源码/构建说明、安装包内容与 GPL 分发义务；当前不是完整发布清单。
+| 组件 / NuGet 包 | 版本 | 许可类型 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **AwAUI**（`AwAUI.Desktop.App` / `Markup` / `Tailwind` / `Controls` / `Icons.Lucide` / `Media` / `Media.Desktop` / `DevTools` / `Headless`） | `0.3.25` | 上游许可 | 纯 C# 跨平台自绘 GPU RHI UI 引擎（Metal / D3D11 / Vulkan / GLES）与原生音视频播放 |
+| **AwA.Arc**（`AwAUI.Arc` / `Themes.Corners` / `Markdown` / `StreamMark` / `Chat`） | `0.3.10` | MIT | OKLCH 设计系统、弹簧动效组件、流式 Markdown 与 AI 对话组件 |
+| **Sherpa-ONNX**（`org.k2fsa.sherpa.onnx`） | `2.0.4` | Apache-2.0 | 本地离线/流式语音识别、VAD（Silero / TEN-VAD）、标点、声纹与神经降噪推理（模型按需下载，不纳入本仓库） |
+| **SoundFlow WebRTC APM**（`SoundFlow.Extensions.WebRtc.Apm`） | `1.4.2` | MIT / BSD-3-Clause (WebRTC) | 实时声学回声消除（AEC3）、高通滤波与自动增益控制 |
+| **FFmpeg.AutoGen**（`FFmpeg.AutoGen.Bindings.DynamicallyLoaded`） | `9.0.1.1` | LGPL-3.0 | FFmpeg 9 C ABI 动态绑定 |
+| **DevEnvy FFmpeg Binaries**（`DevEnvy.FFmpeg.Binaries.GPLv3.Runtime.*`） | `9.0.2.1800` | GPL-3.0 | 跨平台 FFmpeg 9 共享库（解码、编码、进程内滤镜 `anlmdn` / Clarity EQ / `loudnorm`） |
+| **Microsoft.Data.Sqlite** / **Microsoft.Extensions.DependencyInjection** | `11.0.1` | MIT | 本地会议 FTS 检索索引与依赖注入 |
+| **xUnit v3**（`xunit.v3` / `xunit.runner.visualstudio` / `Microsoft.NET.Test.Sdk`） | `4.0.4` / `4.0.2` / `18.13.0` | Apache-2.0 / MIT | 仅测试工程使用，不随应用分发 |

@@ -17,10 +17,12 @@ public sealed record VideoEncodingOptions
     public VideoCodecPreference Codec { get; }
     public bool PreferH264 { get; }
     public string? EncoderName { get; }
+    public int? MaxWidth { get; }
+    public int? MaxHeight { get; }
 
     public VideoEncodingOptions(int? quality = null, int? maxBitRateKbps = null, int? gopSeconds = null,
         bool fastSoftware = false, bool adaptive = true, VideoCodecPreference codec = VideoCodecPreference.H264,
-        bool preferH264 = false, string? encoderName = null)
+        bool preferH264 = false, string? encoderName = null, int? maxWidth = null, int? maxHeight = null)
     {
         if (!Enum.IsDefined(codec)) throw new ArgumentOutOfRangeException(nameof(codec));
         if (encoderName is not null && (!IsKnownEncoder(encoderName) || codec != VideoCodecPreference.Automatic && EncoderCodec(encoderName) != codec))
@@ -28,8 +30,28 @@ public sealed record VideoEncodingOptions
         if (quality is < 1 or > 51) throw new ArgumentOutOfRangeException(nameof(quality));
         if (maxBitRateKbps is < 100 or > 100_000) throw new ArgumentOutOfRangeException(nameof(maxBitRateKbps));
         if (gopSeconds is < 1 or > 30) throw new ArgumentOutOfRangeException(nameof(gopSeconds));
-        (Quality, MaxBitRateKbps, GopSeconds, FastSoftware, Adaptive, Codec, PreferH264, EncoderName) =
-            (quality, maxBitRateKbps, gopSeconds, fastSoftware, adaptive, codec, preferH264, encoderName);
+        if (maxWidth is < 64 or > 8192) throw new ArgumentOutOfRangeException(nameof(maxWidth));
+        if (maxHeight is < 64 or > 8192) throw new ArgumentOutOfRangeException(nameof(maxHeight));
+        (Quality, MaxBitRateKbps, GopSeconds, FastSoftware, Adaptive, Codec, PreferH264, EncoderName, MaxWidth, MaxHeight) =
+            (quality, maxBitRateKbps, gopSeconds, fastSoftware, adaptive, codec, preferH264, encoderName, maxWidth, maxHeight);
+    }
+
+    /// <summary>
+    /// Computes an aspect-preserving, even-dimension output size capped at <paramref name="maxWidth"/> × <paramref name="maxHeight"/>.
+    /// Never upscales sources already smaller than the requested cap.
+    /// </summary>
+    public static (int Width, int Height) FitWithin(int sourceWidth, int sourceHeight, int? maxWidth, int? maxHeight)
+    {
+        int w = Math.Max(2, sourceWidth & ~1);
+        int h = Math.Max(2, sourceHeight & ~1);
+        if (maxWidth is null && maxHeight is null) return (w, h);
+        double scale = 1.0;
+        if (maxWidth is int mw && w > mw) scale = Math.Min(scale, mw / (double)w);
+        if (maxHeight is int mh && h > mh) scale = Math.Min(scale, mh / (double)h);
+        if (scale >= 0.999) return (w, h);
+        int outW = Math.Max(2, ((int)Math.Round(w * scale, MidpointRounding.AwayFromZero)) & ~1);
+        int outH = Math.Max(2, ((int)Math.Round(h * scale, MidpointRounding.AwayFromZero)) & ~1);
+        return (outW, outH);
     }
 
     public static bool IsKnownEncoder(string name) => name is "libx264" or "libx265" or "libsvtav1"

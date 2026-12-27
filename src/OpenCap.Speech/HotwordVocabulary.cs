@@ -6,8 +6,9 @@ namespace OpenCap.Speech;
 
 internal sealed record HotwordSelection(string Requested, string[] Accepted, int Skipped)
 {
-    // The Sherpa stream API separates phrases with '/', not the file API's newline.
+    // The per-stream C API separates phrases with '/', while OnlineRecognizerConfig.HotwordsBuf/HotwordsFile uses newline.
     public string NativeText => string.Join('/', Accepted);
+    public string FileLines => string.Join('\n', Accepted);
 }
 
 /// <summary>Applies OpenCap 3's character-vocabulary filter before native stream creation.</summary>

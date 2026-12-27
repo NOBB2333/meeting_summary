@@ -1,5 +1,6 @@
 using AwA.Arc;
 using AwAUI.Desktop;
+using AwAUI.Media.Desktop;
 using AwAUI.Platform;
 using AwAUI.UI;
 using OpenCap.App.Shell;
@@ -13,16 +14,20 @@ public static class Program
     public static int Main(string[] args)
     {
         AppSettings settings = AppSettings.Load();
-        return AwAppBuilder.Create()
+        AwAppBuilder builder = AwAppBuilder.Create()
             .UseGpuRenderer()
-            .UseAppId("org.opencap.studio")
-            .UseArcTheme(t => AppThemeController.ConfigureStartup(t, settings.Theme))
+            .UseAppId("org.opencap.OpenCap")
+            .UseMedia()
+            .UseArcTheme(t => AppThemeController.ConfigureStartup(t, settings.Theme, settings.UiDensity, settings.MotionLevel))
             .ConfigureHost((host, _) =>
             {
                 UiDispatcher.Attach(host.Dispatcher);
                 AppHost.Attach(host);
-            })
-            .Run<OpenCapApp>(args);
+            });
+#if DEBUG
+        builder = builder.UseDevToolsPanel();
+#endif
+        return builder.Run<OpenCapApp>(args);
     }
 }
 
@@ -32,26 +37,29 @@ public sealed class OpenCapApp : Application
 
     public override void Initialize()
     {
-        ArcControls.Register();
         ArcTheme.Register();
-        StudioStyles.Register(this);
+        ArcControls.Register();
+        ArcExtrasControls.Register();
+        ArcBundleControls.Register();
         _state = new AppState();
     }
 
     protected override void ConfigureMainWindow(WindowOptions options)
     {
         options.Title = "OpenCap · 本地会议录制与纪要工作台";
-        options.Size = new AwAUI.Size(1340, 860);
-        options.MinWidth = 760;
-        options.MinHeight = 560;
+        options.Size = new AwAUI.Size(1360, 860);
+        options.MinWidth = 820;
+        options.MinHeight = 580;
         options.Icon = AppIconHelper.IdleBitmap;
-        options.AppId = "org.opencap.studio";
+        options.AppId = "org.opencap.OpenCap";
     }
 
     protected override Node CreateMainView()
     {
-        AppThemeController.Apply(_state!.Settings.Theme);
-        return new StudioShell { State = _state! };
+        AppState state = _state!;
+        AppThemeController.Apply(state.Settings.Theme, state.Settings.UiDensity, state.Settings.MotionLevel);
+        state.AttachPlatformIfReady();
+        return new StudioShell { State = state };
     }
 
     public override void OnExit(int exitCode)

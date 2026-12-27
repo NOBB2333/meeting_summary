@@ -107,7 +107,17 @@ public sealed class MicrophoneDenoiser
     public void ClearBuffers()
     {
         Array.Clear(_highPass);
-        Array.Clear(_minimums);
+        Array.Fill(_minimums, float.PositiveInfinity);
+        _warmupRemaining = FftSize * 3;
+        _blockCount = 0;
+        _blockSum = 0;
+        _minimumIndex = 0;
+        _floor = 0;
+        _envelope = 0;
+        _gateHoldRemaining = 0;
+        _gateGain = 1;
+        _compGain = 1;
+        _agcGain = 1;
         _spectral.ClearBuffers();
     }
 
@@ -176,15 +186,17 @@ public sealed class MicrophoneDenoiser
 
         public void ClearBuffers()
         {
+            _position = 0;
             foreach (SpectralChannel data in _channels)
             {
                 Array.Clear(data.Input);
                 Array.Clear(data.Output);
                 Array.Clear(data.Ring);
                 Array.Clear(data.Minimum);
-                Array.Clear(data.Gain);
+                Array.Fill(data.Gain, 1);
                 Array.Clear(data.Overlap);
                 Array.Clear(data.Spectrum);
+                data.Frames = 0;
             }
         }
 

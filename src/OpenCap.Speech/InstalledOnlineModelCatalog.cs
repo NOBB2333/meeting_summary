@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using OpenCap.Core;
 using OpenCap.Core.Meetings;
+using OpenCap.Core.Simple;
 using OpenCap.Storage.Meetings;
 
 namespace OpenCap.Speech;
@@ -95,7 +96,10 @@ public static class InstalledOnlineModelCatalog
     {
         string portableModels = Path.Combine(AppContext.BaseDirectory, "models");
         if (Directory.Exists(portableModels)) roots.Add((portableModels, "随包本地"));
-        roots.Add((DefaultInstallRoot, "本机模型"));
+        string primaryAppModels = AppSettings.DefaultModelDir;
+        if (!string.IsNullOrWhiteSpace(primaryAppModels)) roots.Add((primaryAppModels, "本机模型"));
+        if (!string.Equals(DefaultInstallRoot, primaryAppModels, StringComparison.OrdinalIgnoreCase))
+            roots.Add((DefaultInstallRoot, "数据目录"));
         // Production can discover an already installed development model without moving or deleting it.
         if (!AppIdentity.IsDevelopment)
         {

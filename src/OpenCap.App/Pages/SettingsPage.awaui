@@ -1,0 +1,1916 @@
+@namespace OpenCap.App.Shell.Pages
+
+<div class="oc-settings-root">
+    @{
+        _ = _rev.Value;
+        string tab = _tab.Value;
+        AppSettings cfg = State.Settings;
+        DspOptions dsp = cfg.Dsp;
+    }
+
+    <!-- Clean 5-Tab Left Sub-Navigation -->
+    <div class="oc-set-nav">
+        <div class="@SetNavClass(tab == "models")" @onclick="@(() => _tab.Value = "models")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.Cpu" Size="14px" />
+                <text class="oc-h2">模型中心</text>
+            </div>
+            <text class="oc-caption">本地旗舰 · 降噪 · 声纹</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "voiceprints")" @onclick="@(() => _tab.Value = "voiceprints")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.Users" Size="14px" />
+                <text class="oc-h2">音色库 (@State.VoiceprintProfiles.Value.Count)</text>
+            </div>
+            <text class="oc-caption">声纹录入 · 一次记住永久识别</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "dsp")" @onclick="@(() => _tab.Value = "dsp")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.SlidersHorizontal" Size="14px" />
+                <text class="oc-h2">音频与降噪 DSP</text>
+            </div>
+            <text class="oc-caption">AEC3 · 设备 · VAD · 插件</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "cloud_ai")" @onclick="@(() => _tab.Value = "cloud_ai")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.Cloud" Size="14px" />
+                <text class="oc-h2">云端 ASR 与 AI</text>
+            </div>
+            <text class="oc-caption">凭据库 · 通道 · 术语表</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "record")" @onclick="@(() => _tab.Value = "record")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.Keyboard" Size="14px" />
+                <text class="oc-h2">录制与快捷键</text>
+            </div>
+            <text class="oc-caption">编码器 · 防入镜 · 快捷键</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "storage")" @onclick="@(() => _tab.Value = "storage")">
+            <div class="oc-row-tight">
+                <Icon Document="@ArcIcons.Palette" Size="14px" />
+                <text class="oc-h2">存储与外观</text>
+            </div>
+            <text class="oc-caption">目录 · 主题 · 运行诊断</text>
+        </div>
+
+        <div class="@SetNavClass(tab == "about")" @onclick="@(() => _tab.Value = "about")">
+            <div class="oc-row-tight justify-between w-full">
+                <div class="oc-row-tight">
+                    <Icon Document="@ArcIcons.ShieldCheck" Size="14px" />
+                    <text class="oc-h2">关于与更新</text>
+                </div>
+                @if (State.Updater.HasUpdateBadge.Value)
+                {
+                    <Badge Variant="BadgeVariant.Accent">新</Badge>
+                }
+            </div>
+            <text class="oc-caption">@($"{State.Updater.CurrentVersionLabel} · 检查更新 · 仓库")</text>
+        </div>
+    </div>
+
+    <!-- Flat Hairline Settings Body (Zero Card-in-Card Nesting) -->
+    <div class="oc-set-body">
+        <div class="oc-set-container">
+            @if (tab == "models")
+            {
+                IReadOnlyList<InstalledOnlineModel> online = State.OnlineModels.Value;
+                IReadOnlyList<InstalledOfflineModel> offline = State.OfflineModels.Value;
+                IReadOnlyList<InstalledSpeakerModels> speakers = State.SpeakerModels.Value;
+                IReadOnlyList<InstalledPunctuationModel> punct = State.PunctuationModels.Value;
+                IReadOnlyList<InstalledAuxiliaryModel> aux = State.AuxiliaryModels.Value;
+                bool installing = _installing.Value;
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h1">本地模型仓库</text>
+                            <text class="oc-caption">新手只需保留带「★ 强烈推荐 / ★ 必装」的模型即可，其余按需选装。</text>
+                        </div>
+                        @if (aux.Count < 3)
+                        {
+                            <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallCoreEssentials())">
+                                <Icon Document="@ArcIcons.Download" Size="13px" />
+                                <text>一键装齐核心套件 (10.6MB)</text>
+                            </Button>
+                        }
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = State.RefreshModelCatalogAsync())">
+                            <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                            <text>重新扫描</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(cfg.ModelDir, revealInFileManager: true))">
+                            <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                            <text>打开目录</text>
+                        </Button>
+                    </div>
+
+                    <div class="oc-row">
+                        <Input Value="@cfg.ModelDir" ValueChanged="@OnModelDirChanged" Placeholder="模型存储目录" Size="ControlSize.Small" Class="flex-1" />
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickModelDirAsync())">
+                            <text>选择目录</text>
+                        </Button>
+                    </div>
+
+                    @if (installing || !string.IsNullOrWhiteSpace(_installStatus.Value))
+                    {
+                        <div class="oc-model-row oc-model-row-active flex-col items-stretch gap-2">
+                            <div class="oc-row">
+                                <text class="oc-h2 oc-grow">@(installing ? $"正在下载：{_activeLabel.Value}" : _installStatus.Value)</text>
+                                @if (installing)
+                                {
+                                    <text class="oc-mono text-xs oc-accent">@($"{_downloadPct.Value:F0}%")</text>
+                                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => CancelDownload())">
+                                        <Icon Document="@ArcIcons.X" Size="12px" />
+                                        <text>取消</text>
+                                    </Button>
+                                }
+                            </div>
+                            @if (installing)
+                            {
+                                <Progress Value="@_downloadPct.Value" Max="100" />
+                                <text class="oc-caption oc-mono">@_downloadDetail.Value</text>
+                            }
+                        </div>
+                    }
+                </div>
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <text class="oc-h2 oc-grow">旗舰离线与共享双轨模型（FireRedASR2 / Qwen3 / SenseVoice / Whisper）</text>
+                        <Badge Variant="BadgeVariant.Outline">已装 @offline.Count</Badge>
+                    </div>
+
+                    @foreach (var item in _offlineCatalog)
+                    {
+                        bool has = IsOfflineInstalled(offline, item.Kind);
+                        <div @key="item.Key" class="@(has ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                            <div class="oc-col-tight oc-grow min-w-0">
+                                <text class="oc-h2">@item.Name</text>
+                                <text class="oc-caption">@item.Desc</text>
+                            </div>
+                            @if (has)
+                            {
+                                <Badge Variant="BadgeVariant.Success">已安装 ✓</Badge>
+                            }
+                            else
+                            {
+                                <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallOffline(item.Key, item.Name, item.Kind))">
+                                    <Icon Document="@ArcIcons.Download" Size="13px" />
+                                    <text>下载</text>
+                                </Button>
+                            }
+                        </div>
+                    }
+                </div>
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <text class="oc-h2 oc-grow">实时流式模型（Zipformer 边说边出字）</text>
+                        <Badge Variant="BadgeVariant.Outline">已装 @online.Count</Badge>
+                    </div>
+                    @foreach (var item in _onlineCatalog)
+                    {
+                        bool has = online.Any(m => m.Kind == item.Kind);
+                        <div @key="item.Key" class="@(has ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                            <div class="oc-col-tight oc-grow min-w-0">
+                                <text class="oc-h2">@item.Name</text>
+                                <text class="oc-caption">@item.Desc</text>
+                            </div>
+                            @if (has)
+                            {
+                                <Badge Variant="BadgeVariant.Success">已安装 ✓</Badge>
+                            }
+                            else
+                            {
+                                <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallOnline(item.Key, item.Name, item.Kind))">
+                                    <Icon Document="@ArcIcons.Download" Size="13px" />
+                                    <text>下载</text>
+                                </Button>
+                            }
+                        </div>
+                    }
+                </div>
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <text class="oc-h2 oc-grow">辅助模型（TEN-VAD / 神经降噪 / 声纹分人 / CT 标点）</text>
+                        <Badge Variant="BadgeVariant.Outline">已装 @(aux.Count + speakers.Count + punct.Count)</Badge>
+                    </div>
+
+                    @foreach (var item in _auxCatalog)
+                    {
+                        bool has = aux.Any(a => a.Kind == item.Kind);
+                        <div @key="item.Key" class="@(has ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                            <div class="oc-col-tight oc-grow min-w-0">
+                                <text class="oc-h2">@item.Name</text>
+                                <text class="oc-caption">@item.Desc</text>
+                            </div>
+                            @if (has)
+                            {
+                                <Badge Variant="BadgeVariant.Success">已安装 ✓</Badge>
+                            }
+                            else
+                            {
+                                <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallAux(item.Key, item.Name, item.Kind))">
+                                    <Icon Document="@ArcIcons.Download" Size="13px" />
+                                    <text>下载</text>
+                                </Button>
+                            }
+                        </div>
+                    }
+
+                    @foreach (var item in _speakerCatalog)
+                    {
+                        bool has = speakers.Any(s => s.Kind == item.Kind);
+                        <div @key="item.Key" class="@(has ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                            <div class="oc-col-tight oc-grow min-w-0">
+                                <text class="oc-h2">@item.Name</text>
+                                <text class="oc-caption">@item.Desc</text>
+                            </div>
+                            @if (has)
+                            {
+                                <Badge Variant="BadgeVariant.Success">已安装 ✓</Badge>
+                            }
+                            else
+                            {
+                                <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallSpeaker(item.Key, item.Name, item.Kind))">
+                                    <Icon Document="@ArcIcons.Download" Size="13px" />
+                                    <text>下载</text>
+                                </Button>
+                            }
+                        </div>
+                    }
+
+                    <div class="@(punct.Count > 0 ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                        <div class="oc-col-tight oc-grow min-w-0">
+                            <text class="oc-h2">CT-Transformer 中英标点恢复 (~75 MB)</text>
+                            <text class="oc-caption">为 FireRedASR2 / Paraformer / Zipformer 补全中英标点。</text>
+                        </div>
+                        @if (punct.Count > 0)
+                        {
+                            <Badge Variant="BadgeVariant.Success">已安装 ✓</Badge>
+                        }
+                        else
+                        {
+                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@installing" OnClick="@(_ => InstallPunct())">
+                                <Icon Document="@ArcIcons.Download" Size="13px" />
+                                <text>下载</text>
+                            </Button>
+                        }
+                    </div>
+                </div>
+            }
+            else if (tab == "voiceprints")
+            {
+                IReadOnlyList<VoiceprintProfile> profiles = State.VoiceprintProfiles.Value;
+                IReadOnlyList<InstalledSpeakerModels> speakers = State.SpeakerModels.Value;
+                IReadOnlyList<MeetingMeta> allMeetings = State.Meetings.Value;
+                bool hasSpkModel = speakers.Count > 0;
+                bool enrolling = _enrollingVoice.Value;
+                string vpMode = _vpMode.Value;
+                List<MeetingSpeakerCandidate> candidates = _vpCandidates.Value;
+
+                var meetingOptions = allMeetings
+                    .Where(m => !string.IsNullOrWhiteSpace(m.MediaFileName))
+                    .Select(m => new SelectOption(m.FolderPath, $"{m.Title} ({m.CreatedAt:MM-dd HH:mm} · {m.DurationLabel})"))
+                    .ToArray();
+                string selectedMeetingFolder = _vpMeetingFolder.Value;
+                if (string.IsNullOrEmpty(selectedMeetingFolder) && meetingOptions.Length > 0)
+                {
+                    selectedMeetingFolder = meetingOptions[0].Value;
+                    _ = LoadMeetingSpeakersForVoiceprintsAsync(selectedMeetingFolder);
+                }
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h1">本地声纹音色库（共 @profiles.Count 人）</text>
+                            <text class="oc-caption">直接从历史会议里挑出已分好/标好的说话人（支持多人一键批量入库），也支持麦克风 5 秒录入或导入音频片段。声纹仅本地保存在 voiceprints.json，绝不上传。</text>
+                        </div>
+                        <Badge Variant="@(hasSpkModel ? BadgeVariant.Success : BadgeVariant.Warning)">
+                            @(hasSpkModel ? "CAM++ 声纹引擎就绪 ✓" : "请先在模型中心安装声纹模型")
+                        </Badge>
+                    </div>
+
+                    <div class="oc-rec-subcard">
+                        <div class="oc-row justify-between flex-wrap gap-2">
+                            <SegmentedControl Size="ControlSize.Small"
+                                              Disabled="@enrolling"
+                                              Options="@_vpModeOptions"
+                                              Value="@vpMode"
+                                              ValueChanged="@(v => _vpMode.Value = v)" />
+                            @if (vpMode == "meeting" && candidates.Count > 0)
+                            {
+                                int checkedCount = candidates.Count(c => c.Selected && !string.IsNullOrWhiteSpace(c.NameDraft));
+                                <Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@(enrolling || !hasSpkModel || checkedCount == 0)"
+                                        IsLoading="@enrolling"
+                                        OnClick="@(e => _ = BatchEnrollFromMeetingAsync(speakers.FirstOrDefault()))">
+                                    <Icon Document="@ArcIcons.Users" Size="13px" />
+                                    <text>@($"一键批量录入已勾选 ({checkedCount})")</text>
+                                </Button>
+                            }
+                        </div>
+
+                        @if (vpMode == "meeting")
+                        {
+                            <div class="oc-row-wrap">
+                                <div class="oc-grow">
+                                    <Select Size="ControlSize.Small"
+                                            Disabled="@(enrolling || meetingOptions.Length == 0)"
+                                            Options="@meetingOptions"
+                                            Value="@selectedMeetingFolder"
+                                            ValueChanged="@(f => _ = LoadMeetingSpeakersForVoiceprintsAsync(f))"
+                                            Placeholder="选择一场已有录音的会议…"
+                                            Class="w-full" />
+                                </div>
+                                <Button Variant="ButtonVariant.Secondary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@(enrolling || !hasSpkModel || string.IsNullOrEmpty(selectedMeetingFolder))"
+                                        OnClick="@(e => _ = DiarizeSelectedMeetingForVoiceprintsAsync(selectedMeetingFolder, speakers.FirstOrDefault()))">
+                                    <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                    <text>自动分出本场多人</text>
+                                </Button>
+                            </div>
+
+                            @if (meetingOptions.Length == 0)
+                            {
+                                <text class="oc-caption">会议库暂无含录音的会议，请先录制一场会议或切到上方「麦克风 5 秒录入 / 音视频导入」。</text>
+                            }
+                            else if (candidates.Count == 0)
+                            {
+                                <text class="oc-caption">本场会议暂无带说话人标签的逐字稿；请先点击右侧「自动分出本场多人」或在「会议与剪辑」完成转写。</text>
+                            }
+                            else
+                            {
+                                <div class="oc-col gap-2 pt-1">
+                                    @for (int ci = 0; ci < candidates.Count; ci++)
+                                    {
+                                        MeetingSpeakerCandidate cand = candidates[ci];
+                                        string capturedRaw = cand.RawSpeaker;
+                                        bool exists = profiles.Any(p => string.Equals(p.Name, cand.NameDraft.Trim(), StringComparison.OrdinalIgnoreCase));
+                                        <div @key="capturedRaw" class="oc-model-row">
+                                            <Checkbox Checked="@cand.Selected"
+                                                      Disabled="@enrolling"
+                                                      CheckedChanged="@(chk => { cand.Selected = chk; _rev.Value++; })" />
+                                            <div class="@SpeakerPalette.PillClass(cand.RawSpeaker)">
+                                                <text>@cand.RawSpeaker</text>
+                                            </div>
+                                            <div class="oc-col-tight oc-grow min-w-0">
+                                                <text class="oc-caption oc-truncate">@($"{cand.SegmentCount} 句 · 有效发言 {cand.TotalSec:F1}s · 例句：{cand.SampleQuote}")</text>
+                                            </div>
+                                            <Input Value="@cand.NameDraft"
+                                                   ValueChanged="@(val => { cand.NameDraft = val; if (!string.IsNullOrWhiteSpace(val)) cand.Selected = true; _rev.Value++; })"
+                                                   Placeholder="录入姓名…"
+                                                   Disabled="@enrolling"
+                                                   Size="ControlSize.Small"
+                                                   Class="w-36" />
+                                            <Button Variant="@(exists ? ButtonVariant.Ghost : ButtonVariant.Secondary)"
+                                                    Size="ControlSize.Small"
+                                                    Disabled="@(enrolling || !hasSpkModel || string.IsNullOrWhiteSpace(cand.NameDraft))"
+                                                    OnClick="@(e => _ = EnrollSingleCandidateFromMeetingAsync(cand, speakers.FirstOrDefault()))">
+                                                <text>@(exists ? "融合增强 ✓" : "入库")</text>
+                                            </Button>
+                                        </div>
+                                    }
+                                </div>
+                            }
+                        }
+                        else if (vpMode == "mic")
+                        {
+                            <div class="oc-row-wrap">
+                                <Input Value="@_vpNameDraft.Value"
+                                       ValueChanged="@(v => _vpNameDraft.Value = v)"
+                                       Placeholder="输入说话人姓名（如：我、王总、老张）"
+                                       Disabled="@enrolling"
+                                       Size="ControlSize.Small"
+                                       Class="w-64" />
+                                <Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@(enrolling || !hasSpkModel || string.IsNullOrWhiteSpace(_vpNameDraft.Value))"
+                                        IsLoading="@enrolling"
+                                        OnClick="@(e => _ = EnrollVoiceFromMicAsync(speakers.FirstOrDefault()))">
+                                    <Icon Document="@ArcIcons.Mic" Size="13px" />
+                                    <text>开始麦克风 5 秒朗读录入</text>
+                                </Button>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="oc-row-wrap">
+                                <Input Value="@_vpNameDraft.Value"
+                                       ValueChanged="@(v => _vpNameDraft.Value = v)"
+                                       Placeholder="输入说话人姓名（如：王总）"
+                                       Disabled="@enrolling"
+                                       Size="ControlSize.Small"
+                                       Class="w-64" />
+                                <Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@(enrolling || !hasSpkModel || string.IsNullOrWhiteSpace(_vpNameDraft.Value))"
+                                        IsLoading="@enrolling"
+                                        OnClick="@(e => _ = EnrollVoiceFromFileAsync(speakers.FirstOrDefault()))">
+                                    <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                    <text>选择单人音视频提取声纹</text>
+                                </Button>
+                            </div>
+                        }
+
+                        @if (enrolling)
+                        {
+                            <Progress Value="@_vpEnrollPct.Value" Max="100" />
+                        }
+                        @if (!string.IsNullOrWhiteSpace(_vpStatus.Value))
+                        {
+                            <text class="oc-caption oc-accent">@_vpStatus.Value</text>
+                        }
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h2">已保存声纹列表（修改姓名实时生效）</text>
+                    @if (profiles.Count == 0)
+                    {
+                        <div class="oc-empty">
+                            <div class="oc-icon-box">
+                                <Icon Document="@ArcIcons.Users" Size="20px" />
+                            </div>
+                            <text class="oc-h2">音色库还是空的</text>
+                            <text class="oc-caption">在上方直接从历史会议中勾选说话人批量入库，或用麦克风 5 秒录入；录过一次后，以后会议都会自动认出是谁。</text>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="oc-col">
+                            @foreach (VoiceprintProfile vp in profiles)
+                            {
+                                string capturedId = vp.Id;
+                                string capturedName = vp.Name;
+                                <div @key="capturedId" class="oc-model-row">
+                                    <div class="@SpeakerPalette.PillClass(vp.Name)">
+                                        <text>@vp.Name</text>
+                                    </div>
+                                    <div class="oc-col-tight oc-grow min-w-0">
+                                        <InlineEdit Value="@vp.Name"
+                                                    ValueChanged="@(n => RenameVoiceprint(capturedId, n))"
+                                                    Placeholder="说话人姓名…"
+                                                    Class="self-start text-left" />
+                                        <text class="oc-caption oc-truncate">@($"{vp.SampleCount} 次样本融合 · {(string.IsNullOrWhiteSpace(vp.Note) ? "本地声纹" : vp.Note)} · 更新于 {vp.UpdatedAt:MM-dd HH:mm}")</text>
+                                    </div>
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@enrolling" OnClick="@(_ => DeleteVoiceprint(capturedId, capturedName))">
+                                        <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                                    </Button>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            else if (tab == "dsp")
+            {
+                var sysDevOptions = BuildDeviceOptions(_sysDevices);
+                var micDevOptions = BuildDeviceOptions(_micDevices);
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <text class="oc-h1 oc-grow">音频设备与输入增益</text>
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = LoadDevicesAsync())">
+                            <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                            <text>刷新设备</text>
+                        </Button>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">系统声音设备</text>
+                            <Select Size="ControlSize.Small" Options="@sysDevOptions" Value="@cfg.SystemAudioDeviceId" ValueChanged="@(v => { cfg.SystemAudioDeviceId = v; SaveAndApplyHw(); })" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">麦克风设备</text>
+                            <Select Size="ControlSize.Small" Options="@micDevOptions" Value="@cfg.MicrophoneDeviceId" ValueChanged="@(v => { cfg.MicrophoneDeviceId = v; SaveAndApplyHw(); })" />
+                        </div>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">系统声音增益（100%–300%）</text>
+                            <Select Size="ControlSize.Small" Options="@_gainOptions" Value="@ClosestGain(cfg.SystemAudioGain)" ValueChanged="@OnGainChanged" />
+                        </div>
+                        <div class="oc-col-tight justify-end">
+                            <Switch Label="双轨独立备份（tracks/system.m4a &amp; microphone.m4a）" Checked="@cfg.SaveSeparateAudio" CheckedChanged="@(v => { cfg.SaveSeparateAudio = v; cfg.Save(); _rev.Value++; })" />
+                        </div>
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <text class="oc-h1 oc-grow">WebRTC AEC3 回声消除与神经降噪</text>
+                        <Badge Variant="BadgeVariant.Accent">当前后端：@State.Recorder.ActiveAecBackend.Value</Badge>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <Switch Label="启用双轨回声消除（WebRTC AEC3 / NLMS）" Checked="@dsp.EnableAec" CheckedChanged="@(v => { dsp.EnableAec = v; SaveAndApplyHw(); })" />
+                        <Switch Label="WebRTC AGC2 自动增益 + 高通滤波" Checked="@dsp.EnableWebRtcAgc2" CheckedChanged="@(v => { dsp.EnableWebRtcAgc2 = v; dsp.EnableHighPassFilter = v; SaveAndApplyHw(); })" />
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">实时录制降噪引擎</text>
+                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.LiveDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.LiveDenoiseMode = m; cfg.Save(); _rev.Value++; } })" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">文件转写默认降噪引擎</text>
+                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.FileDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.FileDenoiseMode = m; cfg.Save(); _rev.Value++; } })" />
+                        </div>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">神经降噪最大衰减上限 (dB)</text>
+                            <NumberField Value="@dsp.NeuralAttenuationLimitDb"
+                                         ValueChanged="@(v => { dsp.NeuralAttenuationLimitDb = (float)Math.Clamp(v, 3, 30); cfg.Save(); _rev.Value++; })"
+                                         Min="3" Max="30" Step="1" ShowSteppers="true" Size="ControlSize.Small" />
+                        </div>
+                        <div class="oc-col-tight justify-end gap-2">
+                            <Switch Label="闷声自动清晰均衡 (Auto Clarity EQ)" Checked="@dsp.EnableAutoClarityEq" CheckedChanged="@(v => { dsp.EnableAutoClarityEq = v; cfg.Save(); _rev.Value++; })" />
+                            <Switch Label="响度归一化 (loudnorm -16 LUFS)" Checked="@dsp.EnableLoudnorm" CheckedChanged="@(v => { dsp.EnableLoudnorm = v; cfg.Save(); _rev.Value++; })" />
+                        </div>
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">VAD 断句与麦克风身份归属</text>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">VAD 抗噪档位</text>
+                            <SegmentedControl Size="ControlSize.Small" Options="@_vadOptions" Value="@dsp.VadProfile.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out VadProfile vp)) { dsp.VadProfile = vp; SaveAndApplyHw(); } })" />
+                        </div>
+                        <div class="oc-col-tight justify-end">
+                            <Switch Label="优先使用 TEN-VAD（16ms 会议低延迟抗噪）" Checked="@dsp.PreferTenVad" CheckedChanged="@(v => { dsp.PreferTenVad = v; SaveAndApplyHw(); })" />
+                        </div>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">麦克风轨道发言人模式</text>
+                            <SegmentedControl Size="ControlSize.Small" Options="@_micModeOptions" Value="@cfg.MicSpeakerMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out MicSpeakerMode mm)) { cfg.MicSpeakerMode = mm; SaveAndApplyHw(); } })" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">本地用户默认称呼</text>
+                            <Input Value="@cfg.LocalUserSpeakerName" ValueChanged="@(v => { cfg.LocalUserSpeakerName = v; cfg.Save(); })" Placeholder="我" Size="ControlSize.Small" />
+                        </div>
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">可选本地音频增强插件槽（IAudioEnhancementPlugin）</text>
+                    <text class="oc-caption">OpenCap 严格遵守开源合规，不内置任何专有第三方动态库；如有本地自有 DSP 插件库，可在此显式指向。</text>
+                    <div class="oc-row">
+                        <Input Value="@dsp.LocalPluginLibraryPath" ValueChanged="@(v => { dsp.LocalPluginLibraryPath = v; cfg.Save(); })" Placeholder="留空以使用内置开源 DSP 管线…" Size="ControlSize.Small" Class="flex-1" />
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickPluginPathAsync())">
+                            <text>浏览</text>
+                        </Button>
+                    </div>
+                </div>
+            }
+            else if (tab == "cloud_ai")
+            {
+                AiProfile activeAi = cfg.EnsureActiveAiProfile();
+                AsrChannelProfile activeCloud = ResolveSelectedCloudChannel(cfg);
+                var cloudProfiles = cfg.AsrChannels
+                    .Where(c => c.Kind is not (AsrChannelKind.LocalFlagshipOffline or AsrChannelKind.LocalStreamingWithReview))
+                    .ToList();
+                var cloudSelectOpts = cloudProfiles.Select(c => new SelectOption(c.Id, c.DisplayName)).ToArray();
+
+                var modelChoices = new List<string>(activeAi.CachedModels);
+                if (!string.IsNullOrWhiteSpace(activeAi.Model) && !modelChoices.Contains(activeAi.Model, StringComparer.Ordinal))
+                    modelChoices.Insert(0, activeAi.Model);
+                var modelSelectOpts = modelChoices.Select(m => new SelectOption(m, m)).ToArray();
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h1">AI 纪要与校对服务（多配置切换）</text>
+                            <text class="oc-caption">API Key 加密存储于 @State.Secrets.BackendName，不以明文写入 settings.json。</text>
+                        </div>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => AddAiProfile(cfg))">
+                            <Icon Document="@ArcIcons.Plus" Size="13px" />
+                            <text>新增配置</text>
+                        </Button>
+                        @if (cfg.AiProfiles.Count > 1)
+                        {
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => DeleteAiProfile(cfg, activeAi))">
+                                <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                            </Button>
+                        }
+                    </div>
+
+                    <div class="oc-row-wrap">
+                        @foreach (AiProfile p in cfg.AiProfiles)
+                        {
+                            AiProfile captured = p;
+                            bool isAct = captured.Id == activeAi.Id;
+                            <Button @key="captured.Id" Variant="@(isAct ? ButtonVariant.Primary : ButtonVariant.Secondary)" Size="ControlSize.Small" OnClick="@(_ => SelectAiProfile(cfg, captured))">
+                                <text>@(string.IsNullOrWhiteSpace(captured.Model) ? captured.Name : $"{captured.Name} ({captured.Model})")</text>
+                            </Button>
+                        }
+                    </div>
+
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">配置名称</text>
+                            <Input Value="@activeAi.Name" ValueChanged="@(v => { activeAi.Name = v; cfg.Save(); })" Size="ControlSize.Small" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">协议</text>
+                            <Select Size="ControlSize.Small" Options="@_aiProtocolOptions" Value="@activeAi.Protocol" ValueChanged="@(v => { activeAi.Protocol = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); _rev.Value++; })" />
+                        </div>
+                    </div>
+
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">基础 URL（远程需 HTTPS，本机允许 HTTP）</text>
+                            <Input Value="@activeAi.BaseUrl" ValueChanged="@(v => { activeAi.BaseUrl = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); })" Placeholder="https://api.openai.com/v1 或自定义兼容地址" Size="ControlSize.Small" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">API Key（OS 安全凭据库）</text>
+                            <Input Value="@_aiKeyDraft.Value" InputType="password" ValueChanged="@(v => OnAiKeyChanged(cfg, activeAi, v))" Placeholder="sk-…" Size="ControlSize.Small" />
+                        </div>
+                    </div>
+
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-caption">模型选择（或手动填写）</text>
+                            <div class="oc-row">
+                                @if (modelSelectOpts.Length > 0)
+                                {
+                                    <Select Size="ControlSize.Small" Options="@modelSelectOpts" Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); _rev.Value++; })" Class="flex-1" />
+                                }
+                                <Input Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); })" Placeholder="填写模型 ID 或点击右侧拉取 /models" Size="ControlSize.Small" Class="flex-1" />
+                                <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@_fetchingModels.Value" IsLoading="@_fetchingModels.Value" OnClick="@(e => _ = FetchRemoteModelsAsync(cfg, activeAi))">
+                                    <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                                    <text>拉取 /models</text>
+                                </Button>
+                            </div>
+                        </div>
+                    </div>
+
+                    @if (!string.IsNullOrWhiteSpace(_aiStatus.Value))
+                    {
+                        <text class="oc-caption">@_aiStatus.Value</text>
+                    }
+
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">自定义纪要提示词模板（可选）</text>
+                        <Textarea Value="@cfg.AiTemplate" ValueChanged="@(v => { cfg.AiTemplate = v; cfg.Save(); })" Placeholder="## 会议结论&#10;## 待办事项（负责人 + 截止时间）" Rows="3" />
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h1">云端 ASR 语音识别通道（可选）</text>
+                            <text class="oc-caption">支持 OpenAI / Groq、阿里云百炼 DashScope、火山引擎豆包 ASR v3、Deepgram Nova-3。</text>
+                        </div>
+                        <Badge Variant="@(cfg.CloudAsrConsentGranted ? BadgeVariant.Success : BadgeVariant.Warning)">
+                            @(cfg.CloudAsrConsentGranted ? "隐私授权：已开启" : "隐私授权：未开启")
+                        </Badge>
+                    </div>
+
+                    <Switch Label="我已知悉并授权：仅在显式选择「云端通道」时，才将音频流发送至所配置的云端 ASR 服务"
+                            Checked="@cfg.CloudAsrConsentGranted"
+                            CheckedChanged="@(v => { cfg.CloudAsrConsentGranted = v; cfg.Save(); State.Recorder.UpdateLiveStatusText(); _rev.Value++; })" />
+
+                    <div class="oc-row">
+                        <Select Size="ControlSize.Small" Options="@cloudSelectOpts" Value="@activeCloud.Id" ValueChanged="@(v => SelectCloudChannel(cfg, v))" Class="flex-1" />
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@_checkingAsr.Value" IsLoading="@_checkingAsr.Value" OnClick="@(e => _ = CheckCloudAsrHealthAsync(activeCloud))">
+                            <Icon Document="@ArcIcons.Activity" Size="13px" />
+                            <text>连通性检测</text>
+                        </Button>
+                    </div>
+
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">Endpoint URL</text>
+                            <Input Value="@activeCloud.EndpointUrl" ValueChanged="@(v => { activeCloud.EndpointUrl = v; cfg.Save(); })" Size="ControlSize.Small" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">Model ID</text>
+                            <Input Value="@activeCloud.ModelId" ValueChanged="@(v => { activeCloud.ModelId = v; cfg.Save(); })" Size="ControlSize.Small" />
+                        </div>
+                    </div>
+
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">API Key / Access Token（OS 安全凭据库）</text>
+                            <Input Value="@_asrKeyDraft.Value" InputType="password" ValueChanged="@(v => OnAsrKeyChanged(cfg, activeCloud, v))" Placeholder="输入通道密钥…" Size="ControlSize.Small" />
+                        </div>
+                        @if (activeCloud.Kind == AsrChannelKind.CloudVolcengineDoubao)
+                        {
+                            <div class="oc-col-tight">
+                                <text class="oc-caption">火山引擎 AppID / ResourceID</text>
+                                <div class="oc-row">
+                                    <Input Value="@activeCloud.AppId" ValueChanged="@(v => { activeCloud.AppId = v; cfg.Save(); })" Placeholder="AppID" Size="ControlSize.Small" Class="flex-1" />
+                                    <Input Value="@activeCloud.ResourceId" ValueChanged="@(v => { activeCloud.ResourceId = v; cfg.Save(); })" Placeholder="volc.bigasr.sauc.duration" Size="ControlSize.Small" Class="flex-1" />
+                                </div>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="oc-col-tight justify-end">
+                                <Switch Label="云端失败时自动回退至本地旗舰模型" Checked="@activeCloud.FallbackToLocalOnError" CheckedChanged="@(v => { activeCloud.FallbackToLocalOnError = v; cfg.Save(); _rev.Value++; })" />
+                            </div>
+                        }
+                    </div>
+
+                    @if (!string.IsNullOrWhiteSpace(_asrHealthStatus.Value))
+                    {
+                        <text class="oc-caption">@_asrHealthStatus.Value</text>
+                    }
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">热词、术语纠错表与自动校对</text>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">热词词表（逗号分隔，用于实时识别与 AI 校对）</text>
+                        <Input Value="@cfg.Hotwords" ValueChanged="@(v => { cfg.Hotwords = v; SaveAndApplyHw(); })" Placeholder="OpenCap,AwAUI,季度复盘" Size="ControlSize.Small" />
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">确定性术语纠错表（每行一条：错词 => 正词，实时与离线全通道生效）</text>
+                        <Textarea Value="@_glossaryDraft.Value" ValueChanged="@OnGlossaryChanged" Placeholder="阿瓦UI => AwAUI&#10;开普 => OpenCap" Rows="4" />
+                    </div>
+                    <Switch Label="停止录制后自动执行全文上下文 AI 校对" Checked="@cfg.AutoAiCorrectionAfterStop" CheckedChanged="@(v => { cfg.AutoAiCorrectionAfterStop = v; cfg.Save(); _rev.Value++; })" />
+                </div>
+            }
+            else if (tab == "record")
+            {
+                var revChoices = new List<SelectOption> { new("", "自动优选（FireRedASR2 / SenseVoice）") };
+                foreach (InstalledOfflineModel m in State.OfflineModels.Value)
+                    revChoices.Add(new SelectOption(m.Directory, m.DisplayName.Split('·')[0].Trim()));
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">录制分辨率、画质、编码器与画面保护</text>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">默认输出分辨率上限（4K/Retina 自动等比降采样）</text>
+                            <Select Size="ControlSize.Small" Options="@_resolutionOptions" Value="@cfg.ResolutionPreset" ValueChanged="@(v => { cfg.ResolutionPreset = v; SaveAndApplyHw(); })" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">默认帧率画质预设</text>
+                            <Select Size="ControlSize.Small" Options="@_qualityOptions" Value="@cfg.QualityPreset" ValueChanged="@(v => { cfg.QualityPreset = v; cfg.Fps = v == "compact" ? 10 : v == "quality" ? 30 : 15; cfg.Save(); _rev.Value++; })" />
+                        </div>
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">视频编码器策略</text>
+                        <Select Size="ControlSize.Small" Options="@_encoderOptions" Value="@cfg.VideoEncoderPreference" ValueChanged="@(v => { cfg.VideoEncoderPreference = v; cfg.Save(); _rev.Value++; })" />
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <Switch Label="录制时隐藏 OpenCap 窗口（防套娃入镜）" Checked="@cfg.ExcludeAppFromCapture" CheckedChanged="@(v => { cfg.ExcludeAppFromCapture = v; SaveAndApplyHw(); })" />
+                        <Switch Label="录屏包含鼠标指针" Checked="@cfg.IncludeCursor" CheckedChanged="@(v => { cfg.IncludeCursor = v; SaveAndApplyHw(); })" />
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">实时识别管线选项</text>
+                    <div class="oc-form-grid-2">
+                        <Switch Label="实时声纹说话人标签" Checked="@cfg.EnableLiveSpeakerTag" CheckedChanged="@(v => { cfg.EnableLiveSpeakerTag = v; SaveAndApplyHw(); })" />
+                        <Switch Label="实时自动标点恢复" Checked="@cfg.EnableLivePunctuation" CheckedChanged="@(v => { cfg.EnableLivePunctuation = v; SaveAndApplyHw(); })" />
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">本地旗舰 / 二遍精校指定模型</text>
+                        <Select Size="ControlSize.Small" Options="@revChoices" Value="@cfg.ReviewModelDir" ValueChanged="@(v => { cfg.ReviewModelDir = v; SaveAndApplyHw(); })" />
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    @{
+                        HotkeyDiagnostic recDiag = State.Tray.RecordHotkeyDiag;
+                        HotkeyDiagnostic pauseDiag = State.Tray.PauseHotkeyDiag;
+                    }
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h1">全局快捷键（支持实时检测与冲突校验）</text>
+                            <text class="oc-caption">@State.Tray.HotkeyStatus</text>
+                        </div>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => CheckAndApplyHotkeys(cfg))">
+                            <Icon Document="@ArcIcons.ShieldCheck" Size="13px" />
+                            <text>检测冲突并应用</text>
+                        </Button>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight gap-1.5">
+                            <div class="oc-row justify-between">
+                                <text class="oc-caption">开始 / 停止录制</text>
+                                <Badge Variant="@HotkeyBadgeVariant(recDiag.State)">@recDiag.Message</Badge>
+                            </div>
+                            <ShortcutRecorder Shortcut="@cfg.HotkeyRecord"
+                                              ShortcutChanged="@(s => { cfg.HotkeyRecord = s; cfg.Save(); ApplyHotkeys(cfg); })"
+                                              Bindings="@BuildOtherShortcutBindings(cfg, forRecord: true)"
+                                              ResetShortcut="Ctrl+Alt+F9"
+                                              IsModifierRequired="true"
+                                              IsReservedWarningEnabled="true"
+                                              Placeholder="点击按下组合键…"
+                                              RecordingPlaceholder="请按下组合键…"
+                                              RecordingHint="Esc 取消 · Backspace 清空"
+                                              UseAnywayText="仍要使用"
+                                              CancelText="取消" />
+                        </div>
+                        <div class="oc-col-tight gap-1.5">
+                            <div class="oc-row justify-between">
+                                <text class="oc-caption">暂停 / 继续录制</text>
+                                <Badge Variant="@HotkeyBadgeVariant(pauseDiag.State)">@pauseDiag.Message</Badge>
+                            </div>
+                            <ShortcutRecorder Shortcut="@cfg.HotkeyPause"
+                                              ShortcutChanged="@(s => { cfg.HotkeyPause = s; cfg.Save(); ApplyHotkeys(cfg); })"
+                                              Bindings="@BuildOtherShortcutBindings(cfg, forRecord: false)"
+                                              ResetShortcut="Ctrl+Alt+F10"
+                                              IsModifierRequired="true"
+                                              IsReservedWarningEnabled="true"
+                                              Placeholder="点击按下组合键…"
+                                              RecordingPlaceholder="请按下组合键…"
+                                              RecordingHint="Esc 取消 · Backspace 清空"
+                                              UseAnywayText="仍要使用"
+                                              CancelText="取消" />
+                        </div>
+                    </div>
+                </div>
+            }
+            else if (tab == "about")
+            {
+                AppUpdateService upd = State.Updater;
+                AppUpdateStatus updStatus = upd.Status.Value;
+                bool checking = updStatus == AppUpdateStatus.Checking;
+                bool downloading = updStatus == AppUpdateStatus.Downloading;
+                bool hasUpdate = updStatus is AppUpdateStatus.Available or AppUpdateStatus.Downloading or AppUpdateStatus.Downloaded;
+                string latestVer = upd.LatestVersion.Value;
+                string notes = upd.ReleaseNotes.Value;
+                UpdateAsset? matched = upd.MatchedAsset.Value;
+                ModelCatalogSnapshot cat = State.ModelCatalog.Value;
+                ImageSource? brandIcon = AppIconHelper.IdleImageSource;
+
+                StatusDotTone statusTone = updStatus switch
+                {
+                    AppUpdateStatus.UpToDate or AppUpdateStatus.Downloaded => StatusDotTone.Success,
+                    AppUpdateStatus.Available or AppUpdateStatus.Downloading => StatusDotTone.Info,
+                    AppUpdateStatus.Failed => StatusDotTone.Danger,
+                    _ => StatusDotTone.Neutral
+                };
+
+                <div class="oc-set-section">
+                    <div class="oc-rec-subcard gap-3">
+                        <div class="oc-row justify-between flex-wrap gap-3">
+                            <div class="oc-row gap-3 min-w-0">
+                                @if (brandIcon is not null)
+                                {
+                                    <Image Source="@brandIcon" Class="w-12 h-12 rounded-xl shrink-0" />
+                                }
+                                else
+                                {
+                                    <div class="oc-icon-box">
+                                        <Icon Document="@ArcIcons.Mic" Size="22px" />
+                                    </div>
+                                }
+                                <div class="oc-col-tight min-w-0">
+                                    <div class="oc-row-tight flex-wrap">
+                                        <text class="oc-h1">OpenCap</text>
+                                        <Badge Variant="BadgeVariant.Accent">@upd.CurrentVersionLabel</Badge>
+                                        <Badge Variant="BadgeVariant.Outline">@(cfg.UpdateChannel == "preview" ? "预览通道" : "稳定通道")</Badge>
+                                        <Badge Variant="BadgeVariant.Outline">@upd.PlatformTarget</Badge>
+                                    </div>
+                                    <text class="oc-caption">本地优先的跨平台会议录屏、实时双轨转写、声纹音色库与增量话题 AI 纪要工作台（C# / .NET 11 + AwAUI 0.3.25）。</text>
+                                </div>
+                            </div>
+
+                            <Button Variant="ButtonVariant.Primary"
+                                    Size="ControlSize.Small"
+                                    IsLoading="@checking"
+                                    Disabled="@(checking || downloading)"
+                                    OnClick="@(e => _ = upd.CheckAsync(manual: true))">
+                                <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                                <text>@(checking ? "检查中…" : "检查更新")</text>
+                            </Button>
+                        </div>
+
+                        <div class="oc-row justify-between flex-wrap gap-2 pt-2 border-t border-border-subtle">
+                            <div class="oc-row-tight min-w-0 flex-1">
+                                <StatusDot Tone="@statusTone" Pulse="@(checking || downloading)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                                <text class="oc-caption">@upd.StatusMessage.Value</text>
+                                @if (!string.IsNullOrWhiteSpace(upd.LastCheckedText.Value))
+                                {
+                                    <text class="oc-caption oc-mono">(@($"上次检查 {upd.LastCheckedText.Value}"))</text>
+                                }
+                            </div>
+
+                            <div class="oc-row-wrap">
+                                @if (updStatus == AppUpdateStatus.Available)
+                                {
+                                    @if (matched is not null)
+                                    {
+                                        <Button Variant="ButtonVariant.Primary"
+                                                Size="ControlSize.Small"
+                                                OnClick="@(e => _ = upd.DownloadMatchedAssetAsync())">
+                                            <Icon Document="@ArcIcons.Download" Size="13px" />
+                                            <text>@($"下载 v{latestVer} 并校验")</text>
+                                        </Button>
+                                    }
+                                    <Button Variant="ButtonVariant.Secondary"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(e => _ = AppHost.OpenPathAsync(upd.ReleasePageUrl.Value))">
+                                        <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                                        <text>打开发布页</text>
+                                    </Button>
+                                    <Button Variant="ButtonVariant.Ghost"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(_ => upd.SkipLatestVersion())">
+                                        <text>跳过此版本</text>
+                                    </Button>
+                                }
+                                else if (updStatus == AppUpdateStatus.Downloading)
+                                {
+                                    <Button Variant="ButtonVariant.Danger"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(_ => upd.CancelDownload())">
+                                        <Icon Document="@ArcIcons.X" Size="13px" />
+                                        <text>取消下载</text>
+                                    </Button>
+                                }
+                                else if (updStatus == AppUpdateStatus.Downloaded && !string.IsNullOrWhiteSpace(upd.DownloadedPath.Value))
+                                {
+                                    <Button Variant="ButtonVariant.Primary"
+                                            Size="ControlSize.Small"
+                                            OnClick="@(e => _ = AppHost.OpenPathAsync(upd.DownloadedPath.Value, revealInFileManager: true))">
+                                        <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                        <text>打开安装包</text>
+                                    </Button>
+                                }
+                            </div>
+                        </div>
+
+                        @if (downloading)
+                        {
+                            <Progress Value="@upd.DownloadProgress.Value" Max="100" />
+                        }
+
+                        @if (hasUpdate && !string.IsNullOrWhiteSpace(notes))
+                        {
+                            <div class="oc-rec-subcard max-h-60 overflow-y-auto">
+                                <text class="oc-h2">@($"v{latestVer} 更新说明{(string.IsNullOrWhiteSpace(upd.PublishedDateText.Value) ? "" : $" · {upd.PublishedDateText.Value}")}")</text>
+                                <Markdown Text="@notes" />
+                            </div>
+                        }
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">版本更新偏好（基于 GitHub Releases update.json）</text>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <Switch Label="启动时自动检查新版本"
+                                    Checked="@cfg.AutoCheckUpdates"
+                                    CheckedChanged="@(v => { cfg.AutoCheckUpdates = v; cfg.Save(); _rev.Value++; })" />
+                            <text class="oc-caption">通过 Releases latest/download/update.json 检查，免 API 限流，下载自动核验 SHA-256。</text>
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">更新通道</text>
+                            <SegmentedControl Size="ControlSize.Small"
+                                              Options="@_updateChannelOptions"
+                                              Value="@cfg.UpdateChannel"
+                                              ValueChanged="@(v => { cfg.UpdateChannel = v; cfg.Save(); _rev.Value++; })" />
+                        </div>
+                    </div>
+                    <text class="oc-caption oc-mono oc-truncate">@($"清单地址：{UpdateCheckEndpoints.LatestUpdateManifestUrl}")</text>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">核心能力概览</text>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-rec-subcard">
+                            <div class="oc-row-tight">
+                                <Icon Document="@ArcIcons.Monitor" Size="14px" />
+                                <text class="oc-h2">双屏录屏与无中断热切</text>
+                            </div>
+                            <text class="oc-caption">macOS ScreenCaptureKit / Windows WGC 共享时钟双轨录制，支持 1080p 硬件降采样与录中切屏/切音源。</text>
+                        </div>
+                        <div class="oc-rec-subcard">
+                            <div class="oc-row-tight">
+                                <Icon Document="@ArcIcons.Mic" Size="14px" />
+                                <text class="oc-h2">免录屏实时字幕与二遍精校</text>
+                            </div>
+                            <text class="oc-caption">Zipformer 流式出稿 + 常驻 FireRedASR2 CTC 二遍修订对比，400ms 前瞻滚存防吞字，一键整篇 AI 校对。</text>
+                        </div>
+                        <div class="oc-rec-subcard">
+                            <div class="oc-row-tight">
+                                <Icon Document="@ArcIcons.Users" Size="14px" />
+                                <text class="oc-h2">声纹音色库与多人分人</text>
+                            </div>
+                            <text class="oc-caption">支持从历史会议选人批量入库、麦克风 5 秒录入与会前勾选参会人，一次记住永久自动识别。</text>
+                        </div>
+                        <div class="oc-rec-subcard">
+                            <div class="oc-row-tight">
+                                <Icon Document="@ArcIcons.Sparkles" Size="14px" />
+                                <text class="oc-h2">增量话题纪要与文字快剪</text>
+                            </div>
+                            <text class="oc-caption">游标增量话题归档不重塞全文；内置跨平台播放器、波形快剪、多段拼接与双语字幕导出。</text>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">项目链接与本地目录</text>
+                    <div class="oc-row-wrap">
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(UpdateCheckEndpoints.RepositoryUrl))">
+                            <Icon Document="@ArcIcons.Code" Size="13px" />
+                            <text>GitHub 仓库 (C# 主分支)</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(UpdateCheckEndpoints.ReleasesPageUrl))">
+                            <Icon Document="@ArcIcons.Download" Size="13px" />
+                            <text>Releases 版本发布</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(UpdateCheckEndpoints.RustBranchUrl))">
+                            <Icon Document="@ArcIcons.Layers" Size="13px" />
+                            <text>Rust 历史分支 (rust)</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(UpdateCheckEndpoints.IssuesUrl))">
+                            <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                            <text>反馈问题 (Issues)</text>
+                        </Button>
+                    </div>
+
+                    <div class="oc-col pt-1">
+                        <div class="oc-model-row">
+                            <text class="oc-h2 w-28">会议库目录</text>
+                            <text class="oc-caption oc-grow oc-mono oc-truncate">@cfg.LibraryDir</text>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(cfg.LibraryDir, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>打开</text>
+                            </Button>
+                        </div>
+                        <div class="oc-model-row">
+                            <text class="oc-h2 w-28">模型仓库目录</text>
+                            <text class="oc-caption oc-grow oc-mono oc-truncate">@cfg.ModelDir</text>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(cfg.ModelDir, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>打开</text>
+                            </Button>
+                        </div>
+                        <div class="oc-model-row">
+                            <text class="oc-h2 w-28">配置与音色库</text>
+                            <text class="oc-caption oc-grow oc-mono oc-truncate">@AppSettings.SettingsDirectory</text>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(AppSettings.SettingsDirectory, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>打开</text>
+                            </Button>
+                        </div>
+                        <div class="oc-model-row">
+                            <text class="oc-h2 w-28">运行环境</text>
+                            <text class="oc-caption oc-grow">@($"{System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription} · {State.Capture.PlatformName} · 已装模型 {cat.TotalInstalled} 个 · 音色库 {State.VoiceprintProfiles.Value.Count} 人")</text>
+                        </div>
+                    </div>
+                </div>
+            }
+            else
+            {
+                ModelCatalogSnapshot cat = State.ModelCatalog.Value;
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">会议库存储目录</text>
+                    <div class="oc-row">
+                        <Input Value="@cfg.LibraryDir" ValueChanged="@(v => { cfg.LibraryDir = v; cfg.Save(); })" Size="ControlSize.Small" Class="flex-1" />
+                        <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickLibraryDirAsync())">
+                            <text>选择目录</text>
+                        </Button>
+                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(cfg.LibraryDir, revealInFileManager: true))">
+                            <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                            <text>打开</text>
+                        </Button>
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">外观、密度与动效（AwA.Arc OKLCH）</text>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">色彩外观</text>
+                            <SegmentedControl Size="ControlSize.Small" Options="@_themeOptions" Value="@cfg.Theme" ValueChanged="@(v => { cfg.Theme = v; ApplyAppearance(cfg); })" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">界面密度</text>
+                            <SegmentedControl Size="ControlSize.Small" Options="@_densityOptions" Value="@cfg.UiDensity" ValueChanged="@(v => { cfg.UiDensity = v; ApplyAppearance(cfg); })" />
+                        </div>
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">弹簧动效等级（遵守系统减弱动效偏好）</text>
+                        <SegmentedControl Size="ControlSize.Small" Options="@_motionOptions" Value="@cfg.MotionLevel" ValueChanged="@(v => { cfg.MotionLevel = v; ApplyAppearance(cfg); })" />
+                    </div>
+                </div>
+
+                <div class="oc-set-section">
+                    <text class="oc-h1">运行时诊断</text>
+                    <div class="oc-col">
+                        <div class="oc-model-row">
+                            <StatusDot Tone="@(State.Capture.IsSupported ? StatusDotTone.Success : StatusDotTone.Warning)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">桌面采集引擎</text>
+                            <text class="oc-caption oc-grow">@State.Capture.PlatformName</text>
+                        </div>
+                        <div class="oc-model-row">
+                            <StatusDot Tone="@(!string.IsNullOrEmpty(_diagFfmpeg.Value) ? StatusDotTone.Success : StatusDotTone.Danger)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">FFmpeg CLI</text>
+                            <text class="oc-caption oc-grow oc-mono oc-truncate">@(string.IsNullOrEmpty(_diagFfmpeg.Value) ? "未在 PATH 或随包目录找到 ffmpeg" : _diagFfmpeg.Value)</text>
+                        </div>
+                        <div class="oc-model-row">
+                            <StatusDot Tone="@(_diagAnlmdn.Value ? StatusDotTone.Success : StatusDotTone.Warning)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">进程内 libavfilter</text>
+                            <text class="oc-caption oc-grow">@(_diagAnlmdn.Value ? "FFmpeg 9 anlmdn + loudnorm 进程内滤镜就绪" : "进程内 libavfilter 不可用")</text>
+                        </div>
+                        <div class="oc-model-row">
+                            <StatusDot Tone="StatusDotTone.Info" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">回声消除后端</text>
+                            <text class="oc-caption oc-grow">@State.Recorder.ActiveAecBackend.Value</text>
+                        </div>
+                        <div class="oc-model-row">
+                            <StatusDot Tone="@(State.Secrets.IsOsCredentialSupported ? StatusDotTone.Success : StatusDotTone.Warning)" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">安全凭据存储</text>
+                            <text class="oc-caption oc-grow">@State.Secrets.BackendName</text>
+                        </div>
+                        <div class="oc-model-row">
+                            <StatusDot Tone="StatusDotTone.Success" Size="StatusDotSize.Sm" ShowLabel="false" />
+                            <text class="oc-h2 w-36">已装模型统计</text>
+                            <text class="oc-caption oc-grow">@($"离线 {cat.OfflineCount} · 流式 {cat.OnlineCount} · 声纹 {cat.SpeakerCount} · 标点 {cat.PunctuationCount} · 降噪 {cat.DenoiserCount} · VAD {cat.VadCount}")</text>
+                        </div>
+                    </div>
+                </div>
+            }
+        </div>
+    </div>
+</div>
+
+@code {
+    public AppState State { get; set; } = null!;
+
+    private sealed record OfflineCatalogItem(string Key, string Name, string Desc, OfflineModelKind Kind);
+    private sealed record OnlineCatalogItem(string Key, string Name, string Desc, OnlineModelKind Kind);
+    private sealed record AuxCatalogItem(string Key, string Name, string Desc, AuxiliaryModelKind Kind);
+    private sealed record SpeakerCatalogItem(string Key, string Name, string Desc, SpeakerModelKind Kind);
+    private sealed class MeetingSpeakerCandidate
+    {
+        public string RawSpeaker { get; set; } = "";
+        public string NameDraft { get; set; } = "";
+        public int SegmentCount { get; set; }
+        public double TotalSec { get; set; }
+        public string SampleQuote { get; set; } = "";
+        public List<(long StartMs, long EndMs)> Ranges { get; set; } = [];
+        public bool Selected { get; set; }
+    }
+
+    private static readonly IReadOnlyList<SegmentedOption> _vpModeOptions =
+    [
+        new("meeting", "从会议选人入库", ArcIcons.Users),
+        new("mic", "麦克风 5 秒录入", ArcIcons.Mic),
+        new("file", "从音视频导入", ArcIcons.FolderOpen)
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _updateChannelOptions =
+    [
+        new("stable", "稳定版"),
+        new("preview", "预览版")
+    ];
+
+    private readonly State<string> _vpMode = new("meeting");
+    private readonly State<string> _vpMeetingFolder = new("");
+    private readonly State<List<MeetingSpeakerCandidate>> _vpCandidates = new([]);
+    private MeetingDetail? _vpLoadedMeeting;
+
+    private readonly State<string> _tab = new("models");
+    private readonly State<int> _rev = new(0);
+    private readonly State<bool> _installing = new(false);
+    private readonly State<string> _activeLabel = new("");
+    private readonly State<string> _installStatus = new("");
+    private readonly State<double> _downloadPct = new(0);
+    private readonly State<string> _downloadDetail = new("");
+    private readonly State<string> _aiStatus = new("");
+    private readonly State<bool> _fetchingModels = new(false);
+    private readonly State<bool> _checkingAsr = new(false);
+    private readonly State<string> _asrHealthStatus = new("");
+    private readonly State<string> _aiKeyDraft = new("");
+    private readonly State<string> _asrKeyDraft = new("");
+    private readonly State<string> _selectedCloudId = new("");
+    private readonly State<string> _glossaryDraft = new("");
+    private readonly State<string> _diagFfmpeg = new("");
+    private readonly State<bool> _diagAnlmdn = new(false);
+    private readonly State<string> _vpNameDraft = new("");
+    private readonly State<bool> _enrollingVoice = new(false);
+    private readonly State<double> _vpEnrollPct = new(0);
+    private readonly State<string> _vpStatus = new("");
+
+    private List<AudioDevice> _sysDevices = [];
+    private List<AudioDevice> _micDevices = [];
+    private CancellationTokenSource? _cts;
+
+    private static readonly OfflineCatalogItem[] _offlineCatalog =
+    [
+        new("off:fr2ctc", "★ 最推荐 · FireRedASR2 CTC (~520 MB)", "2026 新一代中英高精高速旗舰（日常会议闭眼首选）", OfflineModelKind.FireRedAsr2Ctc),
+        new("off:fr2aed", "高精可选 · FireRedASR2 AED (~839 MB)", "中英会议极限准确率旗舰（速度略慢于 CTC）", OfflineModelKind.FireRedAsr2),
+        new("off:qwen3", "高精可选 · Qwen3-ASR 0.6B (~879 MB)", "通义多语大模型，自带原生标点与热词支持", OfflineModelKind.Qwen3Asr),
+        new("off:sv", "轻量推荐 · SenseVoice INT8 (~239 MB)", "中英日韩粤全能、速度极快、自带标点（低配首选）", OfflineModelKind.SenseVoice),
+        new("off:pf", "经典稳健 · Paraformer 中文标准 INT8 (~227 MB)", "经典中文离线模型，闷音稳定不乱幻觉", OfflineModelKind.ParaformerLarge),
+        new("off:wt", "英文强项 · Whisper Large-v3 Turbo (~564 MB)", "全英文/跨国技术会议推荐，纯中文不如 FireRedASR2", OfflineModelKind.WhisperTurbo),
+        new("off:nano", "方言可选 · FunASR-Nano (~842 MB)", "方言与热词强化大模型，原生标点", OfflineModelKind.FunAsrNano),
+        new("off:svfp32", "不推荐日常 · SenseVoice FP32 (~938 MB)", "全精度体积接近 1 GB，实际收益不如直接用 FireRedASR2", OfflineModelKind.SenseVoiceFp32)
+    ];
+
+    private static readonly OnlineCatalogItem[] _onlineCatalog =
+    [
+        new("on:light", "低配草稿 · Zipformer 中文轻量 14M (~31 MB)", "⚠️ 闷音准确率偏低，仅作边说边出草稿，不推荐单独使用", OnlineModelKind.Light),
+        new("on:std", "实时草稿 · Zipformer 中文标准 (~76 MB)", "搭配「流式 + 二遍精校」使用，不推荐单独定稿", OnlineModelKind.Standard),
+        new("on:enh", "实时草稿 · Zipformer 中文增强 (~168 MB)", "高精度流式草稿模型，推荐配合离线旗舰二遍精校", OnlineModelKind.Enhanced)
+    ];
+
+    private static readonly AuxCatalogItem[] _auxCatalog =
+    [
+        new("aux:tenvad", "★ 必装 · TEN-VAD 会议语音检测 (0.3 MB)", "仅 0.3 MB！16ms 抗噪断句，大幅减少句首吞字", AuxiliaryModelKind.TenVad),
+        new("aux:dpdfnet", "★ 强推 · DPDFNet 深度神经降噪 (9.8 MB)", "仅 9.8 MB 的降噪神器！深度消除键盘、空调与咖啡馆杂音", AuxiliaryModelKind.DpdfnetDenoiser),
+        new("aux:gtcrn", "★ 推荐 · GTCRN 轻量实时降噪 (0.5 MB)", "仅 0.5 MB！老电脑也能实时运行的低占用神经降噪", AuxiliaryModelKind.GtcrnDenoiser)
+    ];
+
+    private static readonly SpeakerCatalogItem[] _speakerCatalog =
+    [
+        new("spk:cam", "★ 最推荐 · 3D-Speaker CAM++ 中文声纹 (~28 MB)", "高精度多人说话人区分，中文会议默认首选", SpeakerModelKind.CamPlusZh),
+        new("spk:camen", "中英可选 · 3D-Speaker CAM++ 中英增强 (~28 MB)", "频繁中英夹杂的会议推荐选用", SpeakerModelKind.CamPlusZhEn),
+        new("spk:eres", "旧版兼容 · ERes2Net 基础声纹 (~40 MB)", "已有旧版可继续用；新装直接选上方 CAM++ 更轻更准", SpeakerModelKind.ERes2NetBase)
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _denoiseOptions =
+    [
+        new("Auto", "★ 最推荐 · 自动智能降噪（AutoDSP：防闷 EQ + 按需降噪）"),
+        new("NeuralDpdfnet", "★ 嘈杂环境强推 · DPDFNet 深度神经降噪 (9.8MB)"),
+        new("Anlmdn", "FFmpeg anlmdn 无损保真（发闷/轻底噪最稳）"),
+        new("NeuralGtcrn", "GTCRN 轻量神经降噪 (0.5MB · 极低占用)"),
+        new("Off", "关闭降噪（仅专业录音室 · 不推荐）")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _gainOptions =
+    [
+        new("1.0", "100%（默认）"),
+        new("1.5", "150%（适度放大）"),
+        new("2.0", "200%（会议室放大）"),
+        new("2.5", "250%（强放大）"),
+        new("3.0", "300%（最大）")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _aiProtocolOptions =
+    [
+        new("Anthropic", "Anthropic (/messages)"),
+        new("OpenAI", "OpenAI Responses (/responses)")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _resolutionOptions =
+    [
+        new("1080p", "★ 1080p 全高清（推荐 · 4K 屏自动降采样）"),
+        new("720p", "720p 超省空间（超长会议 / 微信飞书直传）"),
+        new("1440p", "2K 超清 (1440p · 代码/表格细节更锐利)"),
+        new("native", "原始分辨率（4K / Retina 原生尺寸 · 体积较大）")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _qualityOptions =
+    [
+        new("compact", "节省空间 (10fps)"),
+        new("balanced", "均衡推荐 (15fps)"),
+        new("quality", "高画质 (30fps)")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _encoderOptions =
+    [
+        new("automatic", "自动（优先硬件编码）"),
+        new("hardware", "仅硬件编码"),
+        new("software", "仅软件编码")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _vadOptions =
+    [
+        new("MeetingRobust", "会议抗噪"),
+        new("StudioClean", "演播室纯净")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _micModeOptions =
+    [
+        new("SingleUserMe", "单人（锁定本人）"),
+        new("MultiPersonRoom", "多人会议室")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _themeOptions =
+    [
+        new("light", "浅色", ArcIcons.Sun),
+        new("dark", "深色", ArcIcons.Moon),
+        new("system", "跟随系统", ArcIcons.SunMoon)
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _densityOptions =
+    [
+        new("comfortable", "舒适"),
+        new("compact", "紧凑")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _motionOptions =
+    [
+        new("full", "完整动效"),
+        new("reduced", "减弱"),
+        new("off", "关闭")
+    ];
+
+    protected override void OnMount()
+    {
+        if (!string.IsNullOrWhiteSpace(State.PendingSettingsTab))
+        {
+            _tab.Value = State.PendingSettingsTab;
+            State.PendingSettingsTab = "";
+        }
+        AiProfile ai = State.Settings.EnsureActiveAiProfile();
+        _aiKeyDraft.Value = State.Secrets.GetAiKey(ai);
+
+        AsrChannelProfile cloud = ResolveSelectedCloudChannel(State.Settings);
+        _selectedCloudId.Value = cloud.Id;
+        _asrKeyDraft.Value = State.Secrets.GetAsrKey(cloud);
+        _glossaryDraft.Value = State.Settings.FormatGlossaryText();
+
+        _ = LoadDevicesAsync();
+        _ = Task.Run(() =>
+        {
+            string ff = FfmpegCli.FindFfmpeg() ?? "";
+            bool anlmdn = FfmpegAudioFilterGraph.IsFilterAvailable("anlmdn");
+            UiDispatcher.Post(() =>
+            {
+                _diagFfmpeg.Value = ff;
+                _diagAnlmdn.Value = anlmdn;
+            });
+        });
+    }
+
+    protected override void OnUnmount() => _cts?.Cancel();
+
+    private static string SetNavClass(bool active)
+        => active ? "oc-set-nav-item oc-set-nav-item-active" : "oc-set-nav-item";
+
+    private static bool IsOfflineInstalled(IReadOnlyList<InstalledOfflineModel> installed, OfflineModelKind kind)
+        => installed.Any(m => m.Kind == kind);
+
+    private static IReadOnlyList<SelectOption> BuildDeviceOptions(List<AudioDevice> devices)
+    {
+        var opts = new List<SelectOption> { new("", "跟随系统默认") };
+        foreach (AudioDevice d in devices) opts.Add(new SelectOption(d.Id, d.Name));
+        return opts;
+    }
+
+    private async Task LoadDevicesAsync()
+    {
+        try { _sysDevices = (await State.Recorder.GetSystemDevicesAsync()).ToList(); } catch { }
+        try { _micDevices = (await State.Recorder.GetMicrophoneDevicesAsync()).ToList(); } catch { }
+        UiDispatcher.Post(() => _rev.Value++);
+    }
+
+    private void SaveAndApplyHw()
+    {
+        State.Settings.Save();
+        State.Recorder.ApplyHardwarePreferences();
+        _rev.Value++;
+    }
+
+    private static string ClosestGain(float value)
+    {
+        float clamped = Math.Clamp(value, 1.0f, 3.0f);
+        float[] vals = [1.0f, 1.5f, 2.0f, 2.5f, 3.0f];
+        float best = vals.OrderBy(v => Math.Abs(v - clamped)).First();
+        return best.ToString("0.0", CultureInfo.InvariantCulture);
+    }
+
+    private void OnGainChanged(string val)
+    {
+        if (float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float g))
+        {
+            State.Settings.SystemAudioGain = Math.Clamp(g, 1.0f, 3.0f);
+            SaveAndApplyHw();
+        }
+    }
+
+    private void OnModelDirChanged(string dir)
+    {
+        State.Settings.ModelDir = dir;
+        Environment.SetEnvironmentVariable("OPENCAP_MODEL_DIR", dir);
+        State.Settings.Save();
+    }
+
+    private async Task PickModelDirAsync()
+    {
+        string? p = await AppHost.PickFolderAsync("选择模型目录");
+        if (string.IsNullOrWhiteSpace(p)) return;
+        OnModelDirChanged(p);
+        await State.RefreshModelCatalogAsync();
+        _rev.Value++;
+    }
+
+    private async Task PickLibraryDirAsync()
+    {
+        string? p = await AppHost.PickFolderAsync("选择会议保存目录");
+        if (string.IsNullOrWhiteSpace(p)) return;
+        State.Settings.LibraryDir = p;
+        State.Settings.Save();
+        State.RefreshLibrary();
+        _rev.Value++;
+    }
+
+    private async Task PickPluginPathAsync()
+    {
+        string? p = await AppHost.PickOpenFileAsync("选择本地音频增强动态库");
+        if (string.IsNullOrWhiteSpace(p)) return;
+        State.Settings.Dsp.LocalPluginLibraryPath = p;
+        State.Settings.Save();
+        _rev.Value++;
+    }
+
+    private static IReadOnlyList<ShortcutBinding> BuildOtherShortcutBindings(AppSettings cfg, bool forRecord)
+    {
+        string other = forRecord ? cfg.HotkeyPause : cfg.HotkeyRecord;
+        if (string.IsNullOrWhiteSpace(other)) return [];
+        string label = forRecord ? "暂停 / 继续录制" : "开始 / 停止录制";
+        ShortcutPlatform plat = OperatingSystem.IsMacOS() ? ShortcutPlatform.Mac : ShortcutPlatform.Other;
+        return [new ShortcutBinding(other, label, plat)];
+    }
+
+    private static BadgeVariant HotkeyBadgeVariant(HotkeyState state) => state switch
+    {
+        HotkeyState.Active => BadgeVariant.Success,
+        HotkeyState.ConflictInternal or HotkeyState.ConflictSystem or HotkeyState.InvalidFormat => BadgeVariant.Danger,
+        _ => BadgeVariant.Outline
+    };
+
+    private void ApplyHotkeys(AppSettings cfg)
+    {
+        State.Tray.UpdateHotkeys(cfg.HotkeyRecord, cfg.HotkeyPause);
+        if (State.Tray.RecordHotkeyDiag.HasConflictOrError || State.Tray.PauseHotkeyDiag.HasConflictOrError)
+        {
+            string msg = State.Tray.RecordHotkeyDiag.HasConflictOrError
+                ? $"启停热键：{State.Tray.RecordHotkeyDiag.Message}"
+                : $"暂停热键：{State.Tray.PauseHotkeyDiag.Message}";
+            AppHost.Toast("检测到快捷键冲突", msg, ToastTone.Warning);
+        }
+        _rev.Value++;
+    }
+
+    private void CheckAndApplyHotkeys(AppSettings cfg)
+    {
+        State.Tray.UpdateHotkeys(cfg.HotkeyRecord, cfg.HotkeyPause);
+        bool hasConflict = State.Tray.RecordHotkeyDiag.HasConflictOrError || State.Tray.PauseHotkeyDiag.HasConflictOrError;
+        AppHost.Toast(
+            hasConflict ? "发现快捷键冲突或不可用" : "快捷键冲突检测通过",
+            State.Tray.HotkeyStatus,
+            hasConflict ? ToastTone.Warning : ToastTone.Success);
+        _rev.Value++;
+    }
+
+    private void ApplyAppearance(AppSettings cfg)
+    {
+        cfg.Save();
+        AppThemeController.Apply(cfg.Theme, cfg.UiDensity, cfg.MotionLevel);
+        _rev.Value++;
+    }
+
+    // ---- AI & Cloud ASR Management ----
+
+    private void SelectAiProfile(AppSettings cfg, AiProfile profile)
+    {
+        cfg.SyncLegacyAiFields(profile);
+        cfg.Save();
+        _aiKeyDraft.Value = State.Secrets.GetAiKey(profile);
+        _aiStatus.Value = $"已切换至「{profile.Name}」";
+        _rev.Value++;
+    }
+
+    private void AddAiProfile(AppSettings cfg)
+    {
+        var added = new AiProfile
+        {
+            Name = $"AI 配置 {cfg.AiProfiles.Count + 1}",
+            Protocol = "OpenAI",
+            BaseUrl = "",
+            Model = ""
+        };
+        cfg.AiProfiles.Add(added);
+        SelectAiProfile(cfg, added);
+    }
+
+    private void DeleteAiProfile(AppSettings cfg, AiProfile active)
+    {
+        cfg.AiProfiles.Remove(active);
+        AiProfile next = cfg.EnsureActiveAiProfile();
+        cfg.Save();
+        _aiKeyDraft.Value = State.Secrets.GetAiKey(next);
+        _aiStatus.Value = "已删除配置。";
+        _rev.Value++;
+    }
+
+    private void OnAiKeyChanged(AppSettings cfg, AiProfile active, string secret)
+    {
+        _aiKeyDraft.Value = secret;
+        _ = State.Secrets.SaveAiKeyAsync(cfg, active, secret);
+    }
+
+    private AsrChannelProfile ResolveSelectedCloudChannel(AppSettings cfg)
+    {
+        cfg.EnsureActiveAsrChannel();
+        var clouds = cfg.AsrChannels
+            .Where(c => c.Kind is not (AsrChannelKind.LocalFlagshipOffline or AsrChannelKind.LocalStreamingWithReview))
+            .ToList();
+        return clouds.FirstOrDefault(c => c.Id == _selectedCloudId.Value)
+            ?? clouds.FirstOrDefault(c => c.Id == cfg.ActiveAsrChannelId)
+            ?? clouds.FirstOrDefault()
+            ?? cfg.EnsureActiveAsrChannel();
+    }
+
+    private void SelectCloudChannel(AppSettings cfg, string channelId)
+    {
+        _selectedCloudId.Value = channelId;
+        AsrChannelProfile? ch = cfg.AsrChannels.FirstOrDefault(c => c.Id == channelId);
+        if (ch is not null)
+        {
+            cfg.ActiveAsrChannelId = ch.Id;
+            cfg.Save();
+            _asrKeyDraft.Value = State.Secrets.GetAsrKey(ch);
+            _asrHealthStatus.Value = "";
+            State.Recorder.UpdateLiveStatusText();
+        }
+        _rev.Value++;
+    }
+
+    private void OnAsrKeyChanged(AppSettings cfg, AsrChannelProfile channel, string secret)
+    {
+        _asrKeyDraft.Value = secret;
+        _ = State.Secrets.SaveAsrKeyAsync(cfg, channel, secret);
+    }
+
+    private void OnGlossaryChanged(string text)
+    {
+        _glossaryDraft.Value = text;
+        State.Settings.ParseGlossaryText(text);
+        SaveAndApplyHw();
+    }
+
+    private async Task FetchRemoteModelsAsync(AppSettings cfg, AiProfile active)
+    {
+        if (_fetchingModels.Value) return;
+        string apiKey = await State.Secrets.GetAiKeyAsync(active);
+        if (string.IsNullOrWhiteSpace(active.BaseUrl))
+        {
+            _aiStatus.Value = "请先填写基础 URL。";
+            return;
+        }
+        _fetchingModels.Value = true;
+        _aiStatus.Value = "正在拉取远端 /models 列表…";
+        try
+        {
+            var client = new AiStreamClient();
+            AiProtocol proto = active.Protocol.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+                ? AiProtocol.Responses : AiProtocol.Anthropic;
+            var conn = new AiConnection(proto, active.BaseUrl, active.Model);
+            AiModelList list = await client.ListModelsAsync(conn, apiKey);
+            active.CachedModels = list.Models.ToList();
+            if (string.IsNullOrWhiteSpace(active.Model) && active.CachedModels.Count > 0)
+                active.Model = active.CachedModels[0];
+            cfg.SyncLegacyAiFields(active);
+            cfg.Save();
+            _aiStatus.Value = $"连接成功！已拉取 {active.CachedModels.Count} 个可用模型。";
+            AppHost.Toast("AI 连接测试通过", $"已获取 {active.CachedModels.Count} 个模型", ToastTone.Success);
+            _rev.Value++;
+        }
+        catch (Exception ex) { _aiStatus.Value = "连接失败：" + ex.Message; }
+        finally { _fetchingModels.Value = false; }
+    }
+
+    private async Task CheckCloudAsrHealthAsync(AsrChannelProfile channel)
+    {
+        if (_checkingAsr.Value) return;
+        _checkingAsr.Value = true;
+        _asrHealthStatus.Value = "正在检测云端通道连通性…";
+        try
+        {
+            IAsrChannelProvider provider = State.AsrChannels.Get(channel.Kind);
+            string apiKey = await State.Secrets.GetAsrKeyAsync(channel);
+            AsrTranscriptionRequest req = State.Recorder.BuildAsrRequest(channel, apiKey, "health");
+            AsrChannelHealth health = await provider.CheckHealthAsync(req);
+            _asrHealthStatus.Value = health.IsHealthy
+                ? $"✓ {health.StatusMessage} ({health.LatencyMs} ms)"
+                : $"✗ {health.StatusMessage} {health.ErrorDetail}";
+            AppHost.Toast(health.IsHealthy ? "云端 ASR 连通正常" : "云端 ASR 检测未通过", health.StatusMessage,
+                health.IsHealthy ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex) { _asrHealthStatus.Value = "检测失败：" + ex.Message; }
+        finally { _checkingAsr.Value = false; }
+    }
+
+    // ---- Model Downloads ----
+
+    private void InstallOnline(string key, string label, OnlineModelKind kind)
+        => _ = RunInstall(label, (p, ct) => InstalledOnlineModelCatalog.InstallAsync(kind, State.Settings.ModelDir, p, ct));
+
+    private void InstallOffline(string key, string label, OfflineModelKind kind)
+        => _ = RunInstall(label, (p, ct) => InstalledOfflineModelCatalog.InstallAsync(kind, State.Settings.ModelDir, p, ct));
+
+    private void InstallAux(string key, string label, AuxiliaryModelKind kind)
+        => _ = RunInstall(label, (p, ct) => AuxiliaryModelCatalog.InstallAsync(kind, State.Settings.ModelDir, p, ct));
+
+    private void InstallSpeaker(string key, string label, SpeakerModelKind kind)
+        => _ = RunInstall(label, (p, ct) => OfflineSpeakerAnalyzer.InstallAsync(kind, State.Settings.ModelDir, p, ct));
+
+    private async Task EnrollVoiceFromMicAsync(InstalledSpeakerModels? spkModel)
+    {
+        string name = _vpNameDraft.Value.Trim();
+        if (_enrollingVoice.Value || spkModel is null || string.IsNullOrEmpty(name)) return;
+        _enrollingVoice.Value = true;
+        _vpEnrollPct.Value = 0;
+        _vpStatus.Value = $"请用正常语速连续说话 5 秒，正在为「{name}」采集声纹…";
+        try
+        {
+            VoiceprintProfile saved = await State.Recorder.EnrollVoiceprintFromMicAsync(
+                name, spkModel, durationSeconds: 5,
+                onProgress: pct => UiDispatcher.Post(() => _vpEnrollPct.Value = pct));
+            State.RefreshVoiceprints();
+            _vpNameDraft.Value = "";
+            _vpStatus.Value = $"已记住「{saved.Name}」的声纹（共融合 {saved.SampleCount} 次样本），后续录制与转写自动识别！";
+            AppHost.Toast("声纹录入成功", $"音色库已保存「{saved.Name}」", ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            _vpStatus.Value = "声纹录入失败：" + ex.Message;
+            AppHost.Toast("声纹录入失败", ex.Message, ToastTone.Danger);
+        }
+        finally
+        {
+            _enrollingVoice.Value = false;
+        }
+    }
+
+    private async Task EnrollVoiceFromFileAsync(InstalledSpeakerModels? spkModel)
+    {
+        string name = _vpNameDraft.Value.Trim();
+        if (_enrollingVoice.Value || spkModel is null || string.IsNullOrEmpty(name)) return;
+        string? path = await AppHost.PickOpenFileAsync($"选择包含「{name}」纯净人声的音视频文件");
+        if (string.IsNullOrWhiteSpace(path)) return;
+        _enrollingVoice.Value = true;
+        _vpEnrollPct.Value = 30;
+        _vpStatus.Value = $"正在从「{Path.GetFileName(path)}」提取「{name}」的声纹特征…";
+        try
+        {
+            float[] emb = await VoiceprintService.ExtractFromMediaAsync(path, spkModel);
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(name, emb, spkModel.EmbeddingFileName, $"导入自 {Path.GetFileName(path)}");
+            State.RefreshVoiceprints();
+            _vpNameDraft.Value = "";
+            _vpEnrollPct.Value = 100;
+            _vpStatus.Value = $"已从文件导入「{saved.Name}」的声纹（共融合 {saved.SampleCount} 次样本）！";
+            AppHost.Toast("声纹导入成功", $"音色库已保存「{saved.Name}」", ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            _vpStatus.Value = "提取声纹失败：" + ex.Message;
+            AppHost.Toast("提取声纹失败", ex.Message, ToastTone.Danger);
+        }
+        finally
+        {
+            _enrollingVoice.Value = false;
+        }
+    }
+
+    private void RenameVoiceprint(string id, string newName)
+    {
+        if (State.Voiceprints.Rename(id, newName))
+        {
+            State.RefreshVoiceprints();
+            AppHost.Toast("音色库已更名", $"已更新为「{newName.Trim()}」", ToastTone.Info);
+        }
+    }
+
+    private void DeleteVoiceprint(string id, string name)
+    {
+        if (State.Voiceprints.Delete(id))
+        {
+            State.RefreshVoiceprints();
+            AppHost.Toast("已移除声纹", $"已从音色库删除「{name}」", ToastTone.Info);
+        }
+    }
+
+    private async Task LoadMeetingSpeakersForVoiceprintsAsync(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return;
+        _vpMeetingFolder.Value = folderPath;
+        MeetingMeta? meta = State.Meetings.Value.FirstOrDefault(m => string.Equals(m.FolderPath, folderPath, StringComparison.OrdinalIgnoreCase));
+        if (meta is null) { _vpCandidates.Value = []; _vpLoadedMeeting = null; return; }
+
+        MeetingDetail detail = await Task.Run(() => State.Store.LoadDetail(meta));
+        _vpLoadedMeeting = detail;
+
+        var list = detail.Segments
+            .Where(s => !string.IsNullOrWhiteSpace(s.Speaker))
+            .GroupBy(s => s.Speaker.Trim())
+            .OrderByDescending(g => g.Count())
+            .Select(g =>
+            {
+                var ranges = g.Where(s => s.EndMs > s.StartMs).Select(s => (s.StartMs, s.EndMs)).ToList();
+                double sec = ranges.Sum(r => (r.EndMs - r.StartMs) / 1000.0);
+                string quote = string.Join(" / ", g.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Take(2)
+                    .Select(s => s.Text.Length > 24 ? s.Text[..24] + "…" : s.Text));
+                bool isGeneric = g.Key.StartsWith("说话人", StringComparison.Ordinal) || g.Key.StartsWith("对方", StringComparison.Ordinal);
+                return new MeetingSpeakerCandidate
+                {
+                    RawSpeaker = g.Key,
+                    NameDraft = isGeneric ? "" : g.Key,
+                    SegmentCount = g.Count(),
+                    TotalSec = sec,
+                    SampleQuote = quote,
+                    Ranges = ranges,
+                    Selected = !isGeneric && sec >= 1.2
+                };
+            })
+            .ToList();
+
+        _vpCandidates.Value = list;
+        _rev.Value++;
+    }
+
+    private async Task DiarizeSelectedMeetingForVoiceprintsAsync(string folderPath, InstalledSpeakerModels? spkModel)
+    {
+        if (_enrollingVoice.Value || spkModel is null || _vpLoadedMeeting is null) return;
+        _enrollingVoice.Value = true;
+        _vpEnrollPct.Value = 20;
+        _vpStatus.Value = "正在用 CAM++ 自动区分本场会议中的所有说话人…";
+        try
+        {
+            MeetingDetail detail = _vpLoadedMeeting;
+            await SimpleSpeakerRunner.RunOnSystemTrackAsync(
+                detail.Meta.FolderPath,
+                spkModel,
+                detail.Segments,
+                localUserName: string.IsNullOrWhiteSpace(State.Settings.LocalUserSpeakerName) ? "我" : State.Settings.LocalUserSpeakerName,
+                speakerCount: 0,
+                threshold: 0.55f,
+                progress: new Progress<string>(msg => UiDispatcher.Post(() => _vpStatus.Value = msg)),
+                knownProfiles: State.Voiceprints.GetSnapshot(),
+                includeAllTracks: true);
+            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            _vpEnrollPct.Value = 100;
+            await LoadMeetingSpeakersForVoiceprintsAsync(folderPath);
+            _vpStatus.Value = $"已分出 {_vpCandidates.Value.Count} 位说话人，请填入姓名并勾选入库！";
+        }
+        catch (Exception ex)
+        {
+            _vpStatus.Value = "自动分人失败：" + ex.Message;
+            AppHost.Toast("自动分人失败", ex.Message, ToastTone.Warning);
+        }
+        finally { _enrollingVoice.Value = false; }
+    }
+
+    private async Task EnrollSingleCandidateFromMeetingAsync(MeetingSpeakerCandidate cand, InstalledSpeakerModels? spkModel)
+    {
+        string targetName = cand.NameDraft.Trim();
+        if (_enrollingVoice.Value || spkModel is null || _vpLoadedMeeting is null || string.IsNullOrEmpty(targetName)) return;
+        string mediaPath = _vpLoadedMeeting.Meta.MediaPath;
+        if (string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath))
+        {
+            AppHost.Toast("找不到会议音频", "该会议缺少音频文件，无法提取声纹。", ToastTone.Warning);
+            return;
+        }
+        _enrollingVoice.Value = true;
+        _vpEnrollPct.Value = 40;
+        _vpStatus.Value = $"正在从「{_vpLoadedMeeting.Meta.Title}」提取「{targetName}」的声纹…";
+        try
+        {
+            float[] emb = await VoiceprintService.ExtractFromMediaAsync(mediaPath, spkModel, cand.Ranges);
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"选人自「{_vpLoadedMeeting.Meta.Title}」");
+            // Sync renamed speaker back to the meeting transcript too!
+            if (!string.Equals(cand.RawSpeaker, targetName, StringComparison.Ordinal))
+            {
+                foreach (SimpleSegment s in _vpLoadedMeeting.Segments)
+                    if (string.Equals(s.Speaker, cand.RawSpeaker, StringComparison.Ordinal)) s.Speaker = targetName;
+                State.Store.SaveTranscript(_vpLoadedMeeting.Meta, _vpLoadedMeeting.Segments);
+                cand.RawSpeaker = targetName;
+            }
+            State.RefreshVoiceprints();
+            _vpEnrollPct.Value = 100;
+            _vpStatus.Value = $"已将「{saved.Name}」录入音色库（融合 {saved.SampleCount} 次样本）！";
+            AppHost.Toast("音色录入成功", $"以后录到「{saved.Name}」将自动识别", ToastTone.Success);
+            _rev.Value++;
+        }
+        catch (Exception ex)
+        {
+            _vpStatus.Value = "提取声纹失败：" + ex.Message;
+            AppHost.Toast("入库失败", ex.Message, ToastTone.Warning);
+        }
+        finally { _enrollingVoice.Value = false; }
+    }
+
+    private async Task BatchEnrollFromMeetingAsync(InstalledSpeakerModels? spkModel)
+    {
+        if (_enrollingVoice.Value || spkModel is null || _vpLoadedMeeting is null) return;
+        string mediaPath = _vpLoadedMeeting.Meta.MediaPath;
+        if (string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath)) return;
+        var selected = _vpCandidates.Value
+            .Where(c => c.Selected && !string.IsNullOrWhiteSpace(c.NameDraft) && c.Ranges.Count > 0)
+            .ToList();
+        if (selected.Count == 0) return;
+
+        _enrollingVoice.Value = true;
+        int ok = 0;
+        var errors = new List<string>();
+        try
+        {
+            for (int i = 0; i < selected.Count; i++)
+            {
+                MeetingSpeakerCandidate cand = selected[i];
+                string targetName = cand.NameDraft.Trim();
+                _vpEnrollPct.Value = (i + 0.5) / selected.Count * 100.0;
+                _vpStatus.Value = $"[{i + 1}/{selected.Count}] 正在提取「{targetName}」声纹…";
+                try
+                {
+                    float[] emb = await VoiceprintService.ExtractFromMediaAsync(mediaPath, spkModel, cand.Ranges);
+                    State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"批量选人自「{_vpLoadedMeeting.Meta.Title}」");
+                    if (!string.Equals(cand.RawSpeaker, targetName, StringComparison.Ordinal))
+                    {
+                        foreach (SimpleSegment s in _vpLoadedMeeting.Segments)
+                            if (string.Equals(s.Speaker, cand.RawSpeaker, StringComparison.Ordinal)) s.Speaker = targetName;
+                        cand.RawSpeaker = targetName;
+                    }
+                    ok++;
+                }
+                catch (Exception ex) { errors.Add($"{targetName}: {ex.Message}"); }
+            }
+            State.Store.SaveTranscript(_vpLoadedMeeting.Meta, _vpLoadedMeeting.Segments);
+            State.RefreshVoiceprints();
+            _vpEnrollPct.Value = 100;
+            _vpStatus.Value = errors.Count == 0
+                ? $"批量入库完成！已将 {ok} 位说话人全部存入音色库。"
+                : $"已入库 {ok} 人；部分跳过：{string.Join("；", errors)}";
+            AppHost.Toast("批量音色入库完成", $"成功保存 {ok} 位说话人声纹", ok > 0 ? ToastTone.Success : ToastTone.Warning);
+            _rev.Value++;
+        }
+        finally { _enrollingVoice.Value = false; }
+    }
+
+    private void InstallCoreEssentials()
+        => _ = RunInstall("核心必备套件 (TEN-VAD + GTCRN + DPDFNet)", async (p, ct) =>
+        {
+            await AuxiliaryModelCatalog.InstallAsync(AuxiliaryModelKind.TenVad, State.Settings.ModelDir, p, ct);
+            await AuxiliaryModelCatalog.InstallAsync(AuxiliaryModelKind.GtcrnDenoiser, State.Settings.ModelDir, p, ct);
+            await AuxiliaryModelCatalog.InstallAsync(AuxiliaryModelKind.DpdfnetDenoiser, State.Settings.ModelDir, p, ct);
+        });
+
+    private void InstallPunct()
+        => _ = RunInstall("CT-Transformer 标点模型", (p, ct) => OfflinePunctuation.InstallAsync(State.Settings.ModelDir, p, ct));
+
+    private void CancelDownload()
+    {
+        _cts?.Cancel();
+        _downloadDetail.Value = "正在取消并清理临时文件…";
+    }
+
+    private async Task RunInstall(string label, Func<IProgress<ModelInstallProgress>, CancellationToken, Task> work)
+    {
+        if (_installing.Value) return;
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        _installing.Value = true;
+        _activeLabel.Value = label;
+        _downloadPct.Value = 0;
+        _downloadDetail.Value = "正在连接下载源…";
+        _installStatus.Value = "";
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var progress = new Progress<ModelInstallProgress>(p =>
+        {
+            double pct = p.TotalBytes > 0 ? Math.Clamp(p.DownloadedBytes * 100.0 / p.TotalBytes, 0, 100) : 0;
+            double sec = Math.Max(0.25, sw.Elapsed.TotalSeconds);
+            double mbPerSec = (p.DownloadedBytes / 1_048_576.0) / sec;
+            string detail = p.TotalBytes > 0
+                ? $"{p.FileName} · {p.DownloadedBytes / 1_048_576.0:F1} / {p.TotalBytes / 1_048_576.0:F1} MB · {mbPerSec:F1} MB/s"
+                : $"{p.FileName} · {p.DownloadedBytes / 1_048_576.0:F1} MB";
+            UiDispatcher.Post(() =>
+            {
+                _downloadPct.Value = pct;
+                _downloadDetail.Value = detail;
+            });
+        });
+
+        try
+        {
+            await work(progress, cts.Token);
+            _downloadPct.Value = 100;
+            _installStatus.Value = $"✓ {label} 下载并校验完成！";
+            AppHost.Toast("模型安装完成", label, ToastTone.Success);
+            await State.RefreshModelCatalogAsync();
+            _rev.Value++;
+        }
+        catch (OperationCanceledException) { _installStatus.Value = $"已取消下载：{label}"; }
+        catch (ModelInstallationInterruptedException ex) when (ex.Cancelled) { _installStatus.Value = $"已取消下载：{label}"; }
+        catch (Exception ex) { _installStatus.Value = $"下载失败（{label}）：{ex.InnerException?.Message ?? ex.Message}"; }
+        finally
+        {
+            _installing.Value = false;
+            if (ReferenceEquals(_cts, cts)) _cts = null;
+            cts.Dispose();
+        }
+    }
+}
