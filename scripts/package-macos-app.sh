@@ -38,7 +38,7 @@ DEFAULT_RID="osx-arm64"
 [[ "$ARCH" == "x86_64" ]] && DEFAULT_RID="osx-x64"
 
 RID="${POSITIONAL[0]:-$DEFAULT_RID}"
-RAW_VERSION="${POSITIONAL[1]:-3.0.0}"
+RAW_VERSION="${POSITIONAL[1]:-3.0.1}"
 VERSION="${RAW_VERSION#v}"
 BUNDLE_VERSION="${VERSION%%-*}"
 FLAVOR="${POSITIONAL[2]:-Production}"
@@ -115,7 +115,9 @@ mkdir -p "$PUBLISH_DIR"
 # Ensure OpenCap.Platform recompiles libopencap_macos.dylib if a cached copy from another arch exists.
 for cached_bridge in \
   "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/libopencap_macos.dylib" \
-  "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/$RID/libopencap_macos.dylib"; do
+  "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/$RID/libopencap_macos.dylib" \
+  "$ROOT_DIR/src/OpenCap.Platform/bin/Release/net11.0/libopencap_macos.dylib" \
+  "$ROOT_DIR/src/OpenCap.Platform/bin/Release/net11.0/$RID/libopencap_macos.dylib"; do
   if [[ -f "$cached_bridge" ]]; then
     cached_arch="$(lipo -archs "$cached_bridge" 2>/dev/null || true)"
     if [[ " $cached_arch " != *" $EXPECTED_ARCH "* ]]; then
@@ -124,13 +126,41 @@ for cached_bridge in \
   fi
 done
 
-echo "==> Publishing OpenCap Release ($RID [$EXPECTED_ARCH], v$VERSION, $FLAVOR, self-contained, sign=$SIGN_MODE)..."
+# Enable NativeAOT automatically for native-arch builds (0 managed DLLs, ~35% smaller ZIP).
+# Cross-arch builds (e.g. osx-x64 on Apple Silicon) use PublishTrimmed=partial fallback to avoid cross-linker issues.
+USE_AOT="${OPENCAP_AOT:-auto}"
+if [[ "$USE_AOT" == "auto" ]]; then
+  if [[ "$ARCH" == "$EXPECTED_ARCH" ]]; then
+    USE_AOT="true"
+  else
+    USE_AOT="false"
+  fi
+fi
+
+PUBLISH_FLAGS=(--self-contained true)
+if [[ "$USE_AOT" == "true" ]]; then
+  PUBLISH_MODE="NativeAOT"
+  PUBLISH_FLAGS+=(
+    -p:PublishAot=true
+    -p:StripSymbols=true
+    -p:IlcGenerateStackTraceData=false
+    -p:IlcOptimizationPreference=Size
+  )
+else
+  PUBLISH_MODE="self-contained+trimmed"
+  PUBLISH_FLAGS+=(
+    -p:PublishTrimmed=true
+    -p:TrimMode=partial
+  )
+fi
+
+echo "==> Publishing OpenCap Release ($RID [$EXPECTED_ARCH], v$VERSION, $FLAVOR, $PUBLISH_MODE, sign=$SIGN_MODE)..."
 # Pass OpenCapFFmpegRid and _MacBridgeArch as global MSBuild properties so ProjectReferences
 # (OpenCap.Media and OpenCap.Platform) build/pack the exact target architecture when cross-compiling.
 dotnet publish "$ROOT_DIR/src/OpenCap.App/OpenCap.App.csproj" \
   -c Release \
   -r "$RID" \
-  --self-contained true \
+  "${PUBLISH_FLAGS[@]}" \
   -p:OpenCapBuildFlavor="$FLAVOR" \
   -p:OpenCapTargetOS=macOS \
   -p:OpenCapFFmpegRid="$RID" \
@@ -139,6 +169,9 @@ dotnet publish "$ROOT_DIR/src/OpenCap.App/OpenCap.App.csproj" \
   -p:DebugType=None \
   -p:DebugSymbols=false \
   -o "$PUBLISH_DIR"
+
+# Strip debug symbols so release bundles stay lean (NativeAOT emits a ~85MB .dSYM directory by default).
+rm -rf "$PUBLISH_DIR"/*.dSYM "$PUBLISH_DIR"/*.pdb "$PUBLISH_DIR"/*.dbg "$PUBLISH_DIR"/*.xml 2>/dev/null || true
 
 if [[ ! -x "$PUBLISH_DIR/OpenCap" ]]; then
   echo "Expected published executable at $PUBLISH_DIR/OpenCap" >&2

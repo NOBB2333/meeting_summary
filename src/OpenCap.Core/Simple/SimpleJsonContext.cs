@@ -9,6 +9,7 @@ namespace OpenCap.Core.Simple;
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     UseStringEnumConverter = true)]
+[JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(AppSettings))]
 [JsonSerializable(typeof(AiProfile))]
 [JsonSerializable(typeof(List<AiProfile>))]

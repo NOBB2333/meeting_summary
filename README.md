@@ -101,20 +101,20 @@ dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj
 ### 本地打包与自动发布（GitHub Releases）
 
 ```sh
-# macOS（支持在 Apple Silicon 上直接打包 osx-arm64 与交叉打包 osx-x64，默认 ad-hoc 签名）
-bash scripts/package-macos-app.sh osx-arm64 3.0.0
-bash scripts/package-macos-app.sh osx-x64 3.0.0
+# macOS（本机架构默认启用 NativeAOT，0 托管 DLL，osx-arm64 ZIP 仅 ~56 MB；交叉架构自动使用裁剪，默认 ad-hoc 签名）
+bash scripts/package-macos-app.sh osx-arm64 3.0.1
+bash scripts/package-macos-app.sh osx-x64 3.0.1
 
-# Windows（支持 win-x64 与 win-arm64，自动生成 .zip 与 .sha256）
-pwsh -File scripts/package-release.ps1 -Rid win-x64 -Version 3.0.0
-pwsh -File scripts/package-release.ps1 -Rid win-arm64 -Version 3.0.0
+# Windows（本机 win-x64 默认启用 NativeAOT，交叉 win-arm64 自动使用裁剪，自动生成 .zip 与 .sha256）
+pwsh -File scripts/package-release.ps1 -Rid win-x64 -Version 3.0.1
+pwsh -File scripts/package-release.ps1 -Rid win-arm64 -Version 3.0.1
 ```
 
 推送版本标签即可自动触发 GitHub Actions [Release](.github/workflows/release.yml)（无需任何额外密钥即可产出 macOS ad-hoc `.dmg`/`.zip` + Windows `.zip` + `SHA256SUMS.txt` + `update.json` 供应用内版本检测使用；也可在 Actions 页面通过 `workflow_dispatch` 手动触发）：
 
 ```sh
-git tag v3.0.0
-git push origin v3.0.0
+git tag v3.0.1
+git push origin v3.0.1
 ```
 
 ---

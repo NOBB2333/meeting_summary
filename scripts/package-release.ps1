@@ -11,7 +11,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('win-x64', 'win-arm64', 'osx-arm64', 'osx-x64')]
     [string]$Rid,
-    [string]$Version = '3.0.0',
+    [string]$Version = '3.0.1',
     [ValidateSet('Development', 'Production')]
     [string]$Flavor = 'Production',
     [string]$OutputDir = 'dist',
@@ -65,7 +65,15 @@ try {
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-    Write-Host "==> Publishing OpenCap Release ($Rid, v$Version, $Flavor, self-contained)..."
+    # Enable NativeAOT automatically for native-arch Windows builds (0 managed DLLs, ~35% smaller ZIP).
+    # Cross-arch builds (e.g. win-arm64 on win-x64 runner) fall back to PublishTrimmed=partial.
+    $hostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $targetArch = if ($Rid -eq 'win-arm64') { 'arm64' } else { 'x64' }
+    $aotSetting = if ([string]::IsNullOrWhiteSpace($env:OPENCAP_AOT)) { 'auto' } else { $env:OPENCAP_AOT.Trim().ToLowerInvariant() }
+    $useAot = if ($aotSetting -eq 'auto') { $hostArch -eq $targetArch } else { $aotSetting -eq 'true' }
+    $publishMode = if ($useAot) { 'NativeAOT' } else { 'self-contained+trimmed' }
+
+    Write-Host "==> Publishing OpenCap Release ($Rid, v$Version, $Flavor, $publishMode)..."
     # Pass OpenCapTargetOS and OpenCapFFmpegRid globally so ProjectReferences (OpenCap.Platform / OpenCap.Media)
     # compile and bundle the exact target architecture (including win-arm64 cross-builds on win-x64 runners).
     $publishArgs = @(
@@ -78,9 +86,23 @@ try {
         "-p:OpenCapFFmpegRid=$Rid",
         "-p:Version=$Version",
         '-p:DebugType=None',
-        '-p:DebugSymbols=false',
-        '-o', $stageDir
+        '-p:DebugSymbols=false'
     )
+    if ($useAot) {
+        $publishArgs += @(
+            '-p:PublishAot=true',
+            '-p:StripSymbols=true',
+            '-p:IlcGenerateStackTraceData=false',
+            '-p:IlcOptimizationPreference=Size'
+        )
+    }
+    else {
+        $publishArgs += @(
+            '-p:PublishTrimmed=true',
+            '-p:TrimMode=partial'
+        )
+    }
+    $publishArgs += @('-o', $stageDir)
     & dotnet @publishArgs
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 

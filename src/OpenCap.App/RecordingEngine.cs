@@ -2316,7 +2316,7 @@ public static class AiTranscriptCorrector
             ct.ThrowIfCancellationRequested();
             List<SimpleSegment> batch = targets.Skip(offset).Take(40).ToList();
             string batchJson = string.Join(",\n", batch.Select(s =>
-                $"{{\"id\":{JsonSerializer.Serialize(s.Id)},\"speaker\":{JsonSerializer.Serialize(s.Speaker ?? "")},\"text\":{JsonSerializer.Serialize(s.Text)}}}"));
+                $"{{\"id\":{JsonSerializer.Serialize(s.Id, SimpleJsonContext.Default.String)},\"speaker\":{JsonSerializer.Serialize(s.Speaker ?? "", SimpleJsonContext.Default.String)},\"text\":{JsonSerializer.Serialize(s.Text, SimpleJsonContext.Default.String)}}}"));
 
             string prompt =
                 $"热词提示：{settings.Hotwords}\n" +
@@ -2414,7 +2414,7 @@ public static class AiTranscriptCorrector
             ct.ThrowIfCancellationRequested();
             List<SimpleSegment> batch = targets.Skip(offset).Take(35).ToList();
             string batchJson = string.Join(",\n", batch.Select(s =>
-                $"{{\"id\":{JsonSerializer.Serialize(s.Id)},\"text\":{JsonSerializer.Serialize(s.Text)}}}"));
+                $"{{\"id\":{JsonSerializer.Serialize(s.Id, SimpleJsonContext.Default.String)},\"text\":{JsonSerializer.Serialize(s.Text, SimpleJsonContext.Default.String)}}}"));
 
             string reply = await client.GenerateAsync(conn, apiKey, BilingualPrompt,
                 $"请为以下字幕逐条生成译文并返回 JSON 数组：\n[\n{batchJson}\n]", cancellationToken: ct);
