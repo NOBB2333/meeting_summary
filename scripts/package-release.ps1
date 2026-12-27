@@ -11,7 +11,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('win-x64', 'win-arm64', 'osx-arm64', 'osx-x64')]
     [string]$Rid,
-    [string]$Version = '3.0.1',
+    [string]$Version = '3.1.0',
     [ValidateSet('Development', 'Production')]
     [string]$Flavor = 'Production',
     [string]$OutputDir = 'dist',

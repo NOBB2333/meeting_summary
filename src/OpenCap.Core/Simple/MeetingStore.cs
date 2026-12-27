@@ -141,9 +141,11 @@ public sealed class MeetingStore
     public MeetingMeta CreateMeeting(string title, string? sourceMediaPath = null, bool copyMedia = false, double durationSeconds = 0, string sourceKind = "recording")
     {
         Directory.CreateDirectory(LibraryDir);
-        string safe = SanitizeName(string.IsNullOrWhiteSpace(title) ? "未命名会议" : title);
+        string id = Guid.NewGuid().ToString("N")[..12];
+        string effectiveTitle = string.IsNullOrWhiteSpace(title) ? "未命名会议" : title.Trim();
+        string slug = BuildAsciiFolderSlug(effectiveTitle, id);
         string stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
-        string folder = EnsureUniqueDir(Path.Combine(LibraryDir, $"{stamp}_{safe}"));
+        string folder = EnsureUniqueDir(Path.Combine(LibraryDir, $"{stamp}_{slug}"));
         Directory.CreateDirectory(folder);
 
         string mediaFileName = "";
@@ -162,6 +164,7 @@ public sealed class MeetingStore
 
         var meta = new MeetingMeta
         {
+            Id = id,
             Title = string.IsNullOrWhiteSpace(title) ? stamp : title.Trim(),
             CreatedAt = DateTimeOffset.Now,
             DurationSeconds = durationSeconds,
@@ -310,10 +313,29 @@ public sealed class MeetingStore
         return basePath + "_" + Guid.NewGuid().ToString("N")[..4];
     }
 
-    private static string SanitizeName(string name)
+    /// <summary>
+    /// Builds a pure-ASCII folder slug so Windows Media Foundation / MFPlay never receives
+    /// percent-encoded UTF-8 directory paths (which fail with 0x80070003). Full titles stay in meeting.json.
+    /// </summary>
+    private static string BuildAsciiFolderSlug(string name, string id)
     {
-        char[] invalid = Path.GetInvalidFileNameChars();
-        string cleaned = new(name.Trim().Select(c => invalid.Contains(c) || c == ' ' ? '_' : c).ToArray());
-        return cleaned.Length > 40 ? cleaned[..40] : cleaned;
+        var sb = new System.Text.StringBuilder(Math.Min(name.Length, 32));
+        bool lastUnderscore = false;
+        foreach (char c in name.Trim())
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c == '-')
+            {
+                sb.Append(c);
+                lastUnderscore = false;
+            }
+            else if (!lastUnderscore && sb.Length > 0 && (c == ' ' || c == '_' || c == ':'))
+            {
+                sb.Append('_');
+                lastUnderscore = true;
+            }
+            if (sb.Length >= 28) break;
+        }
+        string ascii = sb.ToString().Trim('_');
+        return string.IsNullOrEmpty(ascii) ? id : $"{ascii}_{id[..6]}";
     }
 }

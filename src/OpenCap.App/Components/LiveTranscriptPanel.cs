@@ -187,7 +187,6 @@ public sealed partial class LiveTranscriptPanel : Component
         bool isRec = r.IsRecording.Value;
         bool isListening = r.IsListeningOnly.Value;
         bool isBusy = r.IsBusy.Value;
-        bool warmReady = r.AsrWarmReady.Value;
         string channelLabel = r.ActiveChannelLabel.Value;
         bool pinned = _pinned.Value;
         _draftDiffVisible = _showDraftDiff.Value;
@@ -295,13 +294,19 @@ public sealed partial class LiveTranscriptPanel : Component
             ]
         };
 
-        string subStatus = isRec
-            ? "录制中双轨实时转录"
-            : isListening
-                ? "● 免录屏实时听写中（不存文件）"
-                : warmReady
-                    ? "不录屏也可随时打开试听"
-                    : "引擎就绪中…";
+        ModelCatalogSnapshot cat = State.ModelCatalog.Value;
+        bool missingLocalModels = State.Settings.AsrMode is not ("off" or "offline" or "cloud")
+            && cat.RefreshedAt != default
+            && cat.OnlineCount == 0
+            && cat.OfflineCount == 0;
+
+        string subStatus = missingLocalModels
+            ? "未安装本地模型"
+            : isRec
+                ? "录制中 · 实时字幕"
+                : isListening
+                    ? "● 实时字幕中（不存文件）"
+                    : "未开启实时字幕";
 
         var subbar = new Div
         {
@@ -348,6 +353,7 @@ public sealed partial class LiveTranscriptPanel : Component
             string title = active ? "正在监听语音…" : "免录制随时试听实时字幕";
             string desc;
             bool showQuickMicBtn = false;
+            bool showModelCenterBtn = false;
 
             if (cfg.AsrMode == "off")
             {
@@ -358,6 +364,12 @@ public sealed partial class LiveTranscriptPanel : Component
             {
                 title = "已选仅录后精转";
                 desc = "停止录制后将自动运行旗舰离线模型生成高精度逐字稿。";
+            }
+            else if (missingLocalModels)
+            {
+                title = active && hasAudio ? "● 已收到声音，但未安装本地语音模型" : "未检测到本地语音识别模型";
+                desc = "音量电平可正常检测，但没有本地语音模型无法转写文字。请前往「设置与模型」下载流式或离线模型（或确认模型目录）。";
+                showModelCenterBtn = true;
             }
             else if (active && !cfg.IncludeSystemAudio && !cfg.IncludeMicrophone)
             {
@@ -392,7 +404,25 @@ public sealed partial class LiveTranscriptPanel : Component
                 new Text(title) { Class = "oc-h2" },
                 new Text(desc) { Class = "oc-caption max-w-lg" }
             };
-            if (showQuickMicBtn)
+            if (showModelCenterBtn)
+            {
+                emptyItems.Add(new AwA.Arc.Button
+                {
+                    Variant = ButtonVariant.Primary,
+                    Size = ControlSize.Small,
+                    OnClick = _ =>
+                    {
+                        State.PendingSettingsTab = "models";
+                        State.ActivePage.Value = StudioPage.Settings;
+                    },
+                    Children =
+                    [
+                        new Icon(ArcIcons.Download) { Size = "13px" },
+                        new Text("前往设置与模型")
+                    ]
+                });
+            }
+            else if (showQuickMicBtn)
             {
                 emptyItems.Add(new AwA.Arc.Button
                 {

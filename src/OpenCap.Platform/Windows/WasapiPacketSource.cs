@@ -11,6 +11,7 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
     private static readonly Guid AudioClientInterface = new("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2");
     private static readonly Guid CaptureClientInterface = new("c8adbd64-e71e-48a0-a4de-185c395cd317");
     private static readonly Guid RenderClientInterface = new("f294acfc-3146-4483-a7bf-addca7c260e2");
+    private static readonly Guid IeeeFloatSubFormat = new("00000003-0000-0010-8000-00aa00389b71");
     private nint _enumerator, _device, _client, _capture, _renderClient, _renderService;
     private uint _renderBufferFrames;
     private bool _comInitialized, _running, _disposed, _continuityKnown = true, _haveTimestamp, _haveDevicePosition;
@@ -23,6 +24,9 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
     private float[]? _packet;
     private ulong _firstQpc, _lastDeviceEnd;
     private long _packetStart, _nextSample;
+    private long _observedFrames, _silentFlagFrames;
+    private float _maxAbsSample;
+    private bool _usingDirectMixFormat;
     private Exception? _disposeFailure;
     private ExceptionDispatchInfo? _deferredFailure;
 
@@ -33,7 +37,12 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
         ? (long)(_firstQpc / 10) : null;
     public string CompletionNotice => (loopback
         ? "WASAPI 系统回环包含本应用播放，长静音可能保留未完成分片。"
-        : "WASAPI 麦克风录制。") + (_switches > 0 ? $" 默认设备切换 {_switches} 次，切换间隔按设备时钟记录。" : "")
+        : "WASAPI 麦克风录制。")
+        + (_usingDirectMixFormat ? " [MixFormat直通]" : " [AutoConvert]")
+        + (loopback && _observedFrames > 0 && _maxAbsSample <= 0.0001f
+            ? $" 系统回环全程未检测到非零声音（静音标记 {_silentFlagFrames}/{_observedFrames} 帧），请检查播放设备/系统音量/音效增强。"
+            : "")
+        + (_switches > 0 ? $" 默认设备切换 {_switches} 次，切换间隔按设备时钟记录。" : "")
         + (_drainComplete ? " 停止时已读取可用缓冲；上游连续性尚未核验。" : " 停止尾部连续性尚未核验。");
 
     [StructLayout(LayoutKind.Sequential, Pack = 2)]
@@ -44,8 +53,18 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
         public ushort BlockAlign, BitsPerSample, ExtraSize;
     }
 
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    private struct WaveFormatExtensible
+    {
+        public WaveFormat Format;
+        public ushort ValidBitsPerSample;
+        public uint ChannelMask;
+        public Guid SubFormat;
+    }
+
     [LibraryImport("ole32.dll", EntryPoint = "CoInitializeEx")] private static partial int CoInitializeEx(nint reserved, uint flags);
     [LibraryImport("ole32.dll", EntryPoint = "CoUninitialize")] private static partial void CoUninitialize();
+    [LibraryImport("ole32.dll", EntryPoint = "CoTaskMemFree")] private static partial void CoTaskMemFree(nint pointer);
 
     public CapturedAudioPacket Read(float[] left, float[] right, CancellationToken cancellationToken)
     {
@@ -167,11 +186,21 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
                 if (_packet is null || frames > _packet.Length / 2 || frames > int.MaxValue / 2)
                     throw new InvalidDataException("WASAPI 音频包超过缓冲区上限。");
                 int count = checked((int)frames * 2);
-                if ((flags & 2) != 0) Array.Clear(_packet, 0, count);
+                _observedFrames += frames;
+                if ((flags & 2) != 0)
+                {
+                    _silentFlagFrames += frames;
+                    Array.Clear(_packet, 0, count);
+                }
                 else
                 {
                     if (data == 0) throw new InvalidDataException("WASAPI 音频包没有采样数据。");
                     new ReadOnlySpan<float>((void*)data, count).CopyTo(_packet);
+                    for (int s = 0; s < count; s++)
+                    {
+                        float abs = MathF.Abs(_packet[s]);
+                        if (abs > _maxAbsSample) _maxAbsSample = abs;
+                    }
                 }
                 if ((flags & 1) != 0) _continuityKnown = false;
                 if (_requireSwitchTimestamp && ((flags & 4) != 0 || qpcPosition == 0 || qpcPosition < _firstQpc))
@@ -270,21 +299,48 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
             _client = client;
             var format = new WaveFormat { FormatTag = 3, Channels = 2, SampleRate = 48_000,
                 BytesPerSecond = 48_000 * 2 * 4, BlockAlign = 8, BitsPerSample = 32, ExtraSize = 0 };
-            uint flags = 0x88000000u | (loopback ? 0x00020000u : 0u);
-            Check(((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(_client)[3])
-                (_client, 0, flags, 1_000_000, 0, &format, 0), "初始化共享音频流");
-            uint bufferFrames = 0;
-            Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(_client)[4])(_client, &bufferFrames), "读取音频缓冲区大小");
-            if (bufferFrames is 0 or > 192_000) throw new InvalidDataException("音频设备缓冲区大小不受支持。");
-            _packet = new float[checked((int)bufferFrames * 2)];
-            Guid captureIid = CaptureClientInterface;
-            nint capture = 0;
-            Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Vtable(_client)[14])
-                (_client, &captureIid, &capture), "打开音频采集服务");
-            _capture = capture;
-            // Start a silent shared render stream before loopback capture so the
-            // Windows audio engine emits continuous zero packets even while idle.
-            if (loopback) OpenSilenceKeepalive(&format);
+            // Prefer initializing directly with the endpoint's native 48 kHz stereo float32 mix format
+            // (bypassing AUTOCONVERTPCM / SRC_DEFAULT_QUALITY APO quirks); fall back to auto-convert if needed.
+            WaveFormat* mixFormat = null;
+            bool initializedDirect = false;
+            uint loopbackFlag = loopback ? 0x00020000u : 0u;
+            try
+            {
+                if (((delegate* unmanaged[Stdcall]<nint, WaveFormat**, int>)Vtable(_client)[8])(_client, &mixFormat) >= 0
+                    && IsDirectStereoFloat48k(mixFormat))
+                {
+                    int hrDirect = ((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(_client)[3])
+                        (_client, 0, loopbackFlag, 1_000_000, 0, mixFormat, 0);
+                    if (hrDirect >= 0) initializedDirect = true;
+                }
+                if (!initializedDirect)
+                {
+                    uint flags = 0x88000000u | loopbackFlag;
+                    Check(((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(_client)[3])
+                        (_client, 0, flags, 1_000_000, 0, &format, 0), "初始化共享音频流");
+                }
+                _usingDirectMixFormat = initializedDirect;
+                uint bufferFrames = 0;
+                Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(_client)[4])(_client, &bufferFrames), "读取音频缓冲区大小");
+                if (bufferFrames is 0 or > 192_000) throw new InvalidDataException("音频设备缓冲区大小不受支持。");
+                _packet = new float[checked((int)bufferFrames * 2)];
+                Guid captureIid = CaptureClientInterface;
+                nint capture = 0;
+                Check(((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Vtable(_client)[14])
+                    (_client, &captureIid, &capture), "打开音频采集服务");
+                _capture = capture;
+                // Start a silent shared render stream before loopback capture so the
+                // Windows audio engine emits continuous zero packets even while idle.
+                if (loopback)
+                {
+                    WaveFormat* keepaliveFmt = initializedDirect ? mixFormat : &format;
+                    OpenSilenceKeepalive(keepaliveFmt, useAutoConvert: !initializedDirect);
+                }
+            }
+            finally
+            {
+                if (mixFormat != null) CoTaskMemFree((nint)mixFormat);
+            }
             Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[10])(_client), "启动音频设备");
             _running = true;
             _lastDefaultCheck = Stopwatch.GetTimestamp();
@@ -297,7 +353,21 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
         }
     }
 
-    private void OpenSilenceKeepalive(WaveFormat* format)
+    private static bool IsDirectStereoFloat48k(WaveFormat* format)
+    {
+        if (format == null || format->SampleRate != 48_000 || format->Channels != 2
+            || format->BitsPerSample != 32 || format->BlockAlign != 8)
+            return false;
+        if (format->FormatTag == 3) return true;
+        if (format->FormatTag == 0xFFFE && format->ExtraSize >= 22)
+        {
+            WaveFormatExtensible* ext = (WaveFormatExtensible*)format;
+            return ext->SubFormat == IeeeFloatSubFormat;
+        }
+        return false;
+    }
+
+    private void OpenSilenceKeepalive(WaveFormat* format, bool useAutoConvert)
     {
         nint renderClient = 0;
         nint renderService = 0;
@@ -307,8 +377,9 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
             int hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, uint, nint, nint*, int>)Vtable(_device)[3])
                 (_device, &audioIid, 23, 0, &renderClient);
             if (hr < 0 || renderClient == 0) return;
+            uint renderFlags = useAutoConvert ? 0x88000000u : 0u;
             hr = ((delegate* unmanaged[Stdcall]<nint, int, uint, long, long, WaveFormat*, nint, int>)Vtable(renderClient)[3])
-                (renderClient, 0, 0x88000000u, 1_000_000, 0, format, 0);
+                (renderClient, 0, renderFlags, 1_000_000, 0, format, 0);
             if (hr < 0) { Release(ref renderClient); return; }
             uint bufferFrames = 0;
             hr = ((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vtable(renderClient)[4])(renderClient, &bufferFrames);

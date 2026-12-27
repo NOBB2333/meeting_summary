@@ -48,8 +48,8 @@ public sealed class OpenCapApp : Application
     {
         options.Title = "OpenCap · 本地会议录制与纪要工作台";
         options.Size = new AwAUI.Size(1360, 860);
-        options.MinWidth = 820;
-        options.MinHeight = 580;
+        options.MinWidth = 920;
+        options.MinHeight = 640;
         options.Icon = AppIconHelper.IdleBitmap;
         options.AppId = "org.opencap.OpenCap";
     }

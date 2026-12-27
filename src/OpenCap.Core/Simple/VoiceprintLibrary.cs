@@ -192,6 +192,29 @@ public sealed class VoiceprintLibrary
         return (float)dot;
     }
 
+    /// <summary>Merges one or more speaker labels into <paramref name="targetName"/> and returns updated segment count.</summary>
+    public static int MergeSpeakerLabels(IList<SimpleSegment> segments, IReadOnlyCollection<string> sourceNames, string targetName)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        ArgumentNullException.ThrowIfNull(sourceNames);
+        string cleanTarget = (targetName ?? "").Trim();
+        if (string.IsNullOrEmpty(cleanTarget) || sourceNames.Count == 0) return 0;
+
+        var set = new HashSet<string>(sourceNames.Where(n => !string.IsNullOrWhiteSpace(n)), StringComparer.Ordinal);
+        if (set.Count == 0) return 0;
+
+        int updated = 0;
+        foreach (SimpleSegment seg in segments)
+        {
+            if (set.Contains(seg.Speaker) && !string.Equals(seg.Speaker, cleanTarget, StringComparison.Ordinal))
+            {
+                seg.Speaker = cleanTarget;
+                updated++;
+            }
+        }
+        return updated;
+    }
+
     private void Load()
     {
         lock (_gate)

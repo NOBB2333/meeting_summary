@@ -177,11 +177,19 @@ public static class SimpleSpeakerRunner
                 finally { Array.Clear(buf); }
             }
 
-            // Greedy highest-similarity assignment so distinct clusters don't falsely share one voiceprint name
+            // 1) Greedy highest-similarity 1-to-1 assignment so distinct clusters first claim their best match.
             var claimedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in candidates.OrderByDescending(x => x.Sim))
             {
                 if (!map.ContainsKey(c.SpeakerId) && claimedNames.Add(c.Name))
+                    map[c.SpeakerId] = c.Name;
+            }
+
+            // 2) Secondary strong-match merge: if diarization split one enrolled speaker into multiple clusters
+            //    (e.g., 4 attendees -> 8 voices), fold any remaining cluster with very high similarity (>= 0.60).
+            foreach (var c in candidates.OrderByDescending(x => x.Sim))
+            {
+                if (!map.ContainsKey(c.SpeakerId) && c.Sim >= 0.60f)
                     map[c.SpeakerId] = c.Name;
             }
         }

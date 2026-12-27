@@ -22,8 +22,10 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     private StreamingPcmResampler? _resampler;
     private float[] _resampleBuffer = new float[4096];
     private readonly List<SpeakerCentroid> _speakers = [];
+    private readonly HashSet<string> _matchedKnownNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlyList<VoiceprintProfile> _knownProfiles;
     private readonly float _knownThreshold;
+    private readonly int _maxSpeakers;
     private readonly ManagedSpeakerEmbeddingExtractor _extractor;
     private readonly float _threshold;
     private readonly string _prefix;
@@ -41,7 +43,8 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         float threshold = 0.56f,
         string prefix = "说话人 ",
         IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
-        float knownThreshold = 0.50f)
+        float knownThreshold = 0.50f,
+        int maxSpeakers = MaxSpeakers)
     {
         ArgumentNullException.ThrowIfNull(model);
         string embPath = Path.Combine(model.Directory, model.EmbeddingFileName);
@@ -50,6 +53,7 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         _extractor = new ManagedSpeakerEmbeddingExtractor(embPath, Math.Clamp(Environment.ProcessorCount, 1, 2));
         _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
         _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
+        _maxSpeakers = Math.Clamp(maxSpeakers <= 0 ? MaxSpeakers : maxSpeakers, 1, 20);
         _prefix = prefix;
         _knownProfiles = knownProfiles ?? [];
     }
@@ -143,14 +147,20 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
             if (vec is null || !Normalize(vec)) return null;
 
             // 1) First match against persistent Voiceprint Library (音色库) so known speakers immediately get their real names!
+            VoiceprintProfile? softKnown = null;
+            float softKnownSim = 0f;
             if (_knownProfiles.Count > 0)
             {
-                (VoiceprintProfile? matched, _) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, _knownThreshold);
+                (VoiceprintProfile? matched, float sim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, _knownThreshold);
                 if (matched is not null && !string.IsNullOrWhiteSpace(matched.Name))
+                {
+                    lock (_gate) { _matchedKnownNames.Add(matched.Name); }
                     return matched.Name;
+                }
+                (softKnown, softKnownSim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, Math.Max(0.42f, _knownThreshold - 0.08f));
             }
 
-            // 2) Fallback: online session clustering for unknown speakers
+            // 2) Fallback: online session clustering for unknown speakers, respecting preset attendee count cap.
             lock (_gate)
             {
                 if (_disposed) return null;
@@ -172,14 +182,22 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
                     return $"{_prefix}{best.Id}";
                 }
 
-                if (_speakers.Count < MaxSpeakers)
+                int remainingUnknownBudget = Math.Max(0, _maxSpeakers - _matchedKnownNames.Count);
+                if (_speakers.Count < remainingUnknownBudget)
                 {
                     var created = new SpeakerCentroid(_speakers.Count + 1, vec);
                     _speakers.Add(created);
                     return $"{_prefix}{created.Id}";
                 }
 
-                return best is not null ? $"{_prefix}{best.Id}" : null;
+                // Budget reached: prefer a soft match to an enrolled meeting attendee if stronger than existing unknown clusters.
+                if (softKnown is not null && !string.IsNullOrWhiteSpace(softKnown.Name) && softKnownSim >= bestSim)
+                {
+                    _matchedKnownNames.Add(softKnown.Name);
+                    return softKnown.Name;
+                }
+
+                return best is not null ? $"{_prefix}{best.Id}" : (softKnown?.Name);
             }
         }
         finally

@@ -380,6 +380,8 @@ public sealed class RecordingEngine : IDisposable
     private bool _disposed;
     private float _lastSysPeak;
     private float _lastMicPeak;
+    private float _sessionMaxSysPeak;
+    private float _sessionMaxMicPeak;
     private string _lastTrayClock = "";
 
     public State<int> Mode { get; } = new(0); // 0=Display, 1=Window, 2=Region, 3=AudioOnly
@@ -403,6 +405,7 @@ public sealed class RecordingEngine : IDisposable
     public State<bool> IsSummarizingTopic { get; } = new(false);
     public State<bool> IsCorrectingLive { get; } = new(false);
     public State<HashSet<string>> SelectedVoiceprintIds { get; } = new([]);
+    public State<int> ExpectedSpeakerCount { get; } = new(0);
     public State<string> LiveSummary { get; } = new("");
     public State<string> LiveStatus { get; } = new("已就绪");
     public State<string> ActiveAecBackend { get; } = new("WebRTC AEC3");
@@ -516,7 +519,9 @@ public sealed class RecordingEngine : IDisposable
         if (visible)
         {
             SyncPreviewNow();
-            SyncAudioMonitors();
+            // Do NOT restart audio/ASR sessions when navigating back to the Record tab while active.
+            if (!IsRecording.Value && !IsListeningOnly.Value)
+                SyncAudioMonitors();
             _timer.Start();
         }
         else if (!IsRecording.Value && !IsListeningOnly.Value)
@@ -527,36 +532,18 @@ public sealed class RecordingEngine : IDisposable
         }
     }
 
-    /// <summary>
-    /// Preloads the local flagship ASR scheduler into RAM once at startup so Listen-Only captions
-    /// and Recording start almost instantaneously (&lt; 50 ms) without reloading 500–800 MB ONNX every session!
-    /// </summary>
-    public async Task WarmUpAsrModelAsync()
+    private void ReleaseSharedScheduler()
     {
-        if (_disposed || _settings.AsrMode is "off" or "offline" or "cloud") return;
-        InstalledOfflineModel? offlineModel = ResolveOfflineModel();
-        if (offlineModel is null) return;
-        try
+        SharedOfflineInferenceScheduler? old = Interlocked.Exchange(ref _sharedScheduler, null);
+        _warmSchedulerKey = "";
+        if (old is not null)
         {
-            InstalledPunctuationModel? punctModel = _settings.EnableLivePunctuation
-                ? OfflinePunctuation.FindKnownLocations().FirstOrDefault()
-                : null;
-            var opts = new LiveSentenceOptions(
-                offlineModel,
-                Language: "auto",
-                PunctuationRequested: _settings.EnableLivePunctuation,
-                PunctuationModel: punctModel,
-                Hotwords: _settings.Hotwords ?? "",
-                VadProfile: _settings.Dsp.VadProfile,
-                PreferTenVad: _settings.Dsp.PreferTenVad,
-                Glossary: _settings.GetGlossaryPairs());
-            _ = await GetOrCreateSharedSchedulerAsync(opts).ConfigureAwait(false);
-            UiDispatcher.Post(() =>
-            {
-                if (!_disposed) AsrWarmReady.Value = true;
-            });
+            try { old.Dispose(); } catch { }
         }
-        catch { /* Best-effort background warm-up */ }
+        UiDispatcher.Post(() =>
+        {
+            if (!_disposed) AsrWarmReady.Value = false;
+        });
     }
 
     private async Task<SharedOfflineInferenceScheduler> GetOrCreateSharedSchedulerAsync(LiveSentenceOptions opts)
@@ -609,7 +596,7 @@ public sealed class RecordingEngine : IDisposable
         }
 
         IsBusy.Value = true;
-        Status.Value = AsrWarmReady.Value ? "正在启动独立实时字幕（模型已预热，免录文件）…" : "正在加载识别模型并开启实时听写（不录文件）…";
+        Status.Value = AsrWarmReady.Value ? "正在启动独立实时字幕（免录文件）…" : "正在按需加载识别模型并开启实时听写（不录文件）…";
         StopAudioMonitors();
         ApplyHardwarePreferences();
 
@@ -629,6 +616,8 @@ public sealed class RecordingEngine : IDisposable
 
         try
         {
+            bool hadSysSession = _sysSession is not null;
+            bool hadMicSession = _micSession is not null;
             await _sessionGate.WaitAsync();
             try
             {
@@ -645,8 +634,17 @@ public sealed class RecordingEngine : IDisposable
 
             _elapsed.Restart();
             IsListeningOnly.Value = true;
-            Status.Value = "独立实时听写中（不录屏、不存音视频文件，随时可复制全文或切入正式录制）";
-            AppHost.Toast("实时字幕试听已开启", "当前不录制任何文件，说话后实时显示字幕，随时可复制。", ToastTone.Success);
+            bool hasAsr = _sysAsr is not null || _micAsr is not null;
+            if (hasAsr)
+            {
+                Status.Value = "独立实时听写中（不录屏、不存音视频文件，随时可复制全文或切入正式录制）";
+                AppHost.Toast("实时字幕试听已开启", "当前不录制任何文件，说话后实时显示字幕，随时可复制。", ToastTone.Success);
+            }
+            else
+            {
+                Status.Value = "未检测到可用本地语音模型，仅能显示音量电平，请前往「设置与模型」下载或检查模型目录。";
+                AppHost.Toast("未安装本地语音模型", "麦克风/系统声电平可正常检测，但需先安装本地语音模型才能转文字。", ToastTone.Warning);
+            }
             _timer.Start();
         }
         catch (Exception ex)
@@ -672,6 +670,7 @@ public sealed class RecordingEngine : IDisposable
             _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
             _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
             _aec?.Dispose(); _aec = null;
+            if (!IsRecording.Value) ReleaseSharedScheduler();
             if (_listenTempDir is not null) { TryDeleteDir(_listenTempDir); _listenTempDir = null; }
             IsListeningOnly.Value = false;
             HasAudioActivity.Value = false;
@@ -881,11 +880,15 @@ public sealed class RecordingEngine : IDisposable
         LiveTopicStatus.Value = "等待足够讨论内容后按话题增量提炼";
         // Preserve MeetingNotes if the user pre-typed agenda/notes before clicking Start
         SwitchCount.Value = 0;
+        _sessionMaxSysPeak = 0f;
+        _sessionMaxMicPeak = 0f;
         _startedAt = DateTime.Now;
         _anchorUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         try
         {
+            bool hadSysSession = _sysSession is not null;
+            bool hadMicSession = _micSession is not null;
             await _sessionGate.WaitAsync();
             try
             {
@@ -1058,6 +1061,8 @@ public sealed class RecordingEngine : IDisposable
 
         try
         {
+            bool hadSysSession = _sysSession is not null;
+            bool hadMicSession = _micSession is not null;
             await _sessionGate.WaitAsync();
             try
             {
@@ -1176,7 +1181,21 @@ public sealed class RecordingEngine : IDisposable
             _sysChunks.Clear();
             _micChunks.Clear();
             LastSavedMeeting.Value = meta;
-            Status.Value = $"已保存：{meta.Title}（{meta.DurationLabel}，{segs.Count} 句字幕）";
+            bool sysAllSilent = hadSysSession && _sessionMaxSysPeak <= 0.0001f;
+            bool micAllSilent = hadMicSession && _sessionMaxMicPeak <= 0.0001f;
+            string silenceHint = sysAllSilent && micAllSilent
+                ? "（警告：系统声与麦克风全程未检测到声音，请检查设备/音量/音效增强）"
+                : sysAllSilent
+                    ? "（提示：系统声全程未检测到声音，可检查播放设备/系统音量或在设置开启双轨独立备份）"
+                    : "";
+            Status.Value = $"已保存：{meta.Title}（{meta.DurationLabel}，{segs.Count} 句字幕）{silenceHint}";
+            if (sysAllSilent)
+            {
+                AppHost.Toast(
+                    micAllSilent ? "未检测到录制声音" : "系统声音全程静音",
+                    "请在「设置 → 音频与降噪 DSP」开启双轨独立备份，并检查默认播放设备、系统音量或音效增强。",
+                    ToastTone.Warning);
+            }
             Elapsed.Value = TimeSpan.Zero;
             DurationText.Value = "00:00";
             UpdateLiveStatusText();
@@ -1350,11 +1369,17 @@ public sealed class RecordingEngine : IDisposable
             : allVoices;
         string localUser = string.IsNullOrWhiteSpace(_settings.LocalUserSpeakerName) ? "我" : _settings.LocalUserSpeakerName.Trim();
         bool singleUserMic = _settings.MicSpeakerMode == MicSpeakerMode.SingleUserMe;
+        int expectedTotal = Math.Clamp(ExpectedSpeakerCount.Peek(), 0, 20);
+        int sysMaxSpeakers = expectedTotal > 0
+            ? Math.Max(1, expectedTotal - (recordMic && singleUserMic ? 1 : 0))
+            : 12;
+        int micMaxSpeakers = expectedTotal > 0 ? expectedTotal : 12;
+        float knownMatchThreshold = selectedIds.Count > 0 ? 0.48f : 0.50f;
 
         if (recordSys && speakerModel is not null)
-            _sysSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: recordMic ? "对方·" : "说话人 ", knownProfiles: knownVoices, knownThreshold: 0.50f);
+            _sysSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: recordMic ? "对方·" : "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: sysMaxSpeakers);
         if (recordMic && !singleUserMic && speakerModel is not null)
-            _micSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: "说话人 ", knownProfiles: knownVoices, knownThreshold: 0.50f);
+            _micSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: micMaxSpeakers);
 
         // Cloud ASR branch (with explicit privacy consent + automatic fallback to local flagship!)
         if (mode == "cloud")
@@ -1540,10 +1565,21 @@ public sealed class RecordingEngine : IDisposable
         }
 
         string tag = useReview ? "流式 + 二遍精校" : "极速流式";
-        ActiveChannelLabel.Value = tag;
-        LiveStatus.Value = (sysStreamObs is not null || micStreamObs is not null)
-            ? $"● {tag}（双轨）"
-            : "未检测到可用本地模型（请先前往模型中心下载）";
+        string? reviewFallbackErr = (_micAsr?.ReviewStatus?.EffectiveMode == "online_only" ? _micAsr.ReviewStatus.Error : null)
+            ?? (_sysAsr?.ReviewStatus?.EffectiveMode == "online_only" ? _sysAsr.ReviewStatus.Error : null);
+        if (useReview && !string.IsNullOrWhiteSpace(reviewFallbackErr))
+        {
+            ActiveChannelLabel.Value = "流式（二遍降级）";
+            LiveStatus.Value = $"二遍精校未启用：{reviewFallbackErr}";
+            AppHost.Toast("二遍精校未启用", reviewFallbackErr, ToastTone.Warning);
+        }
+        else
+        {
+            ActiveChannelLabel.Value = tag;
+            LiveStatus.Value = (sysStreamObs is not null || micStreamObs is not null)
+                ? $"● {tag}（双轨）"
+                : "未检测到可用本地模型（请先前往模型中心下载）";
+        }
         return (sysStreamObs, micStreamObs);
     }
 
@@ -1620,7 +1656,9 @@ public sealed class RecordingEngine : IDisposable
         if (_sysAsr is not null) { try { await _sysAsr.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { } _sysAsr.Dispose(); _sysAsr = null; }
         if (_micAsr is not null) { try { await _micAsr.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { } _micAsr.Dispose(); _micAsr = null; }
         _micObserver?.Dispose(); _micObserver = null;
-        // Keep _sharedScheduler warm in RAM for instant next session / listen-only reuse!
+        // Release heavyweight offline recognizer immediately when recording stops so idle RAM stays low.
+        // During mid-recording hot-switches (stopSharedClock == false), keep it alive for seamless swap.
+        if (stopSharedClock) ReleaseSharedScheduler();
         _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
         _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
         _aec?.Dispose(); _aec = null;
@@ -1692,8 +1730,13 @@ public sealed class RecordingEngine : IDisposable
 
             _lastSysPeak = sysNorm;
             _lastMicPeak = micNorm;
+            if (IsRecording.Value)
+            {
+                if (sysNorm > _sessionMaxSysPeak) _sessionMaxSysPeak = sysNorm;
+                if (micNorm > _sessionMaxMicPeak) _sessionMaxMicPeak = micNorm;
+            }
             bool activeSession = IsRecording.Value || IsListeningOnly.Value;
-            bool activeAudio = sysNorm >= 0.04f || micNorm >= 0.04f;
+            bool activeAudio = sysNorm >= 0.025f || micNorm >= 0.025f;
             if (activeSession && activeAudio && !HasAudioActivity.Peek())
                 HasAudioActivity.Value = true;
             else if (!activeSession && HasAudioActivity.Peek())
@@ -2190,7 +2233,7 @@ public sealed class RecordingEngine : IDisposable
 
     private static float NormalizePeak(float peak)
     {
-        if (!float.IsFinite(peak) || peak <= 0.001f) return 0f;
+        if (!float.IsFinite(peak) || peak <= 0.00015f) return 0f;
         return Math.Clamp(MathF.Sqrt(Math.Clamp(peak, 0f, 1f)), 0.02f, 1f);
     }
 

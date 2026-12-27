@@ -106,6 +106,17 @@ public static class InstalledOnlineModelCatalog
             string sharedModels = Path.Combine(AppIdentity.DevelopmentDataDirectory, "models");
             if (Directory.Exists(sharedModels)) roots.Add((sharedModels, "共享缓存"));
         }
+        // Discover models downloaded by earlier Windows OpenCap releases without moving or modifying them.
+        if (OperatingSystem.IsWindows())
+        {
+            string legacyModels = Path.Combine(AppSettings.SettingsDirectory, "OpenCap", "config", "models");
+            if (Directory.Exists(legacyModels)
+                && !string.Equals(legacyModels, primaryAppModels, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(legacyModels, DefaultInstallRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                roots.Add((legacyModels, "旧版缓存"));
+            }
+        }
     }
 
     public static string ModelId(OnlineModelKind kind)

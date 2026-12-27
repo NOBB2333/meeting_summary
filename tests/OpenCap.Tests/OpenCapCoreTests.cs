@@ -85,6 +85,22 @@ public sealed class OpenCapCoreTests : IDisposable
     }
 
     [Fact]
+    public void MeetingStore_CreateMeeting_Uses_Ascii_Folder_Name_And_Preserves_Chinese_Title()
+    {
+        var store = new MeetingStore(Path.Combine(_tempDir, "library_ascii"));
+        MeetingMeta meta = store.CreateMeeting("会议 12-27 12:40");
+        string folderName = Path.GetFileName(meta.FolderPath);
+        Assert.All(folderName, c => Assert.True(c <= 127, $"Expected ASCII folder char, got '{c}' in '{folderName}'"));
+        Assert.Equal("会议 12-27 12:40", meta.Title);
+        Assert.Equal(meta.Title, store.ListMeetings()[0].Title);
+
+        MeetingMeta pureCjk = store.CreateMeeting("每周研发同步评审");
+        string cjkFolderName = Path.GetFileName(pureCjk.FolderPath);
+        Assert.All(cjkFolderName, c => Assert.True(c <= 127, $"Expected ASCII folder char, got '{c}' in '{cjkFolderName}'"));
+        Assert.Equal("每周研发同步评审", pureCjk.Title);
+    }
+
+    [Fact]
     public void MeetingSearchIndex_Finds_Chinese_Substrings()
     {
         var store = new MeetingStore(Path.Combine(_tempDir, "lib_search"));
@@ -383,5 +399,24 @@ public sealed class OpenCapCoreTests : IDisposable
         Assert.NotNull(asset);
         Assert.Equal("OpenCap-3.1.0-osx-arm64.dmg", asset!.Name);
         Assert.Equal("deadbeef", asset.Sha256);
+    }
+
+    [Fact]
+    public void VoiceprintLibrary_MergeSpeakerLabels_Folds_Multiple_Clusters_Into_One_Name()
+    {
+        var segments = new List<SimpleSegment>
+        {
+            new() { Id = "1", Speaker = "说话人 15", Text = "你好" },
+            new() { Id = "2", Speaker = "说话人 16", Text = "继续说" },
+            new() { Id = "3", Speaker = "说话人 17", Text = "好的" },
+            new() { Id = "4", Speaker = "说话人 2", Text = "我是另一位" },
+            new() { Id = "5", Speaker = "张三", Text = "本来就是我" }
+        };
+
+        int changed = VoiceprintLibrary.MergeSpeakerLabels(segments, ["说话人 15", "说话人 16", "说话人 17"], "张三");
+
+        Assert.Equal(3, changed);
+        Assert.Equal(4, segments.Count(s => s.Speaker == "张三"));
+        Assert.Equal(1, segments.Count(s => s.Speaker == "说话人 2"));
     }
 }

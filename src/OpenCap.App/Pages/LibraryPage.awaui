@@ -116,8 +116,8 @@
                     <!-- Resizable Vertical Split: Drag divider down for a larger video screen, up for more transcript -->
                     <LibraryPlayerSplit SplitEnabled="@showVideoStage"
                                         Ratio="@_playerSplitRatio.Value"
-                                        MinRatio="0.22"
-                                        MaxRatio="0.78"
+                                        MinRatio="0.34"
+                                        MaxRatio="0.76"
                                         RatioChanged="@(v => _playerSplitRatio.Value = v)"
                                         Class="flex-1 min-h-0">
                         @if (hasMedia)
@@ -155,8 +155,8 @@
                                 @if (!string.IsNullOrWhiteSpace(_mediaError.Value))
                                 {
                                     <div class="oc-media-error-bar">
-                                        <text class="text-xs oc-grow">播放遇到问题：@_mediaError.Value</text>
-                                        <div class="oc-row-tight">
+                                        <text class="text-xs oc-grow oc-truncate">播放遇到问题：@_mediaError.Value</text>
+                                        <div class="oc-row-tight shrink-0">
                                             <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => RetryPlayback())">
                                                 <Icon Document="@ArcIcons.RefreshCw" Size="12px" />
                                                 <text>重试</text>
@@ -197,7 +197,7 @@
                                                          Revision="@_rev.Value"
                                                          OnSeek="@SeekToSeconds" />
 
-                                <div class="oc-row-wrap gap-x-2 gap-y-1">
+                                <div class="oc-player-transport">
                                     <div class="oc-row-tight">
                                         <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => SeekRelative(-5))">
                                             <Icon Document="@ArcIcons.RotateCcw" Size="12px" />
@@ -630,9 +630,58 @@
                                         var vpPickOptions = knownVps
                                             .Select(v => new SelectOption(v.Name, $"绑定音色：{v.Name}"))
                                             .ToArray();
+                                        HashSet<string> presetIds = State.Recorder.SelectedVoiceprintIds.Value;
+                                        HashSet<string> selSpeakers = _selectedSpeakers.Value;
+                                        string mergeTarget = _mergeTargetName.Value;
 
                                         <div class="oc-col max-w-3xl">
-                                            <text class="oc-caption">提示：把「说话人 1」改成真实姓名、或直接从右侧下拉框绑定音色库已有成员，都会自动记住/融合声纹，以后录制进来自动认出！</text>
+                                            @if (presetIds.Count > 0 && knownVps.Count > 0)
+                                            {
+                                                <div class="oc-row-wrap">
+                                                    <Switch Label="@($"仅匹配首页勾选的预设参会人（{presetIds.Count} 人）")"
+                                                            Checked="@_usePresetAttendeesOnly.Value"
+                                                            CheckedChanged="@(v => _usePresetAttendeesOnly.Value = v)" />
+                                                </div>
+                                            }
+
+                                            @if (selSpeakers.Count > 0)
+                                            {
+                                                <div class="oc-model-row oc-row-wrap">
+                                                    <Badge Variant="BadgeVariant.Accent">@($"已选 {selSpeakers.Count} 个")</Badge>
+                                                    <Input Value="@mergeTarget"
+                                                           ValueChanged="@(v => _mergeTargetName.Value = v)"
+                                                           Placeholder="合并后的真实姓名（如 张三）"
+                                                           Size="ControlSize.Small"
+                                                           Class="flex-1 min-w-40" />
+                                                    @if (vpPickOptions.Length > 0)
+                                                    {
+                                                        <Select Size="ControlSize.Small"
+                                                                Disabled="@busy"
+                                                                Options="@vpPickOptions"
+                                                                Value="@(knownVps.Any(v => string.Equals(v.Name, mergeTarget.Trim(), StringComparison.OrdinalIgnoreCase)) ? mergeTarget.Trim() : "")"
+                                                                ValueChanged="@(picked => _mergeTargetName.Value = picked)"
+                                                                Placeholder="从音色库选人…"
+                                                                Class="w-36" />
+                                                    }
+                                                    <Button Variant="ButtonVariant.Primary"
+                                                            Size="ControlSize.Small"
+                                                            Disabled="@(busy || string.IsNullOrWhiteSpace(mergeTarget))"
+                                                            OnClick="@(e => _ = MergeAndEnrollSelectedSpeakersAsync(detail, spkModels.FirstOrDefault()))">
+                                                        <Icon Document="@ArcIcons.Users" Size="13px" />
+                                                        <text>@(selSpeakers.Count > 1 ? $"合并并存入音色库 ({selSpeakers.Count})" : "改名并存入音色库")</text>
+                                                    </Button>
+                                                    <Button Variant="ButtonVariant.Ghost"
+                                                            Size="ControlSize.Small"
+                                                            OnClick="@(_ => { _selectedSpeakers.Value = []; _mergeTargetName.Value = ""; })">
+                                                        <text>取消</text>
+                                                    </Button>
+                                                </div>
+                                            }
+                                            else
+                                            {
+                                                <text class="oc-caption">提示：勾选多个误拆的说话人（如 说话人 15、16、17）可一键合并为同一人并融合录入音色库；也可直接改名或从右侧下拉框绑定已有音色，下次录制自动识别！</text>
+                                            }
+
                                             @foreach (var grp in speakerGroups)
                                             {
                                                 string spk = grp.Key;
@@ -642,7 +691,11 @@
                                                     .Take(2)
                                                     .Select(s => s.Text.Length > 26 ? s.Text[..26] + "…" : s.Text));
                                                 bool enrolled = knownVps.Any(v => string.Equals(v.Name, spk, StringComparison.OrdinalIgnoreCase));
+                                                bool isChecked = selSpeakers.Contains(spk);
                                                 <div @key="spk" class="oc-model-row">
+                                                    <Checkbox Checked="@isChecked"
+                                                              Disabled="@busy"
+                                                              CheckedChanged="@(chk => ToggleSelectedSpeaker(spk, chk))" />
                                                     <div class="@SpeakerPalette.PillClass(spk)">
                                                         <text>@spk</text>
                                                     </div>
@@ -826,7 +879,7 @@
     private readonly State<double> _volume = new(100);
     private readonly State<bool> _followPlayback = new(true);
     private readonly State<bool> _showSubtitles = new(true);
-    private readonly State<double> _playerSplitRatio = new(0.40);
+    private readonly State<double> _playerSplitRatio = new(0.46);
     private readonly State<bool> _hasSidecarSrt = new(false);
     private readonly State<bool> _showVideo = new(true);
     private readonly State<bool> _modalOpen = new(false);
@@ -840,6 +893,9 @@
     private readonly State<bool> _editSummary = new(false);
     private readonly State<int> _speakerCount = new(0);
     private readonly State<bool> _diarizeAllTracks = new(true);
+    private readonly State<bool> _usePresetAttendeesOnly = new(false);
+    private readonly State<HashSet<string>> _selectedSpeakers = new([]);
+    private readonly State<string> _mergeTargetName = new("");
     private readonly State<List<string>> _spliceClips = new([]);
     private readonly State<IReadOnlyList<ChatMessage>> _chatMessages = new([]);
 
@@ -933,6 +989,9 @@
             bool hasSnap = State.Store.LoadCorrectionSnapshot(meta) is not null;
             string mediaPath = meta.MediaPath;
             bool hasFile = !string.IsNullOrWhiteSpace(mediaPath) && File.Exists(mediaPath);
+            string playablePath = hasFile
+                ? WindowsMediaPathResolver.ResolvePlayablePath(mediaPath, State.Settings.LibraryDir)
+                : "";
             bool hasDual = File.Exists(Path.Combine(meta.FolderPath, "tracks", "system.m4a"))
                 || File.Exists(Path.Combine(meta.FolderPath, "system.m4a"));
 
@@ -952,6 +1011,8 @@
                     _editingSegId.Value = "";
                     _txQuery.Value = "";
                     _txFilter.Value = "all";
+                    _selectedSpeakers.Value = [];
+                    _mergeTargetName.Value = "";
                     _activeSegId.Value = ResolveActiveSegment(loadedDetail, 0)?.Id ?? "";
                     _hasSidecarSrt.Value = hasSrt;
                     _isPlaying.Value = false;
@@ -967,7 +1028,8 @@
                     _waveformPeaks.Value = [];
                     _chatMessages.Value = [];
                     // Single ownership path: <Video> / <Audio> loads via Source (never double-call OpenFile here!)
-                    _mediaSource.Value = hasFile ? MediaSource.FromFile(mediaPath) : null;
+                    // Uses an ASCII NTFS hardlink/cache path on Windows to bypass AwAUI.Media.Win32 UTF-8 URI bug (0x80070003).
+                    _mediaSource.Value = hasFile ? MediaSource.FromFile(playablePath) : null;
                     _rev.Value++;
                 });
             });
@@ -1864,19 +1926,28 @@
         {
             string localUser = string.IsNullOrWhiteSpace(State.Settings.LocalUserSpeakerName)
                 ? "我" : State.Settings.LocalUserSpeakerName.Trim();
-            IReadOnlyList<VoiceprintProfile> knownVoices = State.Voiceprints.GetSnapshot();
+            IReadOnlyList<VoiceprintProfile> allVoices = State.Voiceprints.GetSnapshot();
+            HashSet<string> presetIds = State.Recorder.SelectedVoiceprintIds.Peek();
+            IReadOnlyList<VoiceprintProfile> knownVoices = _usePresetAttendeesOnly.Value && presetIds.Count > 0
+                ? allVoices.Where(v => presetIds.Contains(v.Id)).ToArray()
+                : allVoices;
+            int requestedCount = _speakerCount.Value > 0
+                ? _speakerCount.Value
+                : State.Recorder.ExpectedSpeakerCount.Peek();
             List<SimpleSpeakerRunner.SpeakerSegmentTurn> turns = await SimpleSpeakerRunner.RunOnSystemTrackAsync(
                 detail.Meta.FolderPath,
                 model,
                 detail.Segments,
                 localUserName: localUser,
-                speakerCount: _speakerCount.Value,
+                speakerCount: requestedCount,
                 threshold: 0.55f,
                 progress: new Progress<string>(m => UiDispatcher.Post(() => _status.Value = m)),
                 cancellationToken: cts.Token,
                 knownProfiles: knownVoices,
                 includeAllTracks: _diarizeAllTracks.Value);
 
+            _selectedSpeakers.Value = [];
+            _mergeTargetName.Value = "";
             State.Store.SaveTranscript(detail.Meta, detail.Segments);
             int distinct = detail.Segments.Select(s => s.Speaker).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().Count();
             _status.Value = $"说话人分析完成！共识别 {distinct} 位发言人（已对照音色库 {knownVoices.Count} 人）。";
@@ -1886,6 +1957,64 @@
         catch (OperationCanceledException) { _status.Value = "已取消说话人分析。"; }
         catch (Exception ex) { _status.Value = "说话人分析失败：" + ex.Message; }
         finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
+    }
+
+    private void ToggleSelectedSpeaker(string speaker, bool isChecked)
+    {
+        var next = new HashSet<string>(_selectedSpeakers.Peek(), StringComparer.Ordinal);
+        if (isChecked) next.Add(speaker); else next.Remove(speaker);
+        _selectedSpeakers.Value = next;
+        if (isChecked && string.IsNullOrWhiteSpace(_mergeTargetName.Peek()) && !speaker.StartsWith("说话人", StringComparison.Ordinal))
+            _mergeTargetName.Value = speaker;
+    }
+
+    private async Task MergeAndEnrollSelectedSpeakersAsync(MeetingDetail detail, InstalledSpeakerModels? model)
+    {
+        string targetName = (_mergeTargetName.Value ?? "").Trim();
+        string[] selected = _selectedSpeakers.Value.ToArray();
+        if (string.IsNullOrEmpty(targetName) || selected.Length == 0) return;
+
+        // Capture combined audio ranges from all merged speakers before mutating labels.
+        var selectedSet = new HashSet<string>(selected, StringComparer.Ordinal);
+        var combinedRanges = detail.Segments
+            .Where(s => selectedSet.Contains(s.Speaker) && s.EndMs > s.StartMs)
+            .Select(s => (s.StartMs, s.EndMs))
+            .ToList();
+
+        int changed = VoiceprintLibrary.MergeSpeakerLabels(detail.Segments, selected, targetName);
+        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        _selectedSpeakers.Value = [];
+        _mergeTargetName.Value = "";
+        _rev.Value++;
+
+        if (model is not null && combinedRanges.Count > 0 && !string.IsNullOrWhiteSpace(detail.Meta.MediaPath)
+            && File.Exists(detail.Meta.MediaPath) && !targetName.StartsWith("说话人", StringComparison.Ordinal))
+        {
+            _busy.Value = true;
+            try
+            {
+                float[] emb = await VoiceprintService.ExtractFromMediaAsync(detail.Meta.MediaPath, model, combinedRanges);
+                VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(
+                    targetName,
+                    emb,
+                    model.EmbeddingFileName,
+                    $"合并自「{detail.Meta.Title}」（{string.Join("、", selected)}）");
+                State.RefreshVoiceprints();
+                _status.Value = $"已将 {selected.Length} 个说话人（{changed} 句）合并为「{saved.Name}」，并融合写入音色库（{saved.SampleCount} 次样本）！";
+                AppHost.Toast("合并并录入音色成功", $"已合并 {selected.Length} 个标签为「{saved.Name}」，下次录制自动识别。", ToastTone.Success);
+            }
+            catch (Exception ex)
+            {
+                _status.Value = $"已将 {selected.Length} 个说话人合并为「{targetName}」（音色提取跳过：{ex.Message}）。";
+                AppHost.Toast("已完成说话人合并", $"音色库未更新：{ex.Message}", ToastTone.Warning);
+            }
+            finally { _busy.Value = false; _rev.Value++; }
+        }
+        else
+        {
+            _status.Value = $"已将 {selected.Length} 个说话人（{changed} 句）合并为「{targetName}」。";
+            AppHost.Toast("已完成说话人合并", $"已更新 {changed} 句发言人标签。", ToastTone.Success);
+        }
     }
 
     private void RenameSpeaker(MeetingDetail detail, string oldName, string newName)
@@ -1980,6 +2109,7 @@
         _confirmDeleteMeta.Value = null;
         try { _media.Stop(); } catch { }
         try { _audioMedia.Stop(); } catch { }
+        WindowsMediaPathResolver.RemoveCachedLinks(meta.MediaPath, State.Settings.LibraryDir);
         State.Store.DeleteMeeting(meta);
         _detail = null;
         _loadedFolder = "";

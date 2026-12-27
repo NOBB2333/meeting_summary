@@ -223,14 +223,13 @@ public sealed class AppState : IDisposable
         AppThemeController.ThemeChanged += OnThemeChanged;
         AppHost.HostAttached += OnHostAttached;
 
-        // Kick off disk catalog scan + background ASR model warm-up off the UI thread (zero Keychain popups!)
+        // Kick off lightweight disk catalog scan off the UI thread (zero Keychain popups, zero ONNX model preloading!).
         _ = Task.Run(async () =>
         {
             try { await Secrets.InitializeAndMigrateAsync(Settings); } catch { }
             await RefreshModelCatalogAsync();
             RefreshLibrary();
             Updater.ScheduleStartupCheck();
-            await Recorder.WarmUpAsrModelAsync();
         });
     }
 

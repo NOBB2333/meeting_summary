@@ -93,10 +93,10 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
     }
 
     public string EvidencePath { get; }
-    public OfflineModelIdentity Identity => _sharedScheduler?.Identity ?? _model!.Identity;
-    public string PunctuationEffective => _sharedScheduler?.PunctuationEffective ?? _model!.PunctuationEffective;
-    public string? PunctuationModelSha256 => _sharedScheduler?.PunctuationModelSha256 ?? _model!.PunctuationModelSha256;
-    public string StreamingPunctuationEffective => _sharedScheduler?.StreamingPunctuationEffective ?? _model!.StreamingPunctuationEffective;
+    public OfflineModelIdentity Identity => _sharedScheduler is not null ? _sharedScheduler.Identity : _model!.Identity;
+    public string PunctuationEffective => _sharedScheduler is not null ? _sharedScheduler.PunctuationEffective : _model!.PunctuationEffective;
+    public string? PunctuationModelSha256 => _sharedScheduler is not null ? _sharedScheduler.PunctuationModelSha256 : _model!.PunctuationModelSha256;
+    public string StreamingPunctuationEffective => _sharedScheduler is not null ? _sharedScheduler.StreamingPunctuationEffective : _model!.StreamingPunctuationEffective;
     public string PunctuateOnline(string text) => _sharedScheduler is not null
         ? _sharedScheduler.PunctuateText(text, _cancellation.Token)
         : _model!.PunctuateOnline(text, _cancellation.Token);

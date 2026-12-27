@@ -129,11 +129,11 @@
                 <!-- Right: Audio Sources, Meters, Interactive AEC/Denoise, Quality, ASR Config & Primary Action -->
                 <div class="oc-rec-pane-right">
                     <div class="oc-rec-config-card">
-                        <div class="oc-col gap-3">
+                        <div class="oc-col gap-2.5 min-w-0">
                             <!-- Audio Sources + Zero-Rebuild Live Meters + Interactive WebRTC AEC3 / Denoise -->
                             <div class="oc-rec-subcard">
-                                <div class="oc-row justify-between">
-                                    <text class="oc-h2">声音来源（录中可随时开关）</text>
+                                <div class="oc-row justify-between min-w-0">
+                                    <text class="oc-h2 oc-truncate">声音来源（录中可随时开关）</text>
                                     <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _showGuide.Value = true)">
                                         <Icon Document="@ArcIcons.Sparkles" Size="13px" />
                                         <text>新手怎么选？</text>
@@ -152,17 +152,31 @@
                                         CheckedChanged="@OnMicAudioChanged" />
                                 <DualAudioMeterLeaf Engine="@r" Track="mic" />
 
-                                <div class="oc-row justify-between">
+                                <div class="oc-row justify-between min-w-0">
                                     <Switch Label="麦克风多人声纹分人（关=标「我」）"
                                             Checked="@(cfg.MicSpeakerMode == MicSpeakerMode.MultiPersonRoom)"
                                             Disabled="@isBusy"
-                                            CheckedChanged="@OnMicMultiSpeakerChanged" />
+                                            CheckedChanged="@OnMicMultiSpeakerChanged"
+                                            Class="min-w-0 flex-1" />
                                     <Button Variant="ButtonVariant.Ghost"
                                             Size="ControlSize.Small"
+                                            Class="shrink-0"
                                             OnClick="@(_ => { State.PendingSettingsTab = "voiceprints"; State.ActivePage.Value = StudioPage.Settings; })">
                                         <Icon Document="@ArcIcons.Users" Size="13px" />
                                         <text>@($"音色库({State.VoiceprintProfiles.Value.Count})")</text>
                                     </Button>
+                                </div>
+
+                                <div class="oc-row justify-between min-w-0">
+                                    <text class="oc-caption oc-truncate">预设参会人数（0=自动，防拆成多人）</text>
+                                    <NumberField Value="@r.ExpectedSpeakerCount.Value"
+                                                 ValueChanged="@(v => r.ExpectedSpeakerCount.Value = Math.Clamp((int)Math.Round(v), 0, 20))"
+                                                 Min="0"
+                                                 Max="20"
+                                                 Step="1"
+                                                 ShowSteppers="true"
+                                                 Size="ControlSize.Small"
+                                                 Class="w-24 shrink-0" />
                                 </div>
 
                                 @if (State.VoiceprintProfiles.Value.Count > 0)
@@ -207,34 +221,37 @@
                             <!-- Quality + Resolution + Single Clean ASR Channel Selector -->
                             <div class="oc-rec-subcard">
                                 <div class="oc-rec-grid-2">
-                                    <div class="oc-col-tight gap-1">
-                                        <text class="oc-field-label">录制分辨率（4K 屏推荐 1080p）</text>
+                                    <div class="oc-col-tight gap-1 min-w-0">
+                                        <text class="oc-field-label oc-truncate">分辨率（推荐 1080p）</text>
                                         <Select Size="ControlSize.Small"
                                                 Disabled="@isRec"
                                                 Options="@_resolutionOptions"
                                                 Value="@cfg.ResolutionPreset"
-                                                ValueChanged="@OnResolutionChanged" />
+                                                ValueChanged="@OnResolutionChanged"
+                                                Class="w-full min-w-0" />
                                     </div>
-                                    <div class="oc-col-tight gap-1">
-                                        <text class="oc-field-label">帧率画质（推荐 15fps）</text>
+                                    <div class="oc-col-tight gap-1 min-w-0">
+                                        <text class="oc-field-label oc-truncate">帧率（推荐 15fps）</text>
                                         <Select Size="ControlSize.Small"
                                                 Disabled="@isRec"
                                                 Options="@_qualityOptions"
                                                 Value="@cfg.QualityPreset"
-                                                ValueChanged="@OnQualityChanged" />
+                                                ValueChanged="@OnQualityChanged"
+                                                Class="w-full min-w-0" />
                                     </div>
                                 </div>
 
-                                <div class="oc-col-tight gap-1.5">
-                                    <text class="oc-field-label">语音转写方案（录中可切换，自动衔接不丢稿）</text>
+                                <div class="oc-col-tight gap-1.5 min-w-0">
+                                    <text class="oc-field-label oc-truncate">语音转写方案（录中可切换，自动衔接不丢稿）</text>
                                     <Select Size="ControlSize.Small"
                                             Disabled="@isBusy"
                                             Options="@_asrOptions"
                                             Value="@cfg.AsrMode"
-                                            ValueChanged="@OnAsrModeChanged" />
+                                            ValueChanged="@OnAsrModeChanged"
+                                            Class="w-full min-w-0" />
                                 </div>
 
-                                <text class="oc-caption">@(string.IsNullOrWhiteSpace(r.ActiveModelSummary.Value) ? r.PipelineDetail.Value : r.ActiveModelSummary.Value)</text>
+                                <text class="oc-caption oc-truncate">@(string.IsNullOrWhiteSpace(r.ActiveModelSummary.Value) ? r.PipelineDetail.Value : r.ActiveModelSummary.Value)</text>
                             </div>
 
                             @if (!string.IsNullOrWhiteSpace(r.Status.Value))

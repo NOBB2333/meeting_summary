@@ -148,44 +148,39 @@
             <div class="oc-topbar-right">
                 @if (isRec)
                 {
-                    <div class="oc-pill oc-pill-rec">
+                    <div class="oc-pill oc-pill-rec cursor-pointer" @onclick="@(() => State.ActivePage.Value = StudioPage.Record)">
                         <StatusDot Tone="@(isPaused ? StatusDotTone.Warning : StatusDotTone.Danger)" Pulse="@(!isPaused)" Size="StatusDotSize.Sm" ShowLabel="false" />
-                        <text>@(isPaused ? "录制已暂停" : "共享时钟录制中")</text>
+                        <text>@(isPaused ? $"录制已暂停 · {State.Recorder.DurationText.Value}" : $"录制中 · {State.Recorder.DurationText.Value}")</text>
                     </div>
                 }
                 else if (State.Recorder.IsListeningOnly.Value)
                 {
-                    <div class="oc-pill">
+                    <div class="oc-pill cursor-pointer" @onclick="@(() => State.ActivePage.Value = StudioPage.Record)">
                         <StatusDot Tone="StatusDotTone.Success" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
-                        <text>实时听写中（不录文件）</text>
+                        <text>实时字幕中</text>
                     </div>
                 }
                 else
                 {
-                    bool warmReady = State.Recorder.AsrWarmReady.Value;
                     string asrMode = State.Settings.AsrMode;
                     bool isCloud = string.Equals(asrMode, "cloud", StringComparison.OrdinalIgnoreCase);
                     bool isOff = string.Equals(asrMode, "off", StringComparison.OrdinalIgnoreCase);
                     bool hasLocal = State.OfflineModels.Value.Count > 0 || State.OnlineModels.Value.Count > 0;
-                    string asrHint = warmReady
-                        ? "模型已预热 ✓"
-                        : isCloud
-                            ? "云端转写"
-                            : isOff
-                                ? "仅录制（未开转写）"
-                                : hasLocal
-                                    ? "模型按需/预热中"
-                                    : "未安装本地模型";
-                    StatusDotTone dotTone = warmReady
-                        ? StatusDotTone.Success
-                        : isCloud
-                            ? StatusDotTone.Success
-                            : hasLocal && !isOff
-                                ? StatusDotTone.Warning
-                                : StatusDotTone.Neutral;
-                    <div class="oc-pill">
+                    string statusText = isCloud
+                        ? "云端转写（未开启）"
+                        : isOff
+                            ? "仅录制（未开字幕）"
+                            : !hasLocal
+                                ? "未安装模型"
+                                : "未开启实时字幕";
+                    StatusDotTone dotTone = isCloud
+                        ? StatusDotTone.Neutral
+                        : !hasLocal && !isOff
+                            ? StatusDotTone.Warning
+                            : StatusDotTone.Neutral;
+                    <div class="oc-pill cursor-pointer" @onclick="@(() => { State.PendingSettingsTab = "models"; State.ActivePage.Value = StudioPage.Settings; })">
                         <StatusDot Tone="@dotTone" Size="StatusDotSize.Sm" ShowLabel="false" />
-                        <text>@asrHint · AEC: @State.Recorder.ActiveAecBackend.Value</text>
+                        <text>@statusText</text>
                     </div>
                 }
             </div>
