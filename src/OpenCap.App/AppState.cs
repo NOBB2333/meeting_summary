@@ -83,17 +83,37 @@ public static class AppHost
     public static async Task<bool> OpenPathAsync(string path, bool revealInFileManager = false)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
-        if (Platform?.Launcher is not { IsSupported: true } launcher) return false;
+        if (Platform?.Launcher is not { IsSupported: true } launcher)
+        {
+            Toast("当前平台不支持打开外部路径", path, ToastTone.Warning);
+            return false;
+        }
         try
         {
-            if (revealInFileManager || Directory.Exists(path))
-                return await launcher.RevealAsync(path);
-            if (Uri.TryCreate(path, UriKind.Absolute, out Uri? uri))
-                return await launcher.LaunchUriAsync(uri);
-            return await launcher.RevealAsync(path);
+            bool ok;
+            if (revealInFileManager)
+                ok = await launcher.RevealAsync(path);
+            else if (Directory.Exists(path) && Platform?.Files is { IsSupported: true } filesForDir)
+            {
+                StorageFolder? folder = await filesForDir.TryGetFolderFromPathAsync(path);
+                ok = folder is not null ? await launcher.LaunchFolderAsync(folder) : await launcher.RevealAsync(path);
+            }
+            else if (File.Exists(path) && Platform?.Files is { IsSupported: true } filesForFile)
+            {
+                StorageFile? file = await filesForFile.TryGetFileFromPathAsync(path);
+                ok = file is not null ? await launcher.LaunchFileAsync(file) : await launcher.RevealAsync(path);
+            }
+            else if (Uri.TryCreate(path, UriKind.Absolute, out Uri? uri))
+                ok = await launcher.LaunchUriAsync(uri);
+            else
+                ok = await launcher.RevealAsync(path);
+
+            if (!ok) Toast("未能打开路径", path, ToastTone.Warning);
+            return ok;
         }
-        catch
+        catch (Exception ex)
         {
+            Toast("打开路径失败", ex.Message, ToastTone.Warning);
             return false;
         }
     }

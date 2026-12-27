@@ -112,7 +112,7 @@
         <div class="oc-rail-footer">
             @if (!compact)
             {
-                <div class="oc-model-chip" @onclick="@(() => State.ActivePage.Value = StudioPage.Settings)">
+                <div class="oc-model-chip" @onclick="@(() => { State.PendingSettingsTab = "models"; State.ActivePage.Value = StudioPage.Settings; })">
                     <div class="oc-row-tight">
                         <StatusDot Tone="@(cat.TotalInstalled > 0 ? StatusDotTone.Success : StatusDotTone.Warning)" Size="StatusDotSize.Sm" ShowLabel="false" />
                         <text class="oc-h2 text-xs">本地模型健康</text>
@@ -162,9 +162,30 @@
                 }
                 else
                 {
+                    bool warmReady = State.Recorder.AsrWarmReady.Value;
+                    string asrMode = State.Settings.AsrMode;
+                    bool isCloud = string.Equals(asrMode, "cloud", StringComparison.OrdinalIgnoreCase);
+                    bool isOff = string.Equals(asrMode, "off", StringComparison.OrdinalIgnoreCase);
+                    bool hasLocal = State.OfflineModels.Value.Count > 0 || State.OnlineModels.Value.Count > 0;
+                    string asrHint = warmReady
+                        ? "模型已预热 ✓"
+                        : isCloud
+                            ? "云端转写"
+                            : isOff
+                                ? "仅录制（未开转写）"
+                                : hasLocal
+                                    ? "模型按需/预热中"
+                                    : "未安装本地模型";
+                    StatusDotTone dotTone = warmReady
+                        ? StatusDotTone.Success
+                        : isCloud
+                            ? StatusDotTone.Success
+                            : hasLocal && !isOff
+                                ? StatusDotTone.Warning
+                                : StatusDotTone.Neutral;
                     <div class="oc-pill">
-                        <StatusDot Tone="StatusDotTone.Success" Size="StatusDotSize.Sm" ShowLabel="false" />
-                        <text>@(State.Recorder.AsrWarmReady.Value ? "模型已预热 ✓" : "模型预热中") · AEC: @State.Recorder.ActiveAecBackend.Value</text>
+                        <StatusDot Tone="@dotTone" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>@asrHint · AEC: @State.Recorder.ActiveAecBackend.Value</text>
                     </div>
                 }
             </div>

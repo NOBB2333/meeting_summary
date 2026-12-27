@@ -93,7 +93,7 @@
                     {
                         <text class="oc-caption oc-grow">尚未安装本地离线模型，请前往模型中心下载。</text>
                     }
-                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.ActivePage.Value = StudioPage.Settings)">
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => { State.PendingSettingsTab = "models"; State.ActivePage.Value = StudioPage.Settings; })">
                         <Icon Document="@ArcIcons.Download" Size="13px" />
                         <text>模型中心</text>
                     </Button>
@@ -321,9 +321,18 @@
 
     private void OnDropFilesChanged(IReadOnlyList<DroppedFileInfo> files)
     {
-        _dropFiles.Value = files;
         var existingPaths = files.Select(f => f.Name).Where(File.Exists).ToList();
-        if (existingPaths.Count > 0) AddPaths(existingPaths);
+        if (existingPaths.Count > 0)
+        {
+            AddPaths(existingPaths);
+            return;
+        }
+        if (files.Count > 0)
+        {
+            AppHost.Toast("未能读取拖拽文件的完整路径", "当前组件拖拽仅返回文件名，请点击「Browse files」选择音视频文件。", ToastTone.Warning);
+        }
+        // Keep _dropFiles strictly synced with accepted _queue entries (no phantom rows)
+        AddPaths([]);
     }
 
     private async Task BrowseFilesAsync()

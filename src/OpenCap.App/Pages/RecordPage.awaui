@@ -192,7 +192,7 @@
                                             CheckedChanged="@OnAecToggled" />
                                     <Button Variant="@(cfg.Dsp.EnableAec ? ButtonVariant.Primary : ButtonVariant.Secondary)"
                                             Size="ControlSize.Small"
-                                            OnClick="@(_ => State.ActivePage.Value = StudioPage.Settings)">
+                                            OnClick="@(_ => { State.PendingSettingsTab = "dsp"; State.ActivePage.Value = StudioPage.Settings; })">
                                         <text>@aecName</text>
                                     </Button>
                                     <Button Variant="ButtonVariant.Secondary"
@@ -291,7 +291,7 @@
                                 {
                                     <div class="oc-row justify-between">
                                         <text class="oc-caption">全局快捷键（支持冲突检测）</text>
-                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => State.ActivePage.Value = StudioPage.Settings)">
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => { State.PendingSettingsTab = "record"; State.ActivePage.Value = StudioPage.Settings; })">
                                             <text class="oc-mono text-xs">@cfg.HotkeyRecord</text>
                                         </Button>
                                     </div>
@@ -861,13 +861,25 @@
         RecordingEngine r = State.Recorder;
         if (r.Mode.Value != 3 && (!State.Capture.ScreenRecorder.HasPermission || r.SelectedTarget.Value is null))
         {
-            _ = State.Capture.ScreenRecorder.RequestPermission();
-            await r.RefreshTargetsAsync();
-            if (!State.Capture.ScreenRecorder.HasPermission || r.SelectedTarget.Value is null)
+            if (OperatingSystem.IsMacOS())
             {
-                _showPermissionGuide.Value = true;
-                State.Capture.OpenScreenPermissionSettings();
-                return;
+                _ = State.Capture.ScreenRecorder.RequestPermission();
+                await r.RefreshTargetsAsync();
+                if (!State.Capture.ScreenRecorder.HasPermission || r.SelectedTarget.Value is null)
+                {
+                    _showPermissionGuide.Value = true;
+                    State.Capture.OpenScreenPermissionSettings();
+                    return;
+                }
+            }
+            else
+            {
+                await r.RefreshTargetsAsync();
+                if (r.SelectedTarget.Value is null)
+                {
+                    AppHost.Toast("未检测到可录制的画面", "请点击「刷新」重试，或切换为「仅录音」模式继续。", ToastTone.Warning);
+                    return;
+                }
             }
         }
         await r.StartAsync();

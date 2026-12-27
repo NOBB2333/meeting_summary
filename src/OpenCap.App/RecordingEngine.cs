@@ -879,7 +879,7 @@ public sealed class RecordingEngine : IDisposable
         LiveTopics.Value = [];
         LiveSummary.Value = "";
         LiveTopicStatus.Value = "等待足够讨论内容后按话题增量提炼";
-        MeetingNotes = "";
+        // Preserve MeetingNotes if the user pre-typed agenda/notes before clicking Start
         SwitchCount.Value = 0;
         _startedAt = DateTime.Now;
         _anchorUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1841,17 +1841,24 @@ public sealed class RecordingEngine : IDisposable
         try
         {
             List<SimpleSegment> segs = _liveMap.Values.OrderBy(s => s.StartMs).ToList();
-            int changed = await AiTranscriptCorrector.CorrectAsync(_settings, _secrets, null, null, segs);
+            Dictionary<string, string> beforeTexts = segs.ToDictionary(s => s.Id, s => s.Text, StringComparer.Ordinal);
+            MeetingMeta? persistTarget = !IsRecording.Peek() ? LastSavedMeeting.Peek() : null;
+            int changed = await AiTranscriptCorrector.CorrectAsync(_settings, _secrets, persistTarget is null ? null : _store, persistTarget, segs);
             if (changed > 0)
             {
+                if (persistTarget is not null)
+                {
+                    try { _store.SaveTranscript(persistTarget, segs); } catch { }
+                }
                 foreach (SimpleSegment s in segs)
                 {
-                    if (_liveStateMap.ContainsKey(s.Id))
+                    if (_liveStateMap.ContainsKey(s.Id) && beforeTexts.TryGetValue(s.Id, out string? oldText) && oldText != s.Text)
                         _liveStateMap[s.Id] = "AI 整篇精校 ✓";
                 }
                 LiveSegments.Value = segs.ToList();
                 LiveBadges.Value = new Dictionary<string, string>(_liveStateMap);
-                AppHost.Toast("整篇 AI 校对完成", $"共上下文修订 {changed} 处同音/术语偏差（统一合并调用，非逐句）。", ToastTone.Success);
+                string savedHint = persistTarget is not null ? "，已同步保存至会议库" : "";
+                AppHost.Toast("整篇 AI 校对完成", $"共上下文修订 {changed} 处同音/术语偏差（统一合并调用，非逐句）{savedHint}。", ToastTone.Success);
             }
             else
             {

@@ -25,6 +25,7 @@ public sealed partial class VirtualizedTranscriptEditor : Component
     public Action<SimpleSegment, bool>? OnToggleKeep { get; set; }
     public Action<SimpleSegment>? OnSeekToSegment { get; set; }
     public Action<SimpleSegment>? OnBeginEdit { get; set; }
+    public Action<SimpleSegment>? OnCopySegment { get; set; }
     public Action<string>? OnEditDraftChanged { get; set; }
     public Action<SimpleSegment>? OnCommitEdit { get; set; }
     public Action? OnCancelEdit { get; set; }
@@ -49,6 +50,7 @@ public sealed partial class VirtualizedTranscriptEditor : Component
         OnToggleKeep = o.OnToggleKeep;
         OnSeekToSegment = o.OnSeekToSegment;
         OnBeginEdit = o.OnBeginEdit;
+        OnCopySegment = o.OnCopySegment;
         OnEditDraftChanged = o.OnEditDraftChanged;
         OnCommitEdit = o.OnCommitEdit;
         OnCancelEdit = o.OnCancelEdit;
@@ -181,6 +183,13 @@ public sealed partial class VirtualizedTranscriptEditor : Component
 
         if (!isEditing)
         {
+            rowChildren.Add(new AwA.Arc.Button
+            {
+                Variant = ButtonVariant.Ghost,
+                Size = ControlSize.Small,
+                OnClick = _ => OnCopySegment?.Invoke(seg),
+                Children = [new Icon(ArcIcons.Copy) { Size = "13px" }]
+            });
             rowChildren.Add(new AwA.Arc.Button
             {
                 Variant = ButtonVariant.Ghost,

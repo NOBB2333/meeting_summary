@@ -122,19 +122,52 @@
                                         Class="flex-1 min-h-0">
                         @if (hasMedia)
                         {
+                            MediaController activeMedia = hasVideo ? _media : _audioMedia;
                             <div class="@(showVideoStage ? "oc-player-deck" : "oc-player-deck-compact")">
-                                <div class="@(showVideoStage ? "oc-video-stage" : "hidden")">
-                                    <Video Controller="@_media"
+                                @if (hasVideo)
+                                {
+                                    <div class="@(showVideoStage ? "oc-video-stage" : "hidden")">
+                                        <Video Controller="@_media"
+                                               CreationOptions="@_mediaCreationOptions"
+                                               Source="@_mediaSource.Value"
+                                               Stretch="VideoStretch.Uniform"
+                                               ShowControls="false"
+                                               SuppressNativeView="@(_modalOpen.Value || _confirmDeleteMeta.Value is not null || !showVideoStage)"
+                                               Class="w-full h-full"
+                                               OnStateChanged="@OnMediaStateChanged"
+                                               OnPositionChanged="@OnMediaPositionChanged"
+                                               OnDurationChanged="@OnMediaDurationChanged"
+                                               OnError="@OnMediaError" />
+                                    </div>
+                                }
+                                else
+                                {
+                                    <Audio Controller="@_audioMedia"
+                                           CreationOptions="@_mediaCreationOptions"
                                            Source="@_mediaSource.Value"
-                                           Stretch="VideoStretch.Uniform"
                                            ShowControls="false"
-                                           SuppressNativeView="@(_modalOpen.Value || !showVideoStage)"
-                                           Class="w-full h-full"
                                            OnStateChanged="@OnMediaStateChanged"
                                            OnPositionChanged="@OnMediaPositionChanged"
                                            OnDurationChanged="@OnMediaDurationChanged"
                                            OnError="@OnMediaError" />
-                                </div>
+                                }
+
+                                @if (!string.IsNullOrWhiteSpace(_mediaError.Value))
+                                {
+                                    <div class="oc-media-error-bar">
+                                        <text class="text-xs oc-grow">播放遇到问题：@_mediaError.Value</text>
+                                        <div class="oc-row-tight">
+                                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => RetryPlayback())">
+                                                <Icon Document="@ArcIcons.RefreshCw" Size="12px" />
+                                                <text>重试</text>
+                                            </Button>
+                                            <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(meta.MediaPath, revealInFileManager: false))">
+                                                <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                                <text>用系统播放器打开</text>
+                                            </Button>
+                                        </div>
+                                    </div>
+                                }
 
                                 @if (_showSubtitles.Value && segs.Count > 0)
                                 {
@@ -149,12 +182,12 @@
                                         }
                                         else
                                         {
-                                            <text class="oc-caption">播放至此位置暂无字幕（可拖拽上方分隔线自由放大画面）</text>
+                                            <text class="oc-caption">@(showVideoStage ? "播放至此位置暂无字幕（可拖拽下方分隔线自由放大画面）" : "播放至此位置暂无字幕")</text>
                                         }
                                     </div>
                                 }
 
-                                <InteractiveWaveformLeaf Media="@_media"
+                                <InteractiveWaveformLeaf Media="@activeMedia"
                                                          Peaks="@_waveformPeaks.Value"
                                                          DurationSeconds="@durSec"
                                                          DeletedRanges="@deletedRanges"
@@ -257,13 +290,26 @@
                     {
                         <div class="oc-studio-toolbar">
                             <Badge Variant="BadgeVariant.Outline">@($"保留 {keepCount}/{totalCount}")</Badge>
+                            <CopyButton Text="@BuildSpeakerTranscriptText(segs)"
+                                        Label="复制全文"
+                                        CopiedLabel="已复制"
+                                        Variant="ButtonVariant.Secondary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@(keepCount == 0)" />
                             <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(_ => MarkFillers(detail))">
                                 <Icon Document="@ArcIcons.Eraser" Size="13px" />
                                 <text>标口水词</text>
                             </Button>
+                            @if (delCount > 0)
+                            {
+                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => RestoreAllSegments(detail))">
+                                    <Icon Document="@ArcIcons.Undo2" Size="13px" />
+                                    <text>全部恢复</text>
+                                </Button>
+                            }
                             <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(e => _ = GenerateBilingualAsync(detail))">
                                 <Icon Document="@ArcIcons.Languages" Size="13px" />
-                                <text>双语字幕</text>
+                                <text>双语</text>
                             </Button>
                             <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@(busy || totalCount == 0)" OnClick="@(e => _ = RunContextCorrectAsync(detail))">
                                 <Icon Document="@ArcIcons.Sparkles" Size="13px" />
@@ -284,11 +330,27 @@
                                 <Icon Document="@ArcIcons.Download" Size="13px" />
                                 <text>@(delCount > 0 ? $"导出剪辑(-{delCount})" : "导出剪辑")</text>
                             </Button>
-                            <MenuDropdownButton Label="导出"
+                            <MenuDropdownButton Label="更多"
                                                 Items="@BuildExportMenuItems(detail, hasMedia)"
                                                 Disabled="@busy"
                                                 OpenChanged="@(o => _modalOpen.Value = o)" />
                         </div>
+                        @if (segs.Count > 0)
+                        {
+                            <div class="oc-pane-subbar">
+                                <div class="oc-row-tight oc-grow min-w-0">
+                                    <SearchField Value="@_txQuery.Value"
+                                                 ValueChanged="@(v => { _txQuery.Value = v; _rev.Value++; })"
+                                                 Placeholder="搜索本场逐字稿关键词或说话人…"
+                                                 Size="ControlSize.Small"
+                                                 Class="flex-1 max-w-xs" />
+                                </div>
+                                <SegmentedControl Size="ControlSize.Small"
+                                                  Options="@_txFilterOptions"
+                                                  Value="@_txFilter.Value"
+                                                  ValueChanged="@(v => { _txFilter.Value = v; _rev.Value++; })" />
+                            </div>
+                        }
                     }
 
                     @if (!string.IsNullOrWhiteSpace(_status.Value) && tab == "transcript")
@@ -321,18 +383,32 @@
                             }
                             else
                             {
-                                <VirtualizedTranscriptEditor Segments="@segs"
-                                                             ActiveSegmentId="@_activeSegId.Value"
-                                                             EditingSegmentId="@_editingSegId.Value"
-                                                             EditDraft="@_segTextDraft.Value"
-                                                             FollowPlayback="@_followPlayback.Value"
-                                                             Revision="@_rev.Value"
-                                                             OnToggleKeep="@((s, keep) => ToggleSegmentKeep(detail, s, keep))"
-                                                             OnSeekToSegment="@SeekToSegment"
-                                                             OnBeginEdit="@BeginSegmentEdit"
-                                                             OnEditDraftChanged="@(v => _segTextDraft.Value = v)"
-                                                             OnCommitEdit="@(s => CommitSegmentEdit(detail, s))"
-                                                             OnCancelEdit="@CancelSegmentEdit" />
+                                List<SimpleSegment> filteredSegs = FilterTranscriptSegments(segs);
+                                if (filteredSegs.Count == 0)
+                                {
+                                    <div class="oc-empty">
+                                        <text class="oc-h2">没有匹配的逐字稿句段</text>
+                                        <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => { _txQuery.Value = ""; _txFilter.Value = "all"; _rev.Value++; })">
+                                            <text>清除筛选条件</text>
+                                        </Button>
+                                    </div>
+                                }
+                                else
+                                {
+                                    <VirtualizedTranscriptEditor Segments="@filteredSegs"
+                                                                 ActiveSegmentId="@_activeSegId.Value"
+                                                                 EditingSegmentId="@_editingSegId.Value"
+                                                                 EditDraft="@_segTextDraft.Value"
+                                                                 FollowPlayback="@_followPlayback.Value"
+                                                                 Revision="@_rev.Value"
+                                                                 OnToggleKeep="@((s, keep) => ToggleSegmentKeep(detail, s, keep))"
+                                                                 OnSeekToSegment="@SeekToSegment"
+                                                                 OnCopySegment="@(s => _ = CopySingleSegmentAsync(s))"
+                                                                 OnBeginEdit="@BeginSegmentEdit"
+                                                                 OnEditDraftChanged="@(v => _segTextDraft.Value = v)"
+                                                                 OnCommitEdit="@(s => CommitSegmentEdit(detail, s))"
+                                                                 OnCancelEdit="@CancelSegmentEdit" />
+                                }
                             }
                         }
                         else if (tab == "ai")
@@ -674,12 +750,21 @@
                         }
                         else
                         {
-                            <div class="flex flex-col flex-1 min-h-0 p-4">
-                                <Textarea Value="@detail.Notes"
-                                          ValueChanged="@(v => SaveNotesInline(detail, v))"
-                                          Placeholder="会议个人笔记（实时自动保存至 notes.txt）…"
-                                          Rows="20"
-                                          Class="flex-1 min-h-0" />
+                            <div class="flex flex-col flex-1 min-h-0">
+                                <div class="oc-pane-head">
+                                    <text class="oc-caption">实时自动保存至 notes.txt</text>
+                                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => InsertNoteTimestamp(detail))">
+                                        <Icon Document="@ArcIcons.Clock" Size="12px" />
+                                        <text>+ 时间戳</text>
+                                    </Button>
+                                </div>
+                                <div class="flex flex-col flex-1 min-h-0 p-4">
+                                    <Textarea Value="@detail.Notes"
+                                              ValueChanged="@(v => SaveNotesInline(detail, v))"
+                                              Placeholder="会议个人笔记（实时自动保存至 notes.txt）…"
+                                              Rows="20"
+                                              Class="flex-1 min-h-0" />
+                                </div>
                             </div>
                         }
                     </div>
@@ -688,14 +773,44 @@
                 }
         </div>
     </SplitPanels>
+
+    @if (_confirmDeleteMeta.Value is { } pendingDel)
+    {
+        <div class="oc-modal-backdrop">
+            <div class="oc-modal-dialog p-5 gap-4">
+                <text class="oc-h1">删除会议</text>
+                <text class="oc-caption">确定要永久删除「@pendingDel.Title」及其媒体文件吗？此操作不可撤销。</text>
+                <div class="oc-row justify-end">
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _confirmDeleteMeta.Value = null)">
+                        <text>取消</text>
+                    </Button>
+                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => ExecuteConfirmedDelete(pendingDel))">
+                        <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                        <text>确认删除</text>
+                    </Button>
+                </div>
+            </div>
+        </div>
+    }
 </div>
 
 @code {
     public AppState State { get; set; } = null!;
 
+    private static readonly MediaCreationOptions _mediaCreationOptions = new()
+    {
+        DetachPolicy = MediaDetachPolicy.PauseAndKeepAlive
+    };
     private readonly MediaController _media = new(MediaKind.Video);
+    private readonly MediaController _audioMedia = new(MediaKind.Audio);
+    private MediaController ActiveMedia => _hasVideoMedia.Peek() ? _media : _audioMedia;
+    private readonly State<bool> _hasVideoMedia = new(false);
+    private readonly State<string> _mediaError = new("");
     private readonly State<MediaSource?> _mediaSource = new((MediaSource?)null);
     private readonly State<string> _query = new("");
+    private readonly State<string> _txQuery = new("");
+    private readonly State<string> _txFilter = new("all");
+    private readonly State<MeetingMeta?> _confirmDeleteMeta = new((MeetingMeta?)null);
     private readonly State<string> _groupMode = new("all");
     private readonly State<string> _tab = new("transcript");
     private readonly State<int> _rev = new(0);
@@ -742,6 +857,13 @@
     [
         new("all", "全部"),
         new("month", "按月")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _txFilterOptions =
+    [
+        new("all", "全部"),
+        new("keep", "保留"),
+        new("cut", "已剪除")
     ];
 
     private static readonly IReadOnlyList<SegmentedOption> _studioTabs =
@@ -792,7 +914,9 @@
         _cts?.Cancel();
         _waveCts?.Cancel();
         try { _media.Pause(); } catch { }
+        try { _audioMedia.Pause(); } catch { }
         _media.Dispose();
+        _audioMedia.Dispose();
     }
 
     private void LoadMeeting(MeetingMeta meta)
@@ -818,10 +942,16 @@
             {
                 if (waveCt.IsCancellationRequested) return;
                 _detail = loadedDetail;
+                bool isVideo = hasFile && IsVideoFile(mediaPath);
+                try { _media.Stop(); } catch { }
+                try { _audioMedia.Stop(); } catch { }
                 Reactive.Batch(() =>
                 {
                     _status.Value = "";
+                    _mediaError.Value = "";
                     _editingSegId.Value = "";
+                    _txQuery.Value = "";
+                    _txFilter.Value = "all";
                     _activeSegId.Value = ResolveActiveSegment(loadedDetail, 0)?.Id ?? "";
                     _hasSidecarSrt.Value = hasSrt;
                     _isPlaying.Value = false;
@@ -832,22 +962,14 @@
                     _loopEnabled.Value = false;
                     _hasCorrectionSnapshot.Value = hasSnap;
                     _hasMedia.Value = hasFile;
+                    _hasVideoMedia.Value = isVideo;
                     _hasDualTracks.Value = hasDual;
                     _waveformPeaks.Value = [];
                     _chatMessages.Value = [];
+                    // Single ownership path: <Video> / <Audio> loads via Source (never double-call OpenFile here!)
                     _mediaSource.Value = hasFile ? MediaSource.FromFile(mediaPath) : null;
                     _rev.Value++;
                 });
-
-                if (hasFile)
-                {
-                    try
-                    {
-                        _media.Pause();
-                        _media.OpenFile(mediaPath);
-                    }
-                    catch { }
-                }
             });
 
             if (hasFile && FfmpegCli.IsAvailable)
@@ -958,8 +1080,25 @@
     private void OnMediaStateChanged(MediaStateChangedEventArgs e)
     {
         bool playing = e.CurrentState == MediaPlaybackState.Playing;
-        if (_isPlaying.Peek() != playing)
-            UiDispatcher.Post(() => _isPlaying.Value = playing);
+        if (e.CurrentState is MediaPlaybackState.Ready or MediaPlaybackState.Playing)
+        {
+            ApplyPlaybackParams(ActiveMedia);
+            if (!string.IsNullOrEmpty(_mediaError.Peek()))
+                UiDispatcher.Post(() => _mediaError.Value = "");
+        }
+        UiDispatcher.Post(() =>
+        {
+            _isPlaying.Value = playing;
+            if (e.CurrentState == MediaPlaybackState.Error && string.IsNullOrEmpty(_mediaError.Peek()))
+                _mediaError.Value = ActiveMedia.LastErrorMessage ?? "未知播放错误";
+        });
+    }
+
+    private void ApplyPlaybackParams(MediaController ctrl)
+    {
+        if (double.TryParse(_speedValue.Peek(), NumberStyles.Float, CultureInfo.InvariantCulture, out double rate))
+            try { ctrl.PlaybackRate = rate; } catch { }
+        try { ctrl.Volume = Math.Clamp(_volume.Peek() / 100.0, 0.0, 1.0); } catch { }
     }
 
     private void OnMediaPositionChanged(MediaPositionChangedEventArgs e)
@@ -967,7 +1106,7 @@
         double sec = e.Position.TotalSeconds;
         if (_loopEnabled.Peek() && _loopStartSec.Peek() is { } ls && _loopEndSec.Peek() is { } le && le > ls && sec >= le)
         {
-            _media.Seek(TimeSpan.FromSeconds(ls));
+            try { ActiveMedia.Seek(TimeSpan.FromSeconds(ls)); } catch { }
             return;
         }
 
@@ -998,19 +1137,75 @@
 
     private void OnMediaError(MediaErrorEventArgs e)
     {
-        UiDispatcher.Post(() => _status.Value = $"媒体回放提示：{e.Message}");
+        string msg = string.IsNullOrWhiteSpace(e.Message) ? e.Code.ToString() : $"{e.Message} ({e.Code})";
+        UiDispatcher.Post(() =>
+        {
+            _mediaError.Value = msg;
+            _isPlaying.Value = false;
+            _status.Value = $"媒体回放失败：{msg}";
+            AppHost.Toast("内置播放失败", "可点击「用系统播放器打开」继续观看或听取。", ToastTone.Warning);
+        });
     }
 
     private void TogglePlayPause()
     {
-        try { _media.TogglePlayPause(); }
-        catch (Exception ex) { _status.Value = "播放控制失败：" + ex.Message; }
+        MediaController ctrl = ActiveMedia;
+        try
+        {
+            MediaPlaybackState st = ctrl.State;
+            if (st == MediaPlaybackState.Playing)
+            {
+                ctrl.Pause();
+                return;
+            }
+            if (st == MediaPlaybackState.Completed)
+            {
+                ctrl.Seek(TimeSpan.Zero);
+                ctrl.Play();
+                return;
+            }
+            if (st is MediaPlaybackState.Idle or MediaPlaybackState.Error)
+            {
+                if (_mediaSource.Peek() is { } src)
+                    ctrl.Open(src);
+            }
+            _mediaError.Value = "";
+            ApplyPlaybackParams(ctrl);
+            ctrl.Play();
+        }
+        catch (Exception ex)
+        {
+            _mediaError.Value = ex.Message;
+            _status.Value = "播放控制失败：" + ex.Message;
+            AppHost.Toast("播放控制失败", "可尝试「重试」或「用系统播放器打开」。", ToastTone.Warning);
+        }
+    }
+
+    private void RetryPlayback()
+    {
+        MediaController ctrl = ActiveMedia;
+        try
+        {
+            _mediaError.Value = "";
+            if (_mediaSource.Peek() is { } src)
+            {
+                ctrl.Stop();
+                ctrl.Open(src);
+                ApplyPlaybackParams(ctrl);
+                ctrl.Play();
+            }
+        }
+        catch (Exception ex)
+        {
+            _mediaError.Value = ex.Message;
+            AppHost.Toast("重试播放失败", ex.Message, ToastTone.Warning);
+        }
     }
 
     private void SeekToSeconds(double seconds)
     {
         double clamped = Math.Max(0, seconds);
-        try { _media.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
+        try { ActiveMedia.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
         _positionSec.Value = clamped;
         SimpleSegment? seg = ResolveActiveSegment(_detail, clamped);
         _activeSegId.Value = seg?.Id ?? "";
@@ -1018,7 +1213,7 @@
     }
 
     private void SeekRelative(double deltaSeconds)
-        => SeekToSeconds(Math.Max(0, _media.Position.TotalSeconds + deltaSeconds));
+        => SeekToSeconds(Math.Max(0, ActiveMedia.Position.TotalSeconds + deltaSeconds));
 
     private void SeekToSegment(SimpleSegment seg)
         => JumpToTimestamp(seg.StartMs / 1000.0, preferSegId: seg.Id, startPlayback: true);
@@ -1026,7 +1221,8 @@
     private void JumpToTimestamp(double seconds, string? preferSegId = null, bool startPlayback = true)
     {
         double clamped = Math.Max(0, seconds);
-        try { _media.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
+        MediaController ctrl = ActiveMedia;
+        try { ctrl.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
         _positionSec.Value = clamped;
         SimpleSegment? seg = null;
         if (!string.IsNullOrEmpty(preferSegId) && _detail is not null)
@@ -1041,7 +1237,20 @@
         _followPlayback.Value = true;
         if (startPlayback && _hasMedia.Value && !_isPlaying.Value)
         {
-            try { _media.Play(); } catch { }
+            try
+            {
+                if (ctrl.State is MediaPlaybackState.Idle or MediaPlaybackState.Error)
+                {
+                    if (_mediaSource.Peek() is { } src) ctrl.Open(src);
+                    ctrl.Seek(TimeSpan.FromSeconds(clamped));
+                }
+                ApplyPlaybackParams(ctrl);
+                ctrl.Play();
+            }
+            catch (Exception ex)
+            {
+                _mediaError.Value = ex.Message;
+            }
         }
         _rev.Value++;
     }
@@ -1141,13 +1350,13 @@
 
     private void SetLoopPointA()
     {
-        _loopStartSec.Value = _media.Position.TotalSeconds;
+        _loopStartSec.Value = ActiveMedia.Position.TotalSeconds;
         _rev.Value++;
     }
 
     private void SetLoopPointB()
     {
-        double cur = _media.Position.TotalSeconds;
+        double cur = ActiveMedia.Position.TotalSeconds;
         if (_loopStartSec.Value is { } a && cur > a)
         {
             _loopEndSec.Value = cur;
@@ -1167,12 +1376,14 @@
         if (_loopEnabled.Value)
         {
             _loopEnabled.Value = false;
-            _loopStartSec.Value = null;
-            _loopEndSec.Value = null;
         }
         else if (_loopStartSec.Value.HasValue && _loopEndSec.Value.HasValue)
         {
             _loopEnabled.Value = true;
+        }
+        else
+        {
+            AppHost.Toast("请先设置 A/B 循环点", "播放到起点点击 A，终点点击 B 后即可开启区间循环。", ToastTone.Info);
         }
         _rev.Value++;
     }
@@ -1181,13 +1392,13 @@
     {
         _speedValue.Value = val;
         if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double rate))
-            try { _media.PlaybackRate = rate; } catch { }
+            try { ActiveMedia.PlaybackRate = rate; } catch { }
     }
 
     private void OnVolumeChanged(double val)
     {
         _volume.Value = val;
-        try { _media.Volume = Math.Clamp(val / 100.0, 0.0, 1.0); } catch { }
+        try { ActiveMedia.Volume = Math.Clamp(val / 100.0, 0.0, 1.0); } catch { }
     }
 
     // ---- Transcript Editing, Capwise Tools & Consolidated Export Menu ----
@@ -1197,14 +1408,74 @@
         bool hasSegs = detail.Segments.Count > 0;
         return
         [
-            new ArcMenuItem("m4a", "导出纯音频 (.m4a)", "", ArcIcons.Volume2, false, false, hasMedia, () => _ = ExtractAudioAsync(detail)),
+            new ArcMenuItem("open_ext", "用系统播放器打开原文件", "", ArcIcons.ExternalLink, false, false, hasMedia, () => _ = AppHost.OpenPathAsync(detail.Meta.MediaPath, revealInFileManager: false)),
+            new ArcMenuItem("copy_plain", "复制纯文本（不含时间戳）", "", ArcIcons.Copy, false, false, hasSegs, () => _ = CopyPlainTranscriptAsync(detail.Segments)),
             ArcMenuItem.Separator("sep-doc"),
+            new ArcMenuItem("m4a", "导出纯音频 (.m4a)", "", ArcIcons.Volume2, false, false, hasMedia, () => _ = ExtractAudioAsync(detail)),
             new ArcMenuItem("txt", "纯文本逐字稿 (.txt)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "txt")),
             new ArcMenuItem("md", "Markdown 逐字稿 (.md)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "md")),
             new ArcMenuItem("srt", "SRT 字幕文件 (.srt)", "", ArcIcons.ScanText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "srt")),
             new ArcMenuItem("json", "JSON 结构化数据 (.json)", "", ArcIcons.Code, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "json")),
             new ArcMenuItem("docx", "Word 文档 (.docx)", "", ArcIcons.FileText, false, false, hasSegs, () => _ = ExportTranscriptAsync(detail, "docx"))
         ];
+    }
+
+    private List<SimpleSegment> FilterTranscriptSegments(List<SimpleSegment> segs)
+    {
+        string mode = _txFilter.Value;
+        string q = _txQuery.Value.Trim();
+        IEnumerable<SimpleSegment> query = segs;
+        if (mode == "keep") query = query.Where(s => !s.Deleted);
+        else if (mode == "cut") query = query.Where(s => s.Deleted);
+        if (!string.IsNullOrEmpty(q))
+        {
+            query = query.Where(s =>
+                s.Text.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || s.Speaker.Contains(q, StringComparison.OrdinalIgnoreCase));
+        }
+        return query.ToList();
+    }
+
+    private void RestoreAllSegments(MeetingDetail detail)
+    {
+        int restored = 0;
+        foreach (SimpleSegment s in detail.Segments)
+        {
+            if (s.Deleted) { s.Deleted = false; restored++; }
+        }
+        if (restored > 0)
+        {
+            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
+            _status.Value = $"已恢复全部 {restored} 句被标记剪除的逐字稿。";
+            AppHost.Toast("已全部恢复", $"恢复 {restored} 句", ToastTone.Success);
+            _rev.Value++;
+        }
+    }
+
+    private static async Task CopySingleSegmentAsync(SimpleSegment s)
+    {
+        string who = string.IsNullOrWhiteSpace(s.Speaker) ? "" : s.Speaker + "：";
+        await AppHost.CopyTextAsync($"[{s.TimeLabel}] {who}{s.Text}");
+        AppHost.Toast("已复制该句", s.TimeLabel, ToastTone.Success);
+    }
+
+    private static async Task CopyPlainTranscriptAsync(List<SimpleSegment> segs)
+    {
+        string plain = string.Join("\n", segs.Where(s => !s.Deleted).Select(s => s.Text));
+        if (string.IsNullOrWhiteSpace(plain)) return;
+        await AppHost.CopyTextAsync(plain);
+        AppHost.Toast("已复制纯文本", "不含时间戳与说话人前缀", ToastTone.Success);
+    }
+
+    private void InsertNoteTimestamp(MeetingDetail detail)
+    {
+        string stamp = $"[{FormatSec(_positionSec.Value)}] ";
+        string next = string.IsNullOrEmpty(detail.Notes)
+            ? stamp
+            : detail.Notes.TrimEnd() + "\n" + stamp;
+        SaveNotesInline(detail, next);
+        _rev.Value++;
     }
 
     private void ToggleSegmentKeep(MeetingDetail detail, SimpleSegment seg, bool keep)
@@ -1277,8 +1548,9 @@
             }
             _rev.Value++;
         }
+        catch (OperationCanceledException) { _status.Value = "已取消 AI 校对。"; }
         catch (Exception ex) { _status.Value = "AI 校对失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private void RevertCorrection(MeetingDetail detail)
@@ -1318,8 +1590,9 @@
                 _status.Value = "所有保留字幕已包含双语内容。";
             }
         }
+        catch (OperationCanceledException) { _status.Value = "已取消双语字幕生成。"; }
         catch (Exception ex) { _status.Value = "生成双语字幕失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private async Task TrimByTextAsync(MeetingDetail detail)
@@ -1347,8 +1620,9 @@
             _status.Value = $"剪辑导出成功：{Path.GetFileName(dest)}";
             AppHost.Toast("剪辑成品已导出", dest, ToastTone.Success);
         }
+        catch (OperationCanceledException) { _status.Value = "已取消剪辑导出。"; }
         catch (Exception ex) { _status.Value = "剪辑导出失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private async Task ExtractAudioAsync(MeetingDetail detail)
@@ -1367,8 +1641,9 @@
             _status.Value = $"纯音频已导出：{Path.GetFileName(dest)}";
             AppHost.Toast("纯音频已导出", dest, ToastTone.Success);
         }
+        catch (OperationCanceledException) { _status.Value = "已取消提取音频。"; }
         catch (Exception ex) { _status.Value = "提取音频失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private async Task ExportTranscriptAsync(MeetingDetail detail, string ext)
@@ -1451,13 +1726,17 @@
                 });
             }, cts.Token);
 
-            _detail = detail with { SummaryMarkdown = final };
             State.Store.SaveSummary(detail.Meta, final);
-            _status.Value = "会议纪要已生成并保存。";
-            _rev.Value++;
+            if (_loadedFolder == detail.Meta.FolderPath)
+            {
+                _detail = detail with { SummaryMarkdown = final };
+                _status.Value = "会议纪要已生成并保存。";
+                _rev.Value++;
+            }
         }
+        catch (OperationCanceledException) { _status.Value = "已取消生成纪要。"; }
         catch (Exception ex) { _status.Value = "生成纪要失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private void HandleChatSend(MeetingDetail detail, ChatSendEventArgs e)
@@ -1525,22 +1804,38 @@
                     string snap = sb.ToString();
                     UiDispatcher.Post(() =>
                     {
+                        if (_loadedFolder != detail.Meta.FolderPath) return;
                         aiMsg.Text = snap;
                         _chatMessages.Value = _chatMessages.Value.ToList();
                     });
                 }, cts.Token);
 
-            aiMsg.Text = final;
-            aiMsg.Status = ChatMessageStatus.Sent;
-            _chatMessages.Value = _chatMessages.Value.ToList();
+            if (_loadedFolder == detail.Meta.FolderPath)
+            {
+                aiMsg.Text = final;
+                aiMsg.Status = ChatMessageStatus.Sent;
+                _chatMessages.Value = _chatMessages.Value.ToList();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_loadedFolder == detail.Meta.FolderPath)
+            {
+                aiMsg.Text = "已取消本次提问。";
+                aiMsg.Status = ChatMessageStatus.Sent;
+                _chatMessages.Value = _chatMessages.Value.ToList();
+            }
         }
         catch (Exception ex)
         {
-            aiMsg.Text = $"请求失败：{ex.Message}";
-            aiMsg.Status = ChatMessageStatus.Failed;
-            _chatMessages.Value = _chatMessages.Value.ToList();
+            if (_loadedFolder == detail.Meta.FolderPath)
+            {
+                aiMsg.Text = $"请求失败：{ex.Message}";
+                aiMsg.Status = ChatMessageStatus.Failed;
+                _chatMessages.Value = _chatMessages.Value.ToList();
+            }
         }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private async Task ExportSummaryAsync(MeetingDetail detail, string ext)
@@ -1588,8 +1883,9 @@
             AppHost.Toast("说话人分析完成", $"识别出 {distinct} 位发言人", ToastTone.Success);
             _rev.Value++;
         }
+        catch (OperationCanceledException) { _status.Value = "已取消说话人分析。"; }
         catch (Exception ex) { _status.Value = "说话人分析失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private void RenameSpeaker(MeetingDetail detail, string oldName, string newName)
@@ -1673,8 +1969,17 @@
         {
             bool confirmed = await dialogs.ConfirmAsync("删除会议", $"确定要永久删除「{meta.Title}」及其媒体文件吗？此操作不可撤销。", "删除", "取消", destructive: true);
             if (!confirmed) return;
+            ExecuteConfirmedDelete(meta);
+            return;
         }
+        _confirmDeleteMeta.Value = meta;
+    }
+
+    private void ExecuteConfirmedDelete(MeetingMeta meta)
+    {
+        _confirmDeleteMeta.Value = null;
         try { _media.Stop(); } catch { }
+        try { _audioMedia.Stop(); } catch { }
         State.Store.DeleteMeeting(meta);
         _detail = null;
         _loadedFolder = "";
@@ -1731,8 +2036,9 @@
             _status.Value = $"拼接完成：{Path.GetFileName(dest)}";
             AppHost.Toast("多段拼接完成", dest, ToastTone.Success);
         }
+        catch (OperationCanceledException) { _status.Value = "已取消多段拼接。"; }
         catch (Exception ex) { _status.Value = "拼接失败：" + ex.Message; }
-        finally { _busy.Value = false; cts.Dispose(); }
+        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
     private static string BuildSpeakerTranscriptText(List<SimpleSegment> segs)

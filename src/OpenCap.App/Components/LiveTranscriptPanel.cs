@@ -100,6 +100,16 @@ public sealed partial class LiveTranscriptPanel : Component
         });
     }
 
+    private static async Task ConfirmClearLiveTranscriptAsync(RecordingEngine r, int count)
+    {
+        if (AppHost.Platform?.Dialogs is { IsSupported: true } dialogs)
+        {
+            bool ok = await dialogs.ConfirmAsync("清空实时字幕", $"确定要清空当前 {count} 条实时字幕与增量话题吗？（已保存的会议不受影响）", "清空", "取消", destructive: true);
+            if (!ok) return;
+        }
+        r.ClearLiveTranscript();
+    }
+
     private async Task CopyFullTranscriptAsync(List<SimpleSegment> segs)
     {
         if (segs.Count == 0) return;
@@ -257,7 +267,7 @@ public sealed partial class LiveTranscriptPanel : Component
             {
                 Variant = ButtonVariant.Ghost,
                 Size = ControlSize.Small,
-                OnClick = _ => r.ClearLiveTranscript(),
+                OnClick = e => { _ = ConfirmClearLiveTranscriptAsync(r, segs.Count); },
                 Children = [new Text("清空")]
             });
         }

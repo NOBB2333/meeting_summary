@@ -8,7 +8,7 @@
         DspOptions dsp = cfg.Dsp;
     }
 
-    <!-- Clean 5-Tab Left Sub-Navigation -->
+    <!-- Clean 7-Tab Left Sub-Navigation -->
     <div class="oc-set-nav">
         <div class="@SetNavClass(tab == "models")" @onclick="@(() => _tab.Value = "models")">
             <div class="oc-row-tight">
@@ -34,7 +34,7 @@
             <text class="oc-caption">AEC3 · 设备 · VAD · 插件</text>
         </div>
 
-        <div class="@SetNavClass(tab == "cloud_ai")" @onclick="@(() => _tab.Value = "cloud_ai")">
+        <div class="@SetNavClass(tab == "cloud_ai")" @onclick="@(() => { _tab.Value = "cloud_ai"; _ = HydrateSecretsAsync(); })">
             <div class="oc-row-tight">
                 <Icon Document="@ArcIcons.Cloud" Size="14px" />
                 <text class="oc-h2">云端 ASR 与 AI</text>
@@ -1073,7 +1073,7 @@
                 <div class="oc-set-section">
                     <text class="oc-h1">会议库存储目录</text>
                     <div class="oc-row">
-                        <Input Value="@cfg.LibraryDir" ValueChanged="@(v => { cfg.LibraryDir = v; cfg.Save(); })" Size="ControlSize.Small" Class="flex-1" />
+                        <Input Value="@cfg.LibraryDir" ValueChanged="@(v => { cfg.LibraryDir = v; cfg.Save(); State.RefreshLibrary(); })" Size="ControlSize.Small" Class="flex-1" />
                         <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickLibraryDirAsync())">
                             <text>选择目录</text>
                         </Button>
@@ -1330,6 +1330,9 @@
         _asrKeyDraft.Value = State.Secrets.GetAsrKey(cloud);
         _glossaryDraft.Value = State.Settings.FormatGlossaryText();
 
+        if (_tab.Peek() == "cloud_ai")
+            _ = HydrateSecretsAsync();
+
         _ = LoadDevicesAsync();
         _ = Task.Run(() =>
         {
@@ -1473,6 +1476,24 @@
 
     // ---- AI & Cloud ASR Management ----
 
+    private async Task HydrateSecretsAsync()
+    {
+        AiProfile ai = State.Settings.EnsureActiveAiProfile();
+        AsrChannelProfile cloud = ResolveSelectedCloudChannel(State.Settings);
+        string aiKey = "";
+        string asrKey = "";
+        try { aiKey = await State.Secrets.GetAiKeyAsync(ai); } catch { }
+        try { asrKey = await State.Secrets.GetAsrKeyAsync(cloud); } catch { }
+        UiDispatcher.Post(() =>
+        {
+            if (State.Settings.EnsureActiveAiProfile().Id == ai.Id)
+                _aiKeyDraft.Value = aiKey;
+            if (_selectedCloudId.Peek() == cloud.Id)
+                _asrKeyDraft.Value = asrKey;
+            _rev.Value++;
+        });
+    }
+
     private void SelectAiProfile(AppSettings cfg, AiProfile profile)
     {
         cfg.SyncLegacyAiFields(profile);
@@ -1480,6 +1501,7 @@
         _aiKeyDraft.Value = State.Secrets.GetAiKey(profile);
         _aiStatus.Value = $"已切换至「{profile.Name}」";
         _rev.Value++;
+        _ = HydrateSecretsAsync();
     }
 
     private void AddAiProfile(AppSettings cfg)
@@ -1534,6 +1556,7 @@
             _asrKeyDraft.Value = State.Secrets.GetAsrKey(ch);
             _asrHealthStatus.Value = "";
             State.Recorder.UpdateLiveStatusText();
+            _ = HydrateSecretsAsync();
         }
         _rev.Value++;
     }
@@ -1686,6 +1709,16 @@
 
     private void DeleteVoiceprint(string id, string name)
     {
+        _ = DeleteVoiceprintWithConfirmAsync(id, name);
+    }
+
+    private async Task DeleteVoiceprintWithConfirmAsync(string id, string name)
+    {
+        if (AppHost.Platform?.Dialogs is { IsSupported: true } dialogs)
+        {
+            bool ok = await dialogs.ConfirmAsync("删除声纹", $"确定要从音色库移除「{name}」吗？", "删除", "取消", destructive: true);
+            if (!ok) return;
+        }
         if (State.Voiceprints.Delete(id))
         {
             State.RefreshVoiceprints();

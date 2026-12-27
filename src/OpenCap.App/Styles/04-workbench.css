@@ -162,6 +162,13 @@
   border: 1px solid var(--oc-stage-pill-border);
   display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 8px;
 }
+.oc-media-error-bar {
+  flex-shrink: 0; padding: 6px 12px;
+  border-radius: var(--oc-r-sm);
+  background: var(--oc-rec-subtle); color: var(--oc-rec);
+  border: 1px solid var(--oc-rec-border);
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
 .oc-subtitle-text {
   font-size: 14px; font-weight: 550; line-height: 1.4;
   color: var(--oc-stage-fg); text-align: center;
