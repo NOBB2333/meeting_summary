@@ -104,17 +104,11 @@ jobs:
 
           echo "Resolved release: tag=$TAG version=$VERSION flavor=$FLAVOR prerelease=$PRERELEASE draft=$DRAFT publish_release=$PUBLISH_RELEASE"
 
-  test:
-    name: Test (${{ matrix.target_os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target_os: macOS
-          - os: windows-latest
-            target_os: Windows
-    runs-on: ${{ matrix.os }}
+  macos:
+    name: Build, Test & Package macOS (arm64 + x64)
+    needs: [prepare]
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -130,35 +124,13 @@ jobs:
             **/*.csproj
 
       - name: Restore solution
-        run: dotnet restore OpenCap.slnx -p:OpenCapTargetOS=${{ matrix.target_os }}
+        run: dotnet restore OpenCap.slnx -p:OpenCapTargetOS=macOS
 
       - name: Build solution (Release)
-        run: dotnet build OpenCap.slnx -c Release --no-restore -p:OpenCapTargetOS=${{ matrix.target_os }}
+        run: dotnet build OpenCap.slnx -c Release --no-restore -p:OpenCapTargetOS=macOS
 
       - name: Run unit & integration tests
-        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build -p:OpenCapTargetOS=${{ matrix.target_os }}
-
-  package-macos:
-    name: Package macOS (${{ matrix.rid }})
-    needs: [prepare, test]
-    strategy:
-      fail-fast: false
-      matrix:
-        rid: [osx-arm64, osx-x64]
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup .NET 11 SDK
-        uses: actions/setup-dotnet@v6
-        with:
-          global-json-file: global.json
-          cache: true
-          cache-dependency-path: |
-            Directory.Packages.props
-            Directory.Build.props
-            **/*.csproj
+        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build -p:OpenCapTargetOS=macOS
 
       - name: Import Apple signing certificate (optional)
         shell: bash
@@ -188,16 +160,20 @@ jobs:
           echo "APPLE_SIGN_IDENTITY=$APPLE_SIGN_IDENTITY" >> "$GITHUB_ENV"
           echo "Imported signing identity into temporary keychain."
 
-      - name: Package macOS app bundle, DMG & ZIP (${{ matrix.rid }})
+      - name: Package macOS app bundles, DMGs & ZIPs (arm64 + x64)
         shell: bash
         run: |
-          bash scripts/package-macos-app.sh \
-            "${{ matrix.rid }}" \
-            "${{ needs.prepare.outputs.version }}" \
-            "${{ needs.prepare.outputs.flavor }}" \
-            dist
+          set -euo pipefail
+          for rid in osx-arm64 osx-x64; do
+            echo "==> Packaging $rid"
+            bash scripts/package-macos-app.sh \
+              "$rid" \
+              "${{ needs.prepare.outputs.version }}" \
+              "${{ needs.prepare.outputs.flavor }}" \
+              dist
+          done
 
-      - name: Notarize macOS DMG (optional)
+      - name: Notarize macOS DMGs (optional)
         shell: bash
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -209,14 +185,16 @@ jobs:
             echo "Notarization secrets not configured — skipping notarization."
             exit 0
           fi
-          DMG_PATH="dist/OpenCap-${{ needs.prepare.outputs.version }}-${{ matrix.rid }}.dmg"
-          xcrun notarytool submit "$DMG_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple "$DMG_PATH"
-          xcrun stapler validate "$DMG_PATH"
+          for rid in osx-arm64 osx-x64; do
+            DMG_PATH="dist/OpenCap-${{ needs.prepare.outputs.version }}-${rid}.dmg"
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+          done
 
       - name: Clean up temporary signing keychain
         if: always()
@@ -230,20 +208,17 @@ jobs:
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: opencap-${{ matrix.rid }}
+          name: opencap-macos
           path: |
             dist/OpenCap-*.dmg
             dist/OpenCap-*.zip
           if-no-files-found: error
 
-  package-windows:
-    name: Package Windows (${{ matrix.rid }})
-    needs: [prepare, test]
-    strategy:
-      fail-fast: false
-      matrix:
-        rid: [win-x64, win-arm64]
+  windows:
+    name: Build, Test & Package Windows (x64 + arm64)
+    needs: [prepare]
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -258,25 +233,38 @@ jobs:
             Directory.Build.props
             **/*.csproj
 
-      - name: Package Windows ZIP (${{ matrix.rid }})
+      - name: Restore solution
+        run: dotnet restore OpenCap.slnx -p:OpenCapTargetOS=Windows
+
+      - name: Build solution (Release)
+        run: dotnet build OpenCap.slnx -c Release --no-restore -p:OpenCapTargetOS=Windows
+
+      - name: Run unit & integration tests
+        run: dotnet test tests/OpenCap.Tests/OpenCap.Tests.csproj -c Release --no-build -p:OpenCapTargetOS=Windows
+
+      - name: Package Windows ZIPs (x64 + arm64)
         shell: pwsh
         run: |
-          pwsh -File scripts/package-release.ps1 `
-            -Rid "${{ matrix.rid }}" `
-            -Version "${{ needs.prepare.outputs.version }}" `
-            -Flavor "${{ needs.prepare.outputs.flavor }}" `
-            -OutputDir dist
+          foreach ($rid in @('win-x64', 'win-arm64')) {
+            Write-Host "==> Packaging $rid"
+            pwsh -File scripts/package-release.ps1 `
+              -Rid $rid `
+              -Version "${{ needs.prepare.outputs.version }}" `
+              -Flavor "${{ needs.prepare.outputs.flavor }}" `
+              -OutputDir dist
+            if ($LASTEXITCODE -ne 0) { throw "package-release.ps1 failed for $rid" }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: opencap-${{ matrix.rid }}
+          name: opencap-windows
           path: dist/OpenCap-*.zip
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, package-macos, package-windows]
+    needs: [prepare, macos, windows]
     if: ${{ needs.prepare.outputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
