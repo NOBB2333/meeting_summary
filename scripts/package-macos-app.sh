@@ -112,10 +112,11 @@ DMG_STAGE="$ROOT_DIR/artifacts/publish/$RID/dmg-stage"
 rm -rf "$PUBLISH_DIR" "$APP_BUNDLE" "$DMG_STAGE"
 mkdir -p "$PUBLISH_DIR"
 
-# Ensure OpenCap.Platform recompiles libopencap_macos.dylib if a cached copy from another arch exists.
+# Ensure OpenCap.Platform recompiles and publishes libopencap_macos.dylib for the exact target arch.
 for cached_bridge in \
   "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/libopencap_macos.dylib" \
   "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/$RID/libopencap_macos.dylib" \
+  "$ROOT_DIR/src/OpenCap.Platform/obj/Release/net11.0/libopencap_macos.$EXPECTED_ARCH.dylib" \
   "$ROOT_DIR/src/OpenCap.Platform/bin/Release/net11.0/libopencap_macos.dylib" \
   "$ROOT_DIR/src/OpenCap.Platform/bin/Release/net11.0/$RID/libopencap_macos.dylib"; do
   if [[ -f "$cached_bridge" ]]; then
@@ -125,6 +126,9 @@ for cached_bridge in \
     fi
   fi
 done
+# Clear legacy copied output dylib so dotnet publish never picks up a previous RID's copy.
+rm -f "$ROOT_DIR/src/OpenCap.App/bin/Release/net11.0/libopencap_macos.dylib" \
+      "$ROOT_DIR/src/OpenCap.App/bin/Release/net11.0/$RID/libopencap_macos.dylib"
 
 # Enable NativeAOT automatically for native-arch builds (0 managed DLLs, ~35% smaller ZIP).
 # Cross-arch builds (e.g. osx-x64 on Apple Silicon) use PublishTrimmed=partial fallback to avoid cross-linker issues.

@@ -9,7 +9,7 @@
     <_MacBridgeArch Condition="'$(_MacBridgeArch)' == ''">arm64</_MacBridgeArch>
     <_MacBridgeTarget>$(_MacBridgeArch)-apple-macos13.0</_MacBridgeTarget>
     <_MacBridgeSource>$(MSBuildProjectDirectory)/MacOS/Native/OpenCapMacBridge.swift</_MacBridgeSource>
-    <_MacBridgeDylib>$(IntermediateOutputPath)libopencap_macos.dylib</_MacBridgeDylib>
+    <_MacBridgeDylib>$(IntermediateOutputPath)libopencap_macos.$(_MacBridgeArch).dylib</_MacBridgeDylib>
   </PropertyGroup>
 
   <ItemGroup>
@@ -39,8 +39,8 @@
     <ItemGroup>
       <ContentWithTargetPath Include="$(_MacBridgeDylib)"
                              TargetPath="libopencap_macos.dylib"
-                             CopyToOutputDirectory="PreserveNewest"
-                             CopyToPublishDirectory="PreserveNewest" />
+                             CopyToOutputDirectory="Always"
+                             CopyToPublishDirectory="Always" />
     </ItemGroup>
   </Target>
 </Project>
