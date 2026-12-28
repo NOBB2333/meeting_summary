@@ -71,16 +71,22 @@ public sealed class RecordingEngine : IDisposable
     private sealed class MicTrackObserver : IRecordedAudioObserver, IDisposable
     {
         private readonly IRecordedAudioObserver _inner;
+        private readonly IMono16kAudioObserver? _monoInner;
         private readonly LiveVoiceprintSpeakerTagger? _tagger;
         private readonly DualTrackAecCoordinator? _aec;
         private readonly Func<long>? _nowUs;
+        private readonly object _gate = new();
         private StreamingPcmResampler? _down48To16;
         private bool _resamplerFailed;
         private float[] _mono16Scratch = new float[4096];
         private float[] _clean16Scratch = new float[4096];
-        private float[] _up48StereoScratch = new float[4096 * 6];
+        private float[] _up48StereoScratch = [];
         private long _outputSampleCursor = -1;
+        private long _lastSubmittedEnd48k = -1;
         private long _lastInputEnd = -1;
+        private bool _wasAecActive;
+        private Exception? _stickyError;
+        private bool _completed;
         private bool _disposed;
 
         public MicTrackObserver(
@@ -90,6 +96,7 @@ public sealed class RecordingEngine : IDisposable
             Func<long>? nowUs)
         {
             _inner = inner;
+            _monoInner = inner as IMono16kAudioObserver;
             _tagger = tagger;
             _aec = aec;
             _nowUs = nowUs;
@@ -100,39 +107,186 @@ public sealed class RecordingEngine : IDisposable
             int stereoFrames = interleaved.Length / 2;
             if (stereoFrames <= 0) return;
 
-            if (_aec is null || !_aec.Enabled)
+            lock (_gate)
             {
-                _tagger?.PushStereo48k(interleaved, startSample);
-                _inner.OnSamples(interleaved, startSample);
+                if (_disposed || _completed) return;
+
+                bool useAec = _aec is { Enabled: true };
+                // Drain SWR -> AEC -> Emit under the previous processing mode before toggling AEC off,
+                // so old buffered samples are never emitted out-of-order into the new mode.
+                if (_wasAecActive && !useAec && FlushPipelineLocked(_nowUs?.Invoke() ?? 0, useAec: true, resetAecMicState: true) is { } aecToggleErr)
+                    _stickyError ??= aecToggleErr;
+                _wasAecActive = useAec;
+
+                if (!useAec && _monoInner is null)
+                {
+                    _lastInputEnd = checked(startSample + stereoFrames);
+                    _outputSampleCursor = _lastInputEnd;
+                    _lastSubmittedEnd48k = _lastInputEnd;
+                    _tagger?.PushStereo48k(interleaved, startSample);
+                    _inner.OnSamples(interleaved, startSample);
+                    return;
+                }
+
+                // Treat ANY forward timeline jump (even <500ms) as a real boundary: flush pre-gap tail,
+                // reset SWR/AEC microphone state, and re-anchor so short gaps never shift the mic clock early.
+                if (_lastInputEnd >= 0 && startSample > _lastInputEnd)
+                {
+                    if (FlushPipelineLocked(_nowUs?.Invoke() ?? 0, useAec: _wasAecActive, resetAecMicState: true) is { } gapFlushErr)
+                        _stickyError ??= gapFlushErr;
+                    _outputSampleCursor = startSample;
+                }
+                else if (_outputSampleCursor < 0)
+                {
+                    _outputSampleCursor = startSample;
+                }
+                _lastInputEnd = checked(startSample + stereoFrames);
+
+                int monoCount = Resample48kStereoTo16kMonoLocked(interleaved, stereoFrames);
+                if (monoCount <= 0) return;
+
+                if (useAec)
+                {
+                    if (_clean16Scratch.Length < monoCount)
+                        _clean16Scratch = new float[Math.Max(monoCount, _clean16Scratch.Length * 2)];
+                    int cleaned = _aec!.ProcessMicrophoneMono16k(
+                        _mono16Scratch.AsSpan(0, monoCount),
+                        _clean16Scratch.AsSpan(0, monoCount),
+                        _nowUs?.Invoke() ?? 0,
+                        forceProcessBufferedInput: true);
+                    if (cleaned > 0)
+                        EmitOutput16Locked(_clean16Scratch.AsSpan(0, cleaned));
+                }
+                else
+                {
+                    EmitOutput16Locked(_mono16Scratch.AsSpan(0, monoCount));
+                }
+            }
+        }
+
+        public void OnGap(long startSample, int frames)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _completed) return;
+                if (FlushPipelineLocked(_nowUs?.Invoke() ?? 0, useAec: _wasAecActive, resetAecMicState: true) is { } gapErr)
+                    _stickyError ??= gapErr;
+                long gapEnd = checked(startSample + Math.Max(0, frames));
+                _outputSampleCursor = gapEnd;
+                _lastInputEnd = gapEnd;
+                _inner.OnGap(startSample, frames);
+            }
+        }
+
+        public void OnCompleted(long endSample, Exception? error)
+        {
+            long completedEnd;
+            Exception? flushError;
+            lock (_gate)
+            {
+                if (_disposed || _completed) return;
+                _completed = true;
+                flushError = FlushPipelineLocked(_nowUs?.Invoke() ?? 0, useAec: _wasAecActive, resetAecMicState: false);
+                // Absorb only known 48k<->16k sub-sample quantization (<3 frames = 0.06ms) against the ACTUAL
+                // timestamp submitted downstream; never mask real missing frames or dropouts.
+                completedEnd = (_lastSubmittedEnd48k >= 0 && Math.Abs(endSample - _lastSubmittedEnd48k) < 3)
+                    ? _lastSubmittedEnd48k
+                    : endSample;
+            }
+            _inner.OnCompleted(completedEnd, error ?? flushError ?? _stickyError);
+        }
+
+        private Exception? FlushPipelineLocked(long nowUs, bool useAec, bool resetAecMicState)
+        {
+            Exception? firstError = null;
+            if (_down48To16 is not null)
+            {
+                try
+                {
+                    while (true)
+                    {
+                        int cap = Math.Max(256, _down48To16.GetOutputCapacity(0));
+                        if (_mono16Scratch.Length < cap)
+                            _mono16Scratch = new float[Math.Max(cap, _mono16Scratch.Length * 2)];
+                        int flushed = _down48To16.Flush(_mono16Scratch.AsSpan(0, cap));
+                        if (flushed <= 0) break;
+                        if (useAec)
+                        {
+                            if (_clean16Scratch.Length < flushed)
+                                _clean16Scratch = new float[Math.Max(flushed, _clean16Scratch.Length * 2)];
+                            int cleaned = _aec!.ProcessMicrophoneMono16k(
+                                _mono16Scratch.AsSpan(0, flushed),
+                                _clean16Scratch.AsSpan(0, flushed),
+                                nowUs,
+                                forceProcessBufferedInput: true);
+                            if (cleaned > 0)
+                                EmitOutput16Locked(_clean16Scratch.AsSpan(0, cleaned));
+                        }
+                        else
+                        {
+                            EmitOutput16Locked(_mono16Scratch.AsSpan(0, flushed));
+                        }
+                    }
+                }
+                catch (Exception ex) { firstError ??= ex; }
+                finally
+                {
+                    _down48To16.Dispose();
+                    _down48To16 = null;
+                }
+            }
+
+            if (FlushAecTailLocked(resetAecMicState) is { } aecErr)
+                firstError ??= aecErr;
+            return firstError;
+        }
+
+        private Exception? FlushAecTailLocked(bool resetAecMicState)
+        {
+            if (_aec is null) return null;
+            Exception? error = null;
+            try
+            {
+                if (_clean16Scratch.Length < 1024) _clean16Scratch = new float[1024];
+                while (true)
+                {
+                    int aecTail = _aec.FlushMicrophoneMono16k(_clean16Scratch);
+                    if (aecTail <= 0) break;
+                    EmitOutput16Locked(_clean16Scratch.AsSpan(0, aecTail));
+                }
+            }
+            catch (Exception ex) { error = ex; }
+            if (resetAecMicState) _aec.ResetMicrophoneState();
+            return error;
+        }
+
+        private void EmitOutput16Locked(ReadOnlySpan<float> out16)
+        {
+            if (out16.IsEmpty) return;
+            long emitStart48k = _outputSampleCursor >= 0 ? _outputSampleCursor : 0;
+            _outputSampleCursor = checked(emitStart48k + (long)out16.Length * 3);
+
+            // Fast zero-roundtrip path: single 48k -> 16k resample shared by AEC3, voiceprint, and online ASR.
+            if (_monoInner is not null)
+            {
+                long start16k = emitStart48k / 3;
+                _lastSubmittedEnd48k = checked((start16k + out16.Length) * 3);
+                _tagger?.PushMono16k(out16, start16k);
+                _monoInner.OnMono16kSamples(out16, start16k);
                 return;
             }
 
-            // Re-anchor only on a real long dropout (> 500 ms), NEVER on AEC/resampler 10ms framing jitter.
-            if (_outputSampleCursor < 0 || (_lastInputEnd >= 0 && startSample - _lastInputEnd > 24_000))
-                _outputSampleCursor = startSample;
-            _lastInputEnd = checked(startSample + stereoFrames);
+            _lastSubmittedEnd48k = _outputSampleCursor;
 
-            int monoCount = Resample48kStereoTo16kMono(interleaved, stereoFrames);
-            if (monoCount <= 0) return;
-
-            if (_clean16Scratch.Length < monoCount)
-                _clean16Scratch = new float[Math.Max(monoCount, _clean16Scratch.Length * 2)];
-
-            int cleaned = _aec.ProcessMicrophoneMono16k(
-                _mono16Scratch.AsSpan(0, monoCount),
-                _clean16Scratch.AsSpan(0, monoCount),
-                _nowUs?.Invoke() ?? 0);
-            if (cleaned <= 0) return;
-
-            int outFrames = cleaned * 3;
+            int outFrames = out16.Length * 3;
             int outFloats = outFrames * 2;
             if (_up48StereoScratch.Length < outFloats)
                 _up48StereoScratch = new float[Math.Max(outFloats, _up48StereoScratch.Length * 2)];
 
-            for (int i = 0; i < cleaned; i++)
+            for (int i = 0; i < out16.Length; i++)
             {
-                float s0 = _clean16Scratch[i];
-                float s1 = i + 1 < cleaned ? _clean16Scratch[i + 1] : s0;
+                float s0 = out16[i];
+                float s1 = i + 1 < out16.Length ? out16[i + 1] : s0;
                 for (int k = 0; k < 3; k++)
                 {
                     float v = s0 + (s1 - s0) * (k / 3f);
@@ -142,18 +296,12 @@ public sealed class RecordingEngine : IDisposable
                 }
             }
 
-            long emitStart = _outputSampleCursor;
-            _outputSampleCursor = checked(_outputSampleCursor + outFrames);
-
             ReadOnlySpan<float> cleanedStereo = _up48StereoScratch.AsSpan(0, outFloats);
-            _tagger?.PushStereo48k(cleanedStereo, emitStart);
-            _inner.OnSamples(cleanedStereo, emitStart);
+            _tagger?.PushStereo48k(cleanedStereo, emitStart48k);
+            _inner.OnSamples(cleanedStereo, emitStart48k);
         }
 
-        public void OnGap(long startSample, int frames) => _inner.OnGap(startSample, frames);
-        public void OnCompleted(long endSample, Exception? error) => _inner.OnCompleted(endSample, error);
-
-        private int Resample48kStereoTo16kMono(ReadOnlySpan<float> interleaved, int stereoFrames)
+        private int Resample48kStereoTo16kMonoLocked(ReadOnlySpan<float> interleaved, int stereoFrames)
         {
             if (_down48To16 is null && !_resamplerFailed)
             {
@@ -183,10 +331,13 @@ public sealed class RecordingEngine : IDisposable
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            _down48To16?.Dispose();
-            _down48To16 = null;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _down48To16?.Dispose();
+                _down48To16 = null;
+            }
         }
     }
 
@@ -352,7 +503,20 @@ public sealed class RecordingEngine : IDisposable
     private IAudioRecordingSession? _sysSession;
     private IAudioRecordingSession? _micSession;
 
+    private sealed record SpeakerJob(int Generation, string LiveKey, string DedupKey, LiveVoiceprintSpeakerTagger Tagger, long StartSample, long EndSample);
+
+    private sealed class AudioSessionContext(int generation, LiveVoiceprintSpeakerTagger? sysTagger, LiveVoiceprintSpeakerTagger? micTagger)
+    {
+        public int Generation { get; } = generation;
+        public LiveVoiceprintSpeakerTagger? SysTagger { get; } = sysTagger;
+        public LiveVoiceprintSpeakerTagger? MicTagger { get; } = micTagger;
+    }
+
     private SharedOfflineInferenceScheduler? _sharedScheduler;
+    private SharedOnlineInferenceScheduler? _sharedOnlineScheduler;
+    private ManagedSpeakerEmbeddingExtractor? _sharedSpeakerExtractor;
+    private System.Threading.Channels.Channel<SpeakerJob>? _speakerChannel;
+    private Task? _speakerWorkerTask;
     private string _warmSchedulerKey = "";
     private string? _listenTempDir;
     private DualTrackAecCoordinator? _aec;
@@ -363,6 +527,42 @@ public sealed class RecordingEngine : IDisposable
     private MicTrackObserver? _micObserver;
     private LiveVoiceprintSpeakerTagger? _sysSpeakerTagger;
     private LiveVoiceprintSpeakerTagger? _micSpeakerTagger;
+    private readonly ConcurrentDictionary<string, byte> _speakerAttemptedKeys = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _speakerResolved = new(StringComparer.Ordinal);
+    private readonly object _liveMapGate = new();
+    private readonly List<string> _asrWarnings = [];
+    private int _audioSessionGen;
+    private long _speakerDedupSkipped;
+    private long _speakerRequestsTotal;
+    private long _speakerInferencesTotal;
+    private long _speakerEvictedTotal;
+    private long _speakerQueueDropped;
+    private string _speakerTagStatus = "inactive";
+    private string _sharedOnlineStatus = "inactive";
+    private string _sharedOfflineStatus = "inactive";
+    private string _lastVideoEncoderName = "";
+    private bool? _lastVideoHardware;
+    private bool _lastVideoFellBack;
+    private long _lastVideoCapturedFrames;
+    private long _lastVideoEncodedFrames;
+    private long _lastVideoDroppedFrames;
+    private long _lastVideoCopiedBytes;
+    private long _lastVideoComparisons;
+    private long _lastVideoIdenticalFrames;
+    private long _lastVideoBypassedFrames;
+    private long _onlineDecodeStepsTotal;
+    private long _onlineSubmittedSamples16kTotal;
+    private long _onlineDroppedFrames48kTotal;
+    private long _onlineWakeupsTotal;
+    private int _onlineNumThreadsLast;
+    private string _onlineModelIdLast = "";
+    private long _reviewSubmittedTotal;
+    private long _reviewCompletedTotal;
+    private long _reviewFailedTotal;
+    private long _reviewCancelledTotal;
+    private long _reviewDroppedTotal;
+    private long _reviewQueueMsTotal;
+    private long _reviewProcessMsTotal;
 
     private string? _stagingDir;
     private string? _curVideoPath;
@@ -410,6 +610,7 @@ public sealed class RecordingEngine : IDisposable
     public State<string> LiveStatus { get; } = new("已就绪");
     public State<string> ActiveAecBackend { get; } = new("WebRTC AEC3");
     public State<string> ActiveChannelLabel { get; } = new("本地旗舰");
+    public State<string> ActiveVideoEncoderLabel { get; } = new("待录制");
     public State<string> PipelineDetail { get; } = new("");
     public State<string> ActiveModelSummary { get; } = new("");
     public State<bool> HasAudioActivity { get; } = new(false);
@@ -546,9 +747,295 @@ public sealed class RecordingEngine : IDisposable
         });
     }
 
-    private async Task<SharedOfflineInferenceScheduler> GetOrCreateSharedSchedulerAsync(LiveSentenceOptions opts)
+    private void InvalidateAudioSession()
     {
-        string key = $"{opts.Model.Directory}|{opts.PunctuationRequested}|{opts.PunctuationModel?.Directory}|{opts.Hotwords}|{opts.VadProfile}|{opts.PreferTenVad}|{_settings.Glossary.Count}";
+        lock (_liveMapGate)
+            Interlocked.Increment(ref _audioSessionGen);
+    }
+
+    private void ResetLiveSessionBuffers()
+    {
+        lock (_liveMapGate)
+        {
+            Interlocked.Increment(ref _audioSessionGen);
+            _liveMap.Clear();
+            _liveStateMap.Clear();
+            _speakerResolved.Clear();
+            _speakerAttemptedKeys.Clear();
+        }
+    }
+
+    private void StartSpeakerWorker()
+    {
+        StopSpeakerWorkerAsync(TimeSpan.FromSeconds(15), disposeResourcesOnTimeout: null).GetAwaiter().GetResult();
+        // BoundedChannelFullMode.Wait makes non-blocking TryWrite() truthfully return false when full
+        // (unlike DropWrite, which silently discards items while still returning true).
+        var channel = System.Threading.Channels.Channel.CreateBounded<SpeakerJob>(
+            new System.Threading.Channels.BoundedChannelOptions(64)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait
+            });
+        _speakerChannel = channel;
+        _speakerWorkerTask = Task.Factory.StartNew(
+            async () =>
+            {
+                try
+                {
+                    await foreach (SpeakerJob job in channel.Reader.ReadAllAsync().ConfigureAwait(false))
+                    {
+                        if (job.Generation != Volatile.Read(ref _audioSessionGen)) continue;
+                        try
+                        {
+                            string? spk = job.Tagger.IdentifyUtterance(job.StartSample, job.EndSample);
+                            if (string.IsNullOrEmpty(spk)) continue;
+                            lock (_liveMapGate)
+                            {
+                                // Re-verify Generation inside _liveMapGate so a timed-out worker can never write into a new session.
+                                if (job.Generation != Volatile.Read(ref _audioSessionGen)) continue;
+                                _speakerResolved[job.LiveKey] = spk;
+                                if (_liveMap.TryGetValue(job.LiveKey, out SimpleSegment? cur))
+                                    cur.Speaker = spk;
+                            }
+                            Volatile.Write(ref _liveDirty, 1);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default).Unwrap();
+    }
+
+    private (Action DisposeAction, Action CaptureMetrics) DetachSpeakerResources()
+    {
+        LiveVoiceprintSpeakerTagger? oldSysTagger = _sysSpeakerTagger; _sysSpeakerTagger = null;
+        LiveVoiceprintSpeakerTagger? oldMicTagger = _micSpeakerTagger; _micSpeakerTagger = null;
+        ManagedSpeakerEmbeddingExtractor? oldExtractor = Interlocked.Exchange(ref _sharedSpeakerExtractor, null);
+        int captured = 0;
+        void CaptureMetrics()
+        {
+            if (Interlocked.Exchange(ref captured, 1) != 0) return;
+            if (oldSysTagger is not null) { _speakerRequestsTotal += oldSysTagger.RequestCount; _speakerInferencesTotal += oldSysTagger.InferenceCount; _speakerEvictedTotal += oldSysTagger.EvictedSkipCount; }
+            if (oldMicTagger is not null) { _speakerRequestsTotal += oldMicTagger.RequestCount; _speakerInferencesTotal += oldMicTagger.InferenceCount; _speakerEvictedTotal += oldMicTagger.EvictedSkipCount; }
+        }
+        int disposed = 0;
+        void DisposeOnce()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            try { oldSysTagger?.Dispose(); } catch { }
+            try { oldMicTagger?.Dispose(); } catch { }
+            try { oldExtractor?.Dispose(); } catch { }
+        }
+        return (DisposeOnce, CaptureMetrics);
+    }
+
+    private async Task<bool> StopSpeakerWorkerAsync(TimeSpan timeout, Action? disposeResourcesOnTimeout)
+    {
+        System.Threading.Channels.Channel<SpeakerJob>? ch = Interlocked.Exchange(ref _speakerChannel, null);
+        Task? worker = Interlocked.Exchange(ref _speakerWorkerTask, null);
+        if (ch is not null) ch.Writer.TryComplete();
+        if (worker is null) return true;
+        try
+        {
+            await worker.WaitAsync(timeout).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            InvalidateAudioSession();
+            RecordAsrWarning($"speaker: 声纹队列排空超时 ({timeout.TotalSeconds:0}s)，已失效旧会话并延迟释放声纹资源。");
+            ScheduleDeferredSpeakerDispose(worker, disposeResourcesOnTimeout);
+            return false;
+        }
+        catch
+        {
+            InvalidateAudioSession();
+            ScheduleDeferredSpeakerDispose(worker, disposeResourcesOnTimeout);
+            return false;
+        }
+    }
+
+    private static void ScheduleDeferredSpeakerDispose(Task worker, Action? disposeAction)
+    {
+        if (disposeAction is null) return;
+        _ = worker.ContinueWith(
+            _ => disposeAction(),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private async Task TeardownSpeakerResourcesAsync(TimeSpan timeout)
+    {
+        (Action disposeOnce, Action captureMetrics) = DetachSpeakerResources();
+        bool drained = await StopSpeakerWorkerAsync(timeout, disposeOnce).ConfigureAwait(false);
+        captureMetrics();
+        if (drained) disposeOnce();
+    }
+
+    private void TeardownSpeakerResourcesSync(TimeSpan timeout)
+    {
+        System.Threading.Channels.Channel<SpeakerJob>? ch = Interlocked.Exchange(ref _speakerChannel, null);
+        Task? worker = Interlocked.Exchange(ref _speakerWorkerTask, null);
+        if (ch is not null) ch.Writer.TryComplete();
+        (Action disposeOnce, Action captureMetrics) = DetachSpeakerResources();
+        if (worker is null || worker.IsCompleted)
+        {
+            captureMetrics();
+            disposeOnce();
+            return;
+        }
+        bool drained = false;
+        try { drained = worker.Wait(timeout); } catch { drained = false; }
+        captureMetrics();
+        if (drained)
+        {
+            disposeOnce();
+        }
+        else
+        {
+            InvalidateAudioSession();
+            ScheduleDeferredSpeakerDispose(worker, disposeOnce);
+        }
+    }
+
+    private void AccumulateOnlineAndReviewMetrics()
+    {
+        if (_sharedOnlineScheduler is { } sos)
+        {
+            try
+            {
+                SharedOnlineSchedulerMetrics om = sos.GetMetrics();
+                _onlineModelIdLast = om.ModelId;
+                _onlineNumThreadsLast = om.NumThreads;
+                _onlineDecodeStepsTotal += om.DecodeSteps;
+                _onlineSubmittedSamples16kTotal += om.SubmittedSamples16k;
+                _onlineDroppedFrames48kTotal += om.DroppedFrames48k;
+                _onlineWakeupsTotal += om.QueueWakeups;
+            }
+            catch { }
+            try
+            {
+                AggregateReviewMetrics rm = sos.GetAggregateReviewMetrics();
+                _reviewSubmittedTotal += rm.Submitted;
+                _reviewCompletedTotal += rm.Completed;
+                _reviewFailedTotal += rm.Failed;
+                _reviewCancelledTotal += rm.Cancelled;
+                _reviewDroppedTotal += rm.Dropped;
+                _reviewQueueMsTotal += rm.TotalQueueMs;
+                _reviewProcessMsTotal += rm.TotalProcessMs;
+            }
+            catch { }
+        }
+    }
+
+    private void ResetSessionTelemetry()
+    {
+        _sessionMaxSysPeak = 0f;
+        _sessionMaxMicPeak = 0f;
+        _speakerDedupSkipped = 0;
+        _speakerRequestsTotal = 0;
+        _speakerInferencesTotal = 0;
+        _speakerEvictedTotal = 0;
+        _speakerQueueDropped = 0;
+        _speakerTagStatus = "inactive";
+        _sharedOnlineStatus = "inactive";
+        _sharedOfflineStatus = "inactive";
+        _lastVideoEncoderName = "";
+        _lastVideoHardware = null;
+        _lastVideoFellBack = false;
+        _lastVideoCapturedFrames = 0;
+        _lastVideoEncodedFrames = 0;
+        _lastVideoDroppedFrames = 0;
+        _lastVideoCopiedBytes = 0;
+        _lastVideoComparisons = 0;
+        _lastVideoIdenticalFrames = 0;
+        _lastVideoBypassedFrames = 0;
+        _onlineDecodeStepsTotal = 0;
+        _onlineSubmittedSamples16kTotal = 0;
+        _onlineDroppedFrames48kTotal = 0;
+        _onlineWakeupsTotal = 0;
+        _onlineNumThreadsLast = 0;
+        _onlineModelIdLast = "";
+        _reviewSubmittedTotal = 0;
+        _reviewCompletedTotal = 0;
+        _reviewFailedTotal = 0;
+        _reviewCancelledTotal = 0;
+        _reviewDroppedTotal = 0;
+        _reviewQueueMsTotal = 0;
+        _reviewProcessMsTotal = 0;
+        lock (_liveMapGate)
+        {
+            _speakerResolved.Clear();
+            _speakerAttemptedKeys.Clear();
+        }
+        lock (_asrWarnings) _asrWarnings.Clear();
+    }
+
+    private void RecordAsrWarning(string message)
+    {
+        lock (_asrWarnings)
+        {
+            if (_asrWarnings.Count < 16) _asrWarnings.Add(message);
+        }
+    }
+
+    private async Task AwaitAndAuditSessionAsync(string trackLabel, ILiveTranscriptionSession? session)
+    {
+        if (session is null) return;
+        try
+        {
+            LiveTranscriptionResult res = await session.Completion.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            if (res.Cancelled)
+                RecordAsrWarning($"{trackLabel}: 识别已取消。");
+            if (!string.IsNullOrWhiteSpace(res.Error))
+                RecordAsrWarning($"{trackLabel}: {res.Error}");
+            if (res.ReviewRun is { } rr && !string.IsNullOrWhiteSpace(rr.Error))
+                RecordAsrWarning($"{trackLabel} (二遍复核): {rr.Error}");
+            if (res.DroppedFrames > 0)
+                RecordAsrWarning($"{trackLabel}: 丢帧 {res.DroppedFrames}");
+            if (res.MissingFrames > 0)
+                RecordAsrWarning($"{trackLabel}: 缺失采样 {res.MissingFrames}");
+        }
+        catch (TimeoutException)
+        {
+            RecordAsrWarning($"{trackLabel}: 停止收尾超时 (15s)，部分二遍复核可能未完成。");
+        }
+        catch (Exception ex)
+        {
+            RecordAsrWarning($"{trackLabel}: {ex.Message}");
+        }
+        finally
+        {
+            try { session.Dispose(); } catch { }
+        }
+    }
+
+    private void ReleaseSharedOnlineScheduler()
+    {
+        SharedOnlineInferenceScheduler? old = Interlocked.Exchange(ref _sharedOnlineScheduler, null);
+        if (old is not null)
+        {
+            try { old.Dispose(); } catch { }
+        }
+    }
+
+    private void ReleaseSharedSpeakerExtractor()
+    {
+        ManagedSpeakerEmbeddingExtractor? old = Interlocked.Exchange(ref _sharedSpeakerExtractor, null);
+        if (old is not null)
+        {
+            try { old.Dispose(); } catch { }
+        }
+    }
+
+    private async Task<SharedOfflineInferenceScheduler> GetOrCreateSharedSchedulerAsync(LiveSentenceOptions opts, bool requireVad = true)
+    {
+        string key = $"{opts.Model.Directory}|{opts.PunctuationRequested}|{opts.PunctuationModel?.Directory}|{opts.Hotwords}|{opts.VadProfile}|{opts.PreferTenVad}|{_settings.Glossary.Count}|{requireVad}";
         await _warmGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -559,7 +1046,7 @@ public sealed class RecordingEngine : IDisposable
             _sharedScheduler = null;
             _warmSchedulerKey = "";
 
-            SharedOfflineInferenceScheduler created = await SharedOfflineInferenceScheduler.CreateAsync(opts).ConfigureAwait(false);
+            SharedOfflineInferenceScheduler created = await SharedOfflineInferenceScheduler.CreateAsync(opts, requireVad: requireVad).ConfigureAwait(false);
             _sharedScheduler = created;
             _warmSchedulerKey = key;
             UiDispatcher.Post(() => { if (!_disposed) AsrWarmReady.Value = true; });
@@ -604,8 +1091,7 @@ public sealed class RecordingEngine : IDisposable
         Directory.CreateDirectory(_listenTempDir);
         _audioChunkIdx = 0;
         _audioChunkOffsetMs = 0;
-        _liveMap.Clear();
-        _liveStateMap.Clear();
+        ResetLiveSessionBuffers();
         _topicEngine.Reset();
         LiveSegments.Value = [];
         LiveBadges.Value = [];
@@ -613,6 +1099,7 @@ public sealed class RecordingEngine : IDisposable
         LiveSummary.Value = "";
         LiveTopicStatus.Value = "等待足够讨论内容后按话题增量提炼";
         HasAudioActivity.Value = false;
+        ResetSessionTelemetry();
 
         try
         {
@@ -658,20 +1145,33 @@ public sealed class RecordingEngine : IDisposable
 
     public async Task StopLiveCaptionOnlyAsync()
     {
-        if (!IsListeningOnly.Value && _listenSysTap is null && _listenMicTap is null) return;
+        // Never tear down resources owned by an active full recording session.
+        if (IsRecording.Value) return;
+        // Always clean up partial startup resources even if neither level tap was created yet.
+        bool hasAnyResource = IsListeningOnly.Value
+            || _listenSysTap is not null || _listenMicTap is not null
+            || _sysAsr is not null || _micAsr is not null
+            || _sharedOnlineScheduler is not null || _sharedSpeakerExtractor is not null
+            || _listenTempDir is not null;
+        if (!hasAnyResource) return;
+
         await _sessionGate.WaitAsync();
         try
         {
+            if (IsRecording.Value) return;
+            double listenDurationSec = _elapsed.Elapsed.TotalSeconds;
             _listenSysTap?.Dispose(); _listenSysTap = null;
             _listenMicTap?.Dispose(); _listenMicTap = null;
-            if (_sysAsr is not null) { try { await _sysAsr.Completion.WaitAsync(TimeSpan.FromSeconds(2)); } catch { } _sysAsr.Dispose(); _sysAsr = null; }
-            if (_micAsr is not null) { try { await _micAsr.Completion.WaitAsync(TimeSpan.FromSeconds(2)); } catch { } _micAsr.Dispose(); _micAsr = null; }
+            await AwaitAndAuditSessionAsync("system", _sysAsr); _sysAsr = null;
+            await AwaitAndAuditSessionAsync("microphone", _micAsr); _micAsr = null;
+            await TeardownSpeakerResourcesAsync(TimeSpan.FromSeconds(15));
+            AccumulateOnlineAndReviewMetrics();
+            ReleaseSharedOnlineScheduler();
             _micObserver?.Dispose(); _micObserver = null;
-            _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
-            _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
             _aec?.Dispose(); _aec = null;
             if (!IsRecording.Value) ReleaseSharedScheduler();
             if (_listenTempDir is not null) { TryDeleteDir(_listenTempDir); _listenTempDir = null; }
+            WriteTelemetrySnapshot("listen_only", listenDurationSec, finalizationMs: 0);
             IsListeningOnly.Value = false;
             HasAudioActivity.Value = false;
             _elapsed.Stop();
@@ -687,8 +1187,12 @@ public sealed class RecordingEngine : IDisposable
 
     public void ClearLiveTranscript()
     {
-        _liveMap.Clear();
-        _liveStateMap.Clear();
+        lock (_liveMapGate)
+        {
+            _liveMap.Clear();
+            _liveStateMap.Clear();
+            _speakerResolved.Clear();
+        }
         _topicEngine.Reset();
         LiveSegments.Value = [];
         LiveBadges.Value = [];
@@ -870,8 +1374,7 @@ public sealed class RecordingEngine : IDisposable
         _audioChunkIdx = 0;
         _videoSpanStartMs = 0;
         _audioChunkOffsetMs = 0;
-        _liveMap.Clear();
-        _liveStateMap.Clear();
+        ResetLiveSessionBuffers();
         _topicEngine.Reset();
         LiveSegments.Value = [];
         LiveBadges.Value = [];
@@ -880,8 +1383,7 @@ public sealed class RecordingEngine : IDisposable
         LiveTopicStatus.Value = "等待足够讨论内容后按话题增量提炼";
         // Preserve MeetingNotes if the user pre-typed agenda/notes before clicking Start
         SwitchCount.Value = 0;
-        _sessionMaxSysPeak = 0f;
-        _sessionMaxMicPeak = 0f;
+        ResetSessionTelemetry();
         _startedAt = DateTime.Now;
         _anchorUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -1058,6 +1560,7 @@ public sealed class RecordingEngine : IDisposable
         IsBusy.Value = true;
         Status.Value = "正在停止共享时钟并封装多轨会议文件…";
         _elapsed.Stop();
+        var finalizationSw = Stopwatch.StartNew();
 
         try
         {
@@ -1159,7 +1662,16 @@ public sealed class RecordingEngine : IDisposable
                 _store.SaveDualTrackManifest(meta, manifest);
             }
 
-            List<SimpleSegment> segs = _liveMap.Values.OrderBy(s => s.StartMs).ToList();
+            List<SimpleSegment> segs;
+            lock (_liveMapGate)
+            {
+                foreach ((string liveKey, string resolved) in _speakerResolved)
+                {
+                    if (_liveMap.TryGetValue(liveKey, out SimpleSegment? existing) && !string.IsNullOrEmpty(resolved))
+                        existing.Speaker = resolved;
+                }
+                segs = _liveMap.Values.OrderBy(s => s.StartMs).ToList();
+            }
             if (segs.Count > 0) _store.SaveTranscript(meta, segs);
             if (!string.IsNullOrWhiteSpace(MeetingNotes)) _store.SaveNotes(meta, MeetingNotes);
             if (!string.IsNullOrWhiteSpace(LiveSummary.Value)) _store.SaveSummary(meta, LiveSummary.Value);
@@ -1188,7 +1700,18 @@ public sealed class RecordingEngine : IDisposable
                 : sysAllSilent
                     ? "（提示：系统声全程未检测到声音，可检查播放设备/系统音量或在设置开启双轨独立备份）"
                     : "";
-            Status.Value = $"已保存：{meta.Title}（{meta.DurationLabel}，{segs.Count} 句字幕）{silenceHint}";
+            string encoderSummary = !string.IsNullOrWhiteSpace(_lastVideoEncoderName)
+                ? $" · 编码器：{_lastVideoEncoderName}{(_lastVideoHardware == true ? "(硬编)" : _lastVideoHardware == false ? "(软编)" : "")}"
+                : "";
+            string warnSummary;
+            lock (_asrWarnings)
+            {
+                warnSummary = _asrWarnings.Count > 0 ? $" · 识别提示：{_asrWarnings.Count} 项" : "";
+            }
+            finalizationSw.Stop();
+            WriteTelemetrySnapshot(finalMedia?.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) == true ? "video_audio" : "audio_only",
+                durationSec, finalizationSw.ElapsedMilliseconds);
+            Status.Value = $"已保存：{meta.Title}（{meta.DurationLabel}，{segs.Count} 句字幕{encoderSummary}{warnSummary}）{silenceHint}";
             if (sysAllSilent)
             {
                 AppHost.Toast(
@@ -1284,6 +1807,13 @@ public sealed class RecordingEngine : IDisposable
             _screenSession = await _capture.ScreenRecorder.StartAsync(target.Id, _curVideoPath, fps, encPref);
         }
 
+        if (_screenSession is IVideoEncodingSession encSess && encSess.EncodingEvidence is { } ev)
+        {
+            _lastVideoEncoderName = ev.EncoderName;
+            _lastVideoHardware = ev.Hardware;
+            _lastVideoFellBack = ev.FellBack;
+            ActiveVideoEncoderLabel.Value = $"{ev.EncoderName}{(ev.Hardware ? " (GPU硬编)" : ev.FellBack ? " (回退软编)" : " (软编)")}";
+        }
         if (_screenSession is IScreenFrameTelemetry tel)
             tel.PreviewEnabled = _visible && _settings.ShowPreview;
     }
@@ -1292,16 +1822,36 @@ public sealed class RecordingEngine : IDisposable
     {
         if (_screenSession is { } sc)
         {
+            // Isolate telemetry collection completely so a metrics failure can NEVER skip StopAsync().
+            try
+            {
+                if (sc is IScreenFrameTelemetry tel)
+                {
+                    ScreenFrameMetrics fm = tel.GetFrameMetrics();
+                    _lastVideoCopiedBytes += fm.CopiedBytes;
+                    _lastVideoComparisons += fm.ContentComparisons;
+                    _lastVideoIdenticalFrames += fm.IdenticalFrames;
+                    _lastVideoBypassedFrames += fm.ComparisonBypassedFrames;
+                }
+            }
+            catch { }
+
             try
             {
                 ScreenRecordingResult sr = stopSharedClock
                     ? await sc.StopAsync()
                     : await sc.StopSegmentAsync();
+                if (!string.IsNullOrWhiteSpace(sr.EncoderName)) _lastVideoEncoderName = sr.EncoderName;
+                if (sr.HardwareEncoding.HasValue) _lastVideoHardware = sr.HardwareEncoding;
+                _lastVideoFellBack = sr.EncoderFellBack;
+                _lastVideoCapturedFrames += sr.CapturedFrames;
+                _lastVideoEncodedFrames += sr.EncodedFrames;
+                _lastVideoDroppedFrames += sr.DroppedFrames;
                 string? saved = sr.Saved ? (sr.Path ?? _curVideoPath) : null;
                 if (!string.IsNullOrWhiteSpace(saved) && File.Exists(saved))
                     _videoChunks.Add(new VideoChunk(saved, Math.Max(0, nowMs - _videoSpanStartMs)));
             }
-            catch { }
+            catch (Exception ex) { RecordAsrWarning("video: " + ex.Message); }
             _screenSession = null;
             _curVideoPath = null;
         }
@@ -1335,8 +1885,17 @@ public sealed class RecordingEngine : IDisposable
         string stage, bool recordSys, bool recordMic)
     {
         int idx = ++_audioChunkIdx;
+        int sessionGen;
+        lock (_liveMapGate)
+        {
+            sessionGen = Interlocked.Increment(ref _audioSessionGen);
+            _speakerAttemptedKeys.Clear();
+        }
         long offsetMs = _audioChunkOffsetMs;
         string mode = _settings.AsrMode;
+        _sharedOnlineStatus = "inactive";
+        _sharedOfflineStatus = "inactive";
+        _speakerTagStatus = "inactive";
 
         // Initialize WebRTC AEC3 whenever both System + Mic are active and AEC is enabled
         _aec?.Dispose();
@@ -1376,10 +1935,32 @@ public sealed class RecordingEngine : IDisposable
         int micMaxSpeakers = expectedTotal > 0 ? expectedTotal : 12;
         float knownMatchThreshold = selectedIds.Count > 0 ? 0.48f : 0.50f;
 
-        if (recordSys && speakerModel is not null)
-            _sysSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: recordMic ? "对方·" : "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: sysMaxSpeakers);
-        if (recordMic && !singleUserMic && speakerModel is not null)
-            _micSpeakerTagger = new LiveVoiceprintSpeakerTagger(speakerModel, threshold: 0.54f, prefix: "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: micMaxSpeakers);
+        ReleaseSharedSpeakerExtractor();
+        if (speakerModel is not null && (recordSys || (recordMic && !singleUserMic)))
+        {
+            string embPath = Path.Combine(speakerModel.Directory, speakerModel.EmbeddingFileName);
+            if (File.Exists(embPath))
+            {
+                var sharedEmb = new ManagedSpeakerEmbeddingExtractor(embPath, threads: 1);
+                _sharedSpeakerExtractor = sharedEmb;
+                if (recordSys)
+                    _sysSpeakerTagger = new LiveVoiceprintSpeakerTagger(sharedEmb, threshold: 0.54f, prefix: recordMic ? "对方·" : "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: sysMaxSpeakers);
+                if (recordMic && !singleUserMic)
+                    _micSpeakerTagger = new LiveVoiceprintSpeakerTagger(sharedEmb, threshold: 0.54f, prefix: "说话人 ", knownProfiles: knownVoices, knownThreshold: knownMatchThreshold, maxSpeakers: micMaxSpeakers);
+                StartSpeakerWorker();
+                _speakerTagStatus = $"shared:{speakerModel.EmbeddingFileName}:t1";
+            }
+            else
+            {
+                _speakerTagStatus = "missing_model_file";
+                RecordAsrWarning($"声纹模型文件缺失：{speakerModel.EmbeddingFileName}");
+            }
+        }
+        else if (_settings.EnableLiveSpeakerTag)
+        {
+            _speakerTagStatus = speakerModel is null ? "model_not_installed" : "single_user_mic";
+        }
+        var sessionCtx = new AudioSessionContext(sessionGen, _sysSpeakerTagger, _micSpeakerTagger);
 
         // Cloud ASR branch (with explicit privacy consent + automatic fallback to local flagship!)
         if (mode == "cloud")
@@ -1458,6 +2039,7 @@ public sealed class RecordingEngine : IDisposable
                     Glossary: _settings.GetGlossaryPairs());
 
                 SharedOfflineInferenceScheduler scheduler = await GetOrCreateSharedSchedulerAsync(sentenceOpts);
+                _sharedOfflineStatus = $"shared:{scheduler.Identity.ModelId}";
 
                 IRecordedAudioObserver? sysObs = null;
                 IRecordedAudioObserver? micObs = null;
@@ -1465,7 +2047,7 @@ public sealed class RecordingEngine : IDisposable
                 if (recordSys)
                 {
                     var prog = new Progress<LiveTranscriptionUpdate>(u =>
-                        OnLiveUpdate($"sys{idx}", recordMic ? "对方" : "", offsetMs, u, _sysSpeakerTagger, isSystem: true, isMic: false));
+                        OnLiveUpdate(sessionCtx, $"sys{idx}", recordMic ? "对方" : "", offsetMs, u, sessionCtx.SysTagger, isSystem: true, isMic: false));
                     _sysAsr = scheduler.CreateTrackSession(
                         "system",
                         prog,
@@ -1475,14 +2057,14 @@ public sealed class RecordingEngine : IDisposable
                         liveDenoiseMode: _settings.Dsp.LiveDenoiseMode,
                         neuralAttenuationLimitDb: _settings.Dsp.NeuralAttenuationLimitDb,
                         auxiliaryModelRoot: _settings.ModelDir);
-                    sysObs = new SystemTrackObserver(_sysAsr, _sysSpeakerTagger, _aec, hostNowUs);
+                    sysObs = new SystemTrackObserver(_sysAsr, sessionCtx.SysTagger, _aec, hostNowUs);
                 }
 
                 if (recordMic)
                 {
                     string micDefaultSpeaker = singleUserMic ? localUser : (recordSys ? "麦·1" : "");
                     var prog = new Progress<LiveTranscriptionUpdate>(u =>
-                        OnLiveUpdate($"mic{idx}", micDefaultSpeaker, offsetMs, u, _micSpeakerTagger, isSystem: false, isMic: true));
+                        OnLiveUpdate(sessionCtx, $"mic{idx}", micDefaultSpeaker, offsetMs, u, sessionCtx.MicTagger, isSystem: false, isMic: true));
                     _micAsr = scheduler.CreateTrackSession(
                         "microphone",
                         prog,
@@ -1492,7 +2074,7 @@ public sealed class RecordingEngine : IDisposable
                         liveDenoiseMode: _settings.Dsp.LiveDenoiseMode,
                         neuralAttenuationLimitDb: _settings.Dsp.NeuralAttenuationLimitDb,
                         auxiliaryModelRoot: _settings.ModelDir);
-                    _micObserver = new MicTrackObserver(_micAsr, _micSpeakerTagger, _aec, hostNowUs);
+                    _micObserver = new MicTrackObserver(_micAsr, sessionCtx.MicTagger, _aec, hostNowUs);
                     micObs = _micObserver;
                 }
 
@@ -1511,7 +2093,7 @@ public sealed class RecordingEngine : IDisposable
             }
         }
 
-        // Local Streaming (Zipformer + optional 2nd-pass flagship review sharing warm resident scheduler!)
+        // Local Streaming (Single shared Zipformer OnlineRecognizer + optional 2nd-pass flagship review sharing warm resident scheduler!)
         bool useReview = mode == "balanced";
         SharedOfflineInferenceScheduler? warmReviewScheduler = null;
         if (useReview && offlineModel is not null)
@@ -1527,26 +2109,67 @@ public sealed class RecordingEngine : IDisposable
                     VadProfile: _settings.Dsp.VadProfile,
                     PreferTenVad: _settings.Dsp.PreferTenVad,
                     Glossary: _settings.GetGlossaryPairs());
-                warmReviewScheduler = await GetOrCreateSharedSchedulerAsync(reviewSentenceOpts);
+                // Review mode does not require standalone silero_vad.onnx to share the offline recognizer.
+                warmReviewScheduler = await GetOrCreateSharedSchedulerAsync(reviewSentenceOpts, requireVad: false);
+                _sharedOfflineStatus = $"shared:{warmReviewScheduler.Identity.ModelId}";
             }
-            catch { warmReviewScheduler = null; }
+            catch (Exception ex)
+            {
+                warmReviewScheduler = null;
+                _sharedOfflineStatus = $"fallback_per_track:{ex.Message}";
+                RecordAsrWarning($"二遍共享调度器回退：{ex.Message}");
+                AppHost.Toast("二遍共享调度器未启用", $"已回退为独立复核实例：{ex.Message}", ToastTone.Warning);
+            }
+        }
+        else if (useReview && offlineModel is null)
+        {
+            _sharedOfflineStatus = "missing_offline_model";
+            RecordAsrWarning("当前 balanced 模式未找到离线精校模型，已仅运行流式识别。");
         }
 
         (InstalledOnlineModel? sysOnline, InstalledOnlineModel? micOnline) = ResolveLiveModels(recordSys, recordMic);
         IRecordedAudioObserver? sysStreamObs = null;
         IRecordedAudioObserver? micStreamObs = null;
 
+        ReleaseSharedOnlineScheduler();
+        SharedOnlineInferenceScheduler? sharedOnline = null;
+        InstalledOnlineModel? onlineModel = sysOnline ?? micOnline;
+        if (onlineModel is not null && (sysOnline is null || micOnline is null || string.Equals(sysOnline.Directory, micOnline.Directory, StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var onlineOpts = new SharedOnlineSchedulerOptions(
+                    onlineModel,
+                    Hotwords: _settings.Hotwords ?? "",
+                    Rule3MinUtteranceLength: 18.0f,
+                    NumThreads: 1);
+                sharedOnline = await SharedOnlineInferenceScheduler.CreateAsync(onlineOpts);
+                _sharedOnlineScheduler = sharedOnline;
+                _sharedOnlineStatus = $"shared:{sharedOnline.Identity.ModelId}:t{sharedOnline.NumThreads}";
+            }
+            catch (Exception ex)
+            {
+                sharedOnline = null;
+                _sharedOnlineStatus = $"fallback_per_track:{ex.Message}";
+                RecordAsrWarning($"共享流式调度器回退：{ex.Message}");
+            }
+        }
+
         if (recordSys && sysOnline is not null)
         {
             try
             {
                 var prog = new Progress<LiveTranscriptionUpdate>(u =>
-                    OnLiveUpdate($"sys{idx}", recordMic ? "对方" : "", offsetMs, u, _sysSpeakerTagger, isSystem: true, isMic: false));
+                    OnLiveUpdate(sessionCtx, $"sys{idx}", recordMic ? "对方" : "", offsetMs, u, sessionCtx.SysTagger, isSystem: true, isMic: false));
                 _sysAsr = await CreateStreamingSessionAsync(sysOnline, offlineModel, punctModel, useReview,
-                    Path.Combine(stage, $"rev_sys_{idx:D3}"), "system", prog, warmReviewScheduler);
-                sysStreamObs = new SystemTrackObserver(_sysAsr, _sysSpeakerTagger, _aec, hostNowUs);
+                    Path.Combine(stage, $"rev_sys_{idx:D3}"), "system", prog, warmReviewScheduler, sharedOnline);
+                sysStreamObs = new SystemTrackObserver(_sysAsr, sessionCtx.SysTagger, _aec, hostNowUs);
             }
-            catch (Exception ex) { LiveStatus.Value = "系统声流式异常：" + ex.Message; }
+            catch (Exception ex)
+            {
+                RecordAsrWarning("系统声流式异常：" + ex.Message);
+                LiveStatus.Value = "系统声流式异常：" + ex.Message;
+            }
         }
 
         if (recordMic && micOnline is not null)
@@ -1555,29 +2178,41 @@ public sealed class RecordingEngine : IDisposable
             {
                 string micDefault = singleUserMic ? localUser : (recordSys ? "麦·1" : "");
                 var prog = new Progress<LiveTranscriptionUpdate>(u =>
-                    OnLiveUpdate($"mic{idx}", micDefault, offsetMs, u, _micSpeakerTagger, isSystem: false, isMic: true));
+                    OnLiveUpdate(sessionCtx, $"mic{idx}", micDefault, offsetMs, u, sessionCtx.MicTagger, isSystem: false, isMic: true));
                 _micAsr = await CreateStreamingSessionAsync(micOnline, offlineModel, punctModel, useReview,
-                    Path.Combine(stage, $"rev_mic_{idx:D3}"), "microphone", prog, warmReviewScheduler);
-                _micObserver = new MicTrackObserver(_micAsr, _micSpeakerTagger, _aec, hostNowUs);
+                    Path.Combine(stage, $"rev_mic_{idx:D3}"), "microphone", prog, warmReviewScheduler, sharedOnline);
+                _micObserver = new MicTrackObserver(_micAsr, sessionCtx.MicTagger, _aec, hostNowUs);
                 micStreamObs = _micObserver;
             }
-            catch (Exception ex) { LiveStatus.Value = "麦克风流式异常：" + ex.Message; }
+            catch (Exception ex)
+            {
+                RecordAsrWarning("麦克风流式异常：" + ex.Message);
+                LiveStatus.Value = "麦克风流式异常：" + ex.Message;
+            }
         }
 
-        string tag = useReview ? "流式 + 二遍精校" : "极速流式";
+        string tag = useReview
+            ? (offlineModel is not null ? "流式 + 二遍精校" : "流式（缺二遍模型）")
+            : "极速流式";
         string? reviewFallbackErr = (_micAsr?.ReviewStatus?.EffectiveMode == "online_only" ? _micAsr.ReviewStatus.Error : null)
             ?? (_sysAsr?.ReviewStatus?.EffectiveMode == "online_only" ? _sysAsr.ReviewStatus.Error : null);
+        int activeTrackCount = (sysStreamObs is not null ? 1 : 0) + (micStreamObs is not null ? 1 : 0);
+        int requestedTrackCount = (recordSys ? 1 : 0) + (recordMic ? 1 : 0);
         if (useReview && !string.IsNullOrWhiteSpace(reviewFallbackErr))
         {
             ActiveChannelLabel.Value = "流式（二遍降级）";
             LiveStatus.Value = $"二遍精校未启用：{reviewFallbackErr}";
+            RecordAsrWarning($"二遍精校未启用：{reviewFallbackErr}");
             AppHost.Toast("二遍精校未启用", reviewFallbackErr, ToastTone.Warning);
         }
         else
         {
             ActiveChannelLabel.Value = tag;
-            LiveStatus.Value = (sysStreamObs is not null || micStreamObs is not null)
-                ? $"● {tag}（双轨）"
+            string trackDesc = activeTrackCount == requestedTrackCount
+                ? (activeTrackCount == 2 ? "双轨" : "单轨")
+                : $"{activeTrackCount}/{requestedTrackCount} 轨可用";
+            LiveStatus.Value = activeTrackCount > 0
+                ? $"● {tag}（{trackDesc}）"
                 : "未检测到可用本地模型（请先前往模型中心下载）";
         }
         return (sysStreamObs, micStreamObs);
@@ -1591,7 +2226,8 @@ public sealed class RecordingEngine : IDisposable
         string evidenceBasePath,
         string sourceName,
         IProgress<LiveTranscriptionUpdate> progress,
-        SharedOfflineInferenceScheduler? sharedReviewScheduler = null)
+        SharedOfflineInferenceScheduler? sharedReviewScheduler = null,
+        SharedOnlineInferenceScheduler? sharedOnlineScheduler = null)
     {
         LiveReviewOptions? reviewOpts = null;
         if (enableReview && offlineModel is not null)
@@ -1613,6 +2249,8 @@ public sealed class RecordingEngine : IDisposable
             PunctuationRequested: _settings.EnableLivePunctuation && punctModel is not null,
             PunctuationModel: punctModel,
             Hotwords: _settings.Hotwords ?? "");
+        if (sharedOnlineScheduler is not null)
+            return await sharedOnlineScheduler.CreateTrackSessionAsync(sourceName, opts, progress);
         return await LiveAudioTranscriber.CreateConfiguredAsync(onlineModel, opts, progress);
     }
 
@@ -1653,14 +2291,16 @@ public sealed class RecordingEngine : IDisposable
         _curSysPath = null;
         _curMicPath = null;
 
-        if (_sysAsr is not null) { try { await _sysAsr.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { } _sysAsr.Dispose(); _sysAsr = null; }
-        if (_micAsr is not null) { try { await _micAsr.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { } _micAsr.Dispose(); _micAsr = null; }
+        await AwaitAndAuditSessionAsync("system", _sysAsr); _sysAsr = null;
+        await AwaitAndAuditSessionAsync("microphone", _micAsr); _micAsr = null;
+        // Drain pending chronological speaker jobs BEFORE saving transcript or disposing taggers/extractor!
+        await TeardownSpeakerResourcesAsync(TimeSpan.FromSeconds(15));
+        AccumulateOnlineAndReviewMetrics();
+        ReleaseSharedOnlineScheduler();
         _micObserver?.Dispose(); _micObserver = null;
         // Release heavyweight offline recognizer immediately when recording stops so idle RAM stays low.
         // During mid-recording hot-switches (stopSharedClock == false), keep it alive for seamless swap.
         if (stopSharedClock) ReleaseSharedScheduler();
-        _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
-        _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
         _aec?.Dispose(); _aec = null;
     }
 
@@ -1787,6 +2427,7 @@ public sealed class RecordingEngine : IDisposable
     }
 
     private void OnLiveUpdate(
+        AudioSessionContext sessionCtx,
         string track,
         string defaultSpeaker,
         long baseOffsetMs,
@@ -1795,6 +2436,8 @@ public sealed class RecordingEngine : IDisposable
         bool isSystem,
         bool isMic)
     {
+        if (sessionCtx.Generation != Volatile.Read(ref _audioSessionGen)) return;
+
         string text = _glossary.Process(u.Text?.Trim() ?? "");
         long durMs = Math.Max(0, (u.EndSample - u.StartSample) * 1000 / 48_000);
         if (IsJunkHallucination(text, durMs)) return;
@@ -1809,70 +2452,88 @@ public sealed class RecordingEngine : IDisposable
         }
 
         string key = $"{track}:{u.Id}";
-        _liveMap.TryGetValue(key, out SimpleSegment? prev);
-        string existingSpeaker = prev is not null && !string.IsNullOrEmpty(prev.Speaker)
-            ? prev.Speaker : defaultSpeaker;
-
-        // Preserve first-pass draft text so users can compare Pass 1 vs Pass 2 directly in the UI!
-        string draftText = prev?.DraftText ?? "";
+        string draftText;
         string badge;
-        if (u.Review is { } rev)
+        lock (_liveMapGate)
         {
-            if (!string.IsNullOrWhiteSpace(rev.OriginalText))
-                draftText = _glossary.Process(StripSpecialAsrTokens(rev.OriginalText));
-            if (rev.State == "pending")
+            // Re-verify Generation inside _liveMapGate so callbacks racing with session teardown never write into a new session.
+            if (sessionCtx.Generation != Volatile.Read(ref _audioSessionGen)) return;
+            _liveMap.TryGetValue(key, out SimpleSegment? prev);
+            // Prefer any speaker already resolved asynchronously by the voiceprint worker so revisions never overwrite it.
+            string existingSpeaker = _speakerResolved.TryGetValue(key, out string? resolvedSpk) && !string.IsNullOrEmpty(resolvedSpk)
+                ? resolvedSpk
+                : prev is not null && !string.IsNullOrEmpty(prev.Speaker)
+                    ? prev.Speaker : defaultSpeaker;
+
+            // Preserve first-pass draft text so users can compare Pass 1 vs Pass 2 directly in the UI!
+            draftText = prev?.DraftText ?? "";
+            if (u.Review is { } rev)
             {
-                badge = "① 一遍初稿 · ⏳ 二遍精校中";
-            }
-            else if (rev.State is "pending_verification" or "pending_source" or "completed" or "verified")
-            {
-                bool changed = !string.IsNullOrWhiteSpace(draftText) && !string.Equals(draftText, text, StringComparison.Ordinal);
-                badge = changed ? "② 二遍精校 ✓（已修订）" : "② 二遍复核 ✓";
+                if (!string.IsNullOrWhiteSpace(rev.OriginalText))
+                    draftText = _glossary.Process(StripSpecialAsrTokens(rev.OriginalText));
+                if (rev.State == "pending")
+                {
+                    badge = "① 一遍初稿 · ⏳ 二遍精校中";
+                }
+                else if (rev.State is "pending_verification" or "pending_source" or "completed" or "verified")
+                {
+                    bool changed = !string.IsNullOrWhiteSpace(draftText) && !string.Equals(draftText, text, StringComparison.Ordinal);
+                    badge = changed ? "② 二遍精校 ✓（已修订）" : "② 二遍复核 ✓";
+                }
+                else
+                {
+                    badge = u.Finalized ? "① 一遍定稿" : "① 实时草稿…";
+                }
             }
             else
             {
-                badge = u.Finalized ? "① 一遍定稿" : "① 实时草稿…";
+                if (!u.Finalized && string.IsNullOrEmpty(draftText))
+                    draftText = text;
+                badge = u.Finalized
+                    ? (_settings.AsrMode == "sentence" ? "旗舰单遍定稿" : "① 一遍定稿")
+                    : "① 实时草稿…";
             }
-        }
-        else
-        {
-            if (!u.Finalized && string.IsNullOrEmpty(draftText))
-                draftText = text;
-            badge = u.Finalized
-                ? (_settings.AsrMode == "sentence" ? "旗舰单遍定稿" : "① 一遍定稿")
-                : "① 实时草稿…";
-        }
 
-        var seg = new SimpleSegment
-        {
-            Id = key,
-            StartMs = startMs,
-            EndMs = endMs,
-            Speaker = existingSpeaker,
-            TrackLabel = isSystem ? "系统声" : "麦克风",
-            DraftText = draftText,
-            Text = text
-        };
-        _liveMap[key] = seg;
-        _liveStateMap[key] = badge;
+            var seg = new SimpleSegment
+            {
+                Id = key,
+                StartMs = startMs,
+                EndMs = endMs,
+                Speaker = existingSpeaker,
+                TrackLabel = isSystem ? "系统声" : "麦克风",
+                DraftText = draftText,
+                Text = text
+            };
+            _liveMap[key] = seg;
+            _liveStateMap[key] = badge;
+        }
         Volatile.Write(ref _liveDirty, 1);
 
+        // Within a single (sessionGen, track), u.Id strictly increments per utterance, so keying on it prevents
+        // Pass-2 revision updates (which may slightly trim EndSample) from triggering duplicate voiceprint inference.
         if (u.Finalized && tagger is not null && u.EndSample - u.StartSample >= 48_000 * 8 / 10)
         {
-            long sSample = u.StartSample, eSample = u.EndSample;
-            _ = Task.Run(() =>
+            string speakerDedupKey = $"{sessionCtx.Generation}:{track}:{u.Id}";
+            if (_speakerAttemptedKeys.TryAdd(speakerDedupKey, 0))
             {
-                try
+                if (_speakerChannel is { } ch)
                 {
-                    string? spk = tagger.IdentifyUtterance(sSample, eSample);
-                    if (!string.IsNullOrEmpty(spk) && _liveMap.TryGetValue(key, out SimpleSegment? cur))
+                    var job = new SpeakerJob(sessionCtx.Generation, key, speakerDedupKey, tagger, u.StartSample, u.EndSample);
+                    if (!ch.Writer.TryWrite(job))
                     {
-                        cur.Speaker = spk;
-                        Volatile.Write(ref _liveDirty, 1);
+                        Interlocked.Increment(ref _speakerQueueDropped);
+                        _speakerAttemptedKeys.TryRemove(speakerDedupKey, out _);
                     }
                 }
-                catch { }
-            });
+                else
+                {
+                    _speakerAttemptedKeys.TryRemove(speakerDedupKey, out _);
+                }
+            }
+            else
+            {
+                Interlocked.Increment(ref _speakerDedupSkipped);
+            }
         }
     }
 
@@ -2263,14 +2924,91 @@ public sealed class RecordingEngine : IDisposable
         _screenSession = null; _sysSession = null; _micSession = null;
         _sysAsr?.Dispose(); _sysAsr = null;
         _micAsr?.Dispose(); _micAsr = null;
+        await TeardownSpeakerResourcesAsync(TimeSpan.FromSeconds(15));
+        ReleaseSharedOnlineScheduler();
         _micObserver?.Dispose(); _micObserver = null;
         _sharedScheduler?.Dispose(); _sharedScheduler = null;
-        _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
-        _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
         _aec?.Dispose(); _aec = null;
         IsRecording.Value = false; IsPaused.Value = false;
         _capture.SetCaptureExclusion(false);
         _onRecordingVisualState?.Invoke(false, false, "00:00");
+    }
+
+    private void WriteTelemetrySnapshot(string sessionKind, double durationSec, long finalizationMs)
+    {
+        try
+        {
+            string logDir = Path.Combine(AppSettings.SettingsDirectory, "logs");
+            Directory.CreateDirectory(logDir);
+            string target = Path.Combine(logDir, "last_recording_telemetry.json");
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
+            {
+                w.WriteStartObject();
+                w.WriteString("timestampUtc", DateTimeOffset.UtcNow.ToString("O"));
+                w.WriteString("sessionKind", sessionKind);
+                w.WriteString("asrMode", _settings.AsrMode);
+                w.WriteNumber("durationSeconds", Math.Round(durationSec, 3));
+                w.WriteNumber("finalizationMs", finalizationMs);
+                w.WriteString("sharedOnlineStatus", _sharedOnlineStatus);
+                w.WriteString("sharedOfflineStatus", _sharedOfflineStatus);
+                w.WriteString("speakerTagStatus", _speakerTagStatus);
+                w.WriteString("aecBackend", ActiveAecBackend.Peek());
+                w.WriteBoolean("speakerTagEnabled", _settings.EnableLiveSpeakerTag);
+                w.WriteString("micSpeakerMode", _settings.MicSpeakerMode.ToString());
+                w.WriteStartArray("warnings");
+                lock (_asrWarnings)
+                {
+                    foreach (string msg in _asrWarnings) w.WriteStringValue(msg);
+                }
+                w.WriteEndArray();
+                w.WriteStartObject("onlineMetrics");
+                if (!string.IsNullOrEmpty(_onlineModelIdLast))
+                {
+                    w.WriteString("modelId", _onlineModelIdLast);
+                    w.WriteNumber("numThreads", _onlineNumThreadsLast);
+                    w.WriteNumber("decodeSteps", _onlineDecodeStepsTotal);
+                    w.WriteNumber("submittedSamples16k", _onlineSubmittedSamples16kTotal);
+                    w.WriteNumber("droppedFrames48k", _onlineDroppedFrames48kTotal);
+                    w.WriteNumber("queueWakeups", _onlineWakeupsTotal);
+                }
+                w.WriteEndObject();
+                w.WriteStartObject("reviewMetrics");
+                w.WriteNumber("submitted", _reviewSubmittedTotal);
+                w.WriteNumber("completed", _reviewCompletedTotal);
+                w.WriteNumber("failed", _reviewFailedTotal);
+                w.WriteNumber("cancelled", _reviewCancelledTotal);
+                w.WriteNumber("dropped", _reviewDroppedTotal);
+                w.WriteNumber("totalQueueMs", _reviewQueueMsTotal);
+                w.WriteNumber("totalProcessMs", _reviewProcessMsTotal);
+                w.WriteEndObject();
+                w.WriteStartObject("speakerMetrics");
+                w.WriteNumber("requests", _speakerRequestsTotal);
+                w.WriteNumber("dedupSkipped", Interlocked.Read(ref _speakerDedupSkipped));
+                w.WriteNumber("inferences", _speakerInferencesTotal);
+                w.WriteNumber("evictedSkipped", _speakerEvictedTotal);
+                w.WriteNumber("queueDropped", Interlocked.Read(ref _speakerQueueDropped));
+                w.WriteEndObject();
+                w.WriteStartObject("videoMetrics");
+                w.WriteString("encoderName", _lastVideoEncoderName);
+                if (_lastVideoHardware.HasValue) w.WriteBoolean("hardwareEncoding", _lastVideoHardware.Value);
+                else w.WriteNull("hardwareEncoding");
+                w.WriteBoolean("fellBack", _lastVideoFellBack);
+                w.WriteNumber("capturedFrames", _lastVideoCapturedFrames);
+                w.WriteNumber("encodedFrames", _lastVideoEncodedFrames);
+                w.WriteNumber("droppedFrames", _lastVideoDroppedFrames);
+                w.WriteNumber("copiedBytes", _lastVideoCopiedBytes);
+                w.WriteNumber("contentComparisons", _lastVideoComparisons);
+                w.WriteNumber("identicalFrames", _lastVideoIdenticalFrames);
+                w.WriteNumber("comparisonBypassedFrames", _lastVideoBypassedFrames);
+                w.WriteEndObject();
+                w.WriteEndObject();
+            }
+            string tmp = target + ".tmp";
+            File.WriteAllBytes(tmp, ms.ToArray());
+            File.Move(tmp, target, overwrite: true);
+        }
+        catch { }
     }
 
     private static string? NullIfEmpty(string s) => string.IsNullOrWhiteSpace(s) ? null : s;
@@ -2286,10 +3024,10 @@ public sealed class RecordingEngine : IDisposable
         _listenMicTap?.Dispose(); _listenMicTap = null;
         _sysAsr?.Dispose(); _sysAsr = null;
         _micAsr?.Dispose(); _micAsr = null;
+        TeardownSpeakerResourcesSync(TimeSpan.FromSeconds(2));
+        ReleaseSharedOnlineScheduler();
         _micObserver?.Dispose(); _micObserver = null;
         _sharedScheduler?.Dispose(); _sharedScheduler = null;
-        _sysSpeakerTagger?.Dispose(); _sysSpeakerTagger = null;
-        _micSpeakerTagger?.Dispose(); _micSpeakerTagger = null;
         _aec?.Dispose(); _aec = null;
         if (_listenTempDir is not null) { TryDeleteDir(_listenTempDir); _listenTempDir = null; }
         _capture.SetCaptureExclusion(false);

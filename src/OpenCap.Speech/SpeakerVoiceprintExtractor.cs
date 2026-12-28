@@ -50,8 +50,14 @@ internal static class SpeakerVoiceprintExtractor
     }
 }
 
-internal sealed class ManagedSpeakerEmbeddingExtractor : IDisposable
+internal interface ISpeakerEmbeddingExtractor : IDisposable
 {
+    float[]? Extract(ReadOnlySpan<float> samples);
+}
+
+public sealed class ManagedSpeakerEmbeddingExtractor : ISpeakerEmbeddingExtractor
+{
+    private readonly object _gate = new();
     private readonly SpeakerEmbeddingExtractor _extractor;
     private bool _disposed;
 
@@ -73,27 +79,28 @@ internal sealed class ManagedSpeakerEmbeddingExtractor : IDisposable
 
     public float[]? Extract(ReadOnlySpan<float> samples)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (samples.Length == 0) return null;
-        using OnlineStream stream = _extractor.CreateStream();
-        if (stream.Handle == IntPtr.Zero) throw new InvalidOperationException("无法创建声纹音频流。");
-        float[] copy = samples.ToArray();
-        try
+        if (samples.IsEmpty) return null;
+        lock (_gate)
         {
-            stream.AcceptWaveform(16_000, copy);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            using OnlineStream stream = _extractor.CreateStream();
+            if (stream.Handle == IntPtr.Zero) throw new InvalidOperationException("无法创建声纹音频流。");
+            NativeOnlineStream.AcceptWaveformSpan(stream, samples, 16_000);
             stream.InputFinished();
             if (!_extractor.IsReady(stream)) return null;
             float[] result = _extractor.Compute(stream);
             if (result.Length is < 1 or > 4096) throw new InvalidDataException("声纹维度无效。");
             return result;
         }
-        finally { Array.Clear(copy); }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _extractor.Dispose();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _extractor.Dispose();
+        }
     }
 }

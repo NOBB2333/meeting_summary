@@ -6,7 +6,24 @@ using System.Text.Json;
 
 namespace OpenCap.Media;
 
-public sealed record MediaProbeInfo(double DurationSeconds, bool HasVideo, bool HasAudio, int Width, int Height, string FormatName);
+public sealed record MediaProbeInfo(
+    double DurationSeconds,
+    bool HasVideo,
+    bool HasAudio,
+    int Width,
+    int Height,
+    string FormatName,
+    string VideoCodec = "",
+    string AudioCodec = "",
+    int SampleRate = 0,
+    int Channels = 0,
+    string PixelFormat = "",
+    string FrameRate = "",
+    string VideoTimeBase = "",
+    string AudioTimeBase = "",
+    string StreamSignature = "",
+    int VideoCount = 0,
+    int AudioCount = 0);
 public sealed record MediaTimeRange(long StartMs, long EndMs);
 
 /// <summary>
@@ -38,22 +55,51 @@ public static class FfmpegCli
                 formatName = fn.GetString() ?? "";
         }
         bool hasVideo = false, hasAudio = false;
-        int w = 0, h = 0;
+        int w = 0, h = 0, sampleRate = 0, channels = 0, videoCount = 0, audioCount = 0;
+        string videoCodec = "", audioCodec = "", pixFmt = "", frameRate = "", videoTb = "", audioTb = "";
+        var sigParts = new List<string>();
         if (doc.RootElement.TryGetProperty("streams", out JsonElement streams))
         {
             foreach (JsonElement s in streams.EnumerateArray())
             {
                 string type = s.TryGetProperty("codec_type", out JsonElement ctEl) ? ctEl.GetString() ?? "" : "";
+                string codec = s.TryGetProperty("codec_name", out JsonElement cn) ? cn.GetString() ?? "" : "";
+                string profile = s.TryGetProperty("profile", out JsonElement pr) ? pr.GetString() ?? "" : "";
+                string tb = s.TryGetProperty("time_base", out JsonElement tbe) ? tbe.GetString() ?? "" : "";
                 if (type == "video")
                 {
-                    hasVideo = true;
-                    if (s.TryGetProperty("width", out JsonElement we)) w = we.GetInt32();
-                    if (s.TryGetProperty("height", out JsonElement he)) h = he.GetInt32();
+                    videoCount++;
+                    int sw = s.TryGetProperty("width", out JsonElement we) ? we.GetInt32() : 0;
+                    int sh = s.TryGetProperty("height", out JsonElement he) ? he.GetInt32() : 0;
+                    string pf = s.TryGetProperty("pix_fmt", out JsonElement pfe) ? pfe.GetString() ?? "" : "";
+                    string fr = s.TryGetProperty("avg_frame_rate", out JsonElement fre) ? fre.GetString() ?? "" : "";
+                    sigParts.Add($"v:{codec}:{profile}:{tb}:{sw}x{sh}:{pf}:{fr}");
+                    if (!hasVideo)
+                    {
+                        hasVideo = true;
+                        w = sw; h = sh; videoCodec = codec; pixFmt = pf; frameRate = fr; videoTb = tb;
+                    }
                 }
-                else if (type == "audio") hasAudio = true;
+                else if (type == "audio")
+                {
+                    audioCount++;
+                    int sr = s.TryGetProperty("sample_rate", out JsonElement sre) && int.TryParse(sre.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int srv) ? srv : 0;
+                    int ch = s.TryGetProperty("channels", out JsonElement che) ? che.GetInt32() : 0;
+                    string cl = s.TryGetProperty("channel_layout", out JsonElement cle) ? cle.GetString() ?? "" : "";
+                    sigParts.Add($"a:{codec}:{profile}:{tb}:{sr}:{ch}:{cl}");
+                    if (!hasAudio)
+                    {
+                        hasAudio = true;
+                        audioCodec = codec; sampleRate = sr; channels = ch; audioTb = tb;
+                    }
+                }
+                else
+                {
+                    sigParts.Add($"{type}:{codec}:{tb}");
+                }
             }
         }
-        return new MediaProbeInfo(duration, hasVideo, hasAudio, w, h, formatName);
+        return new MediaProbeInfo(duration, hasVideo, hasAudio, w, h, formatName, videoCodec, audioCodec, sampleRate, channels, pixFmt, frameRate, videoTb, audioTb, string.Join('|', sigParts), videoCount, audioCount);
     }
 
     public static async Task<float[]> ExtractWaveformAsync(string path, int barCount = 120, CancellationToken ct = default)
@@ -113,8 +159,23 @@ public static class FfmpegCli
         return RunAsync(["-y", "-i", pathA, "-i", pathB, "-filter_complex", filter, "-map", "[out]", "-c:a", "aac", "-b:a", "128k", outputM4a], ct);
     }
 
-    public static Task MuxVideoAudioAsync(string videoPath, string audioPath, string outputMp4, CancellationToken ct = default)
-        => RunAsync(["-y", "-i", videoPath, "-i", audioPath, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", outputMp4], ct);
+    public static async Task MuxVideoAudioAsync(string videoPath, string audioPath, string outputMp4, CancellationToken ct = default)
+    {
+        bool copyAudio = false;
+        if (FindFfprobe() is not null)
+        {
+            try
+            {
+                MediaProbeInfo audioProbe = await ProbeAsync(audioPath, ct);
+                copyAudio = audioProbe.HasAudio && string.Equals(audioProbe.AudioCodec, "aac", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { copyAudio = false; }
+        }
+        string[] audioArgs = copyAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "128k"];
+        // Explicitly map 0:v:0 + 1:a:0 so an embedded silent anullsrc track in master_video.mp4 can never beat master_mix.m4a.
+        await RunAsync(["-y", "-i", videoPath, "-i", audioPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", .. audioArgs, "-shortest", outputMp4], ct);
+    }
 
     /// <summary>Creates a clean black-slate MP4 segment from an audio-only chunk so it can concat with video chunks seamlessly.</summary>
     public static Task PadAudioToVideoAsync(string audioPath, string outputMp4, int width = 1280, int height = 720, int fps = 15, CancellationToken ct = default)
@@ -137,12 +198,16 @@ public static class FfmpegCli
     {
         var valid = inputPaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
         if (valid.Count == 0) throw new InvalidOperationException("没有可拼接的媒体文件。");
+        string fullOut = Path.GetFullPath(outputPath);
         if (valid.Count == 1)
         {
-            if (!string.Equals(Path.GetFullPath(valid[0]), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
-                File.Copy(valid[0], outputPath, overwrite: true);
+            if (!string.Equals(Path.GetFullPath(valid[0]), fullOut, StringComparison.OrdinalIgnoreCase))
+                File.Copy(valid[0], fullOut, overwrite: true);
             return;
         }
+        // Refuse colliding output path before probing or touching any file.
+        if (valid.Any(p => string.Equals(Path.GetFullPath(p), fullOut, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("拼接输出路径不能与输入文件相同。");
 
         // Probe every input to decide video+audio vs audio-only concat
         var probes = new List<MediaProbeInfo>(valid.Count);
@@ -153,69 +218,154 @@ public static class FfmpegCli
             || outputPath.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
             || !anyVideo;
 
-        var args = new List<string> { "-y" };
-        foreach (string p in valid) { args.Add("-i"); args.Add(p); }
-
-        var sb = new StringBuilder();
-        var concatInputs = new StringBuilder();
-        int targetW = probes.Where(p => p.HasVideo && p.Width > 0).Select(p => p.Width).DefaultIfEmpty(1280).Max();
-        int targetH = probes.Where(p => p.HasVideo && p.Height > 0).Select(p => p.Height).DefaultIfEmpty(720).Max();
-        targetW = Math.Clamp(targetW / 2 * 2, 320, 1920);
-        targetH = Math.Clamp(targetH / 2 * 2, 240, 1080);
-
-        for (int i = 0; i < valid.Count; i++)
+        string outDir = Path.GetDirectoryName(fullOut) ?? Path.GetTempPath();
+        Directory.CreateDirectory(outDir);
+        string tempOut = Path.Combine(outDir, $".opencap-concat-{Guid.NewGuid():N}{Path.GetExtension(fullOut)}");
+        try
         {
-            MediaProbeInfo info = probes[i];
-            if (!audioOut)
+            // Lossless stream-copy fast path only for single-video / single-audio / 1v+1a inputs with identical signatures & time bases.
+            if (AreStreamCopyCompatible(probes, audioOut))
             {
-                if (info.HasVideo)
+                string listFile = Path.Combine(Path.GetTempPath(), $"opencap-concat-list-{Guid.NewGuid():N}.txt");
+                var listSb = new StringBuilder();
+                foreach (string p in valid)
                 {
-                    sb.AppendLine($"[{i}:v]scale={targetW}:{targetH}:force_original_aspect_ratio=decrease,pad={targetW}:{targetH}:(ow-iw)/2:(oh-ih)/2:color=0x0c1018,setsar=1,fps=15,format=yuv420p[v{i}];");
+                    string escaped = Path.GetFullPath(p).Replace('\\', '/').Replace("'", "'\\''");
+                    listSb.Append("file '").Append(escaped).AppendLine("'");
+                }
+                await File.WriteAllTextAsync(listFile, listSb.ToString(), new UTF8Encoding(false), ct);
+                try
+                {
+                    var concatArgs = new List<string> { "-y", "-f", "concat", "-safe", "0", "-i", listFile };
+                    if (!audioOut && probes[0].HasVideo) concatArgs.AddRange(["-map", "0:v:0"]);
+                    if (probes[0].HasAudio) concatArgs.AddRange(["-map", "0:a:0"]);
+                    concatArgs.AddRange(["-c", "copy", tempOut]);
+                    await RunAsync(concatArgs, ct);
+                    if (FindFfprobe() is not null)
+                    {
+                        MediaProbeInfo verified = await ProbeAsync(tempOut, ct);
+                        double expectedDuration = probes.Sum(p => Math.Max(0, p.DurationSeconds));
+                        double tolerance = Math.Clamp(expectedDuration * 0.02, 0.5, 5.0);
+                        int expectedVideos = audioOut ? 0 : probes[0].VideoCount;
+                        int expectedAudios = probes[0].AudioCount;
+                        bool tracksMatch = verified.VideoCount == expectedVideos
+                            && verified.AudioCount == expectedAudios
+                            && string.Equals(verified.VideoCodec, probes[0].VideoCodec, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(verified.AudioCodec, probes[0].AudioCodec, StringComparison.OrdinalIgnoreCase)
+                            && verified.Width == probes[0].Width
+                            && verified.Height == probes[0].Height
+                            && Math.Abs(verified.DurationSeconds - expectedDuration) <= tolerance;
+                        if (!tracksMatch)
+                            throw new InvalidDataException("无损拼接结果未能通过轨道与时长校验。");
+                    }
+                    File.Move(tempOut, fullOut, overwrite: true);
+                    return;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception)
+                {
+                    try { if (File.Exists(tempOut)) File.Delete(tempOut); } catch { }
+                    // Fall back to filter_complex normalize+concat without ever touching the caller's existing outputPath.
+                }
+                finally
+                {
+                    try { File.Delete(listFile); } catch { }
+                }
+            }
+
+            var args = new List<string> { "-y" };
+            foreach (string p in valid) { args.Add("-i"); args.Add(p); }
+
+            var sb = new StringBuilder();
+            var concatInputs = new StringBuilder();
+            int targetW = probes.Where(p => p.HasVideo && p.Width > 0).Select(p => p.Width).DefaultIfEmpty(1280).Max();
+            int targetH = probes.Where(p => p.HasVideo && p.Height > 0).Select(p => p.Height).DefaultIfEmpty(720).Max();
+            targetW = Math.Clamp(targetW / 2 * 2, 320, 1920);
+            targetH = Math.Clamp(targetH / 2 * 2, 240, 1080);
+
+            for (int i = 0; i < valid.Count; i++)
+            {
+                MediaProbeInfo info = probes[i];
+                if (!audioOut)
+                {
+                    if (info.HasVideo)
+                    {
+                        sb.AppendLine($"[{i}:v]scale={targetW}:{targetH}:force_original_aspect_ratio=decrease,pad={targetW}:{targetH}:(ow-iw)/2:(oh-ih)/2:color=0x0c1018,setsar=1,fps=15,format=yuv420p[v{i}];");
+                    }
+                    else
+                    {
+                        string dur = Math.Max(0.2, info.DurationSeconds).ToString("F3", CultureInfo.InvariantCulture);
+                        sb.AppendLine($"color=c=0x0c1018:s={targetW}x{targetH}:r=15:d={dur},format=yuv420p[v{i}];");
+                    }
+                    concatInputs.Append($"[v{i}]");
+                }
+                if (info.HasAudio)
+                {
+                    sb.AppendLine($"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
                 }
                 else
                 {
                     string dur = Math.Max(0.2, info.DurationSeconds).ToString("F3", CultureInfo.InvariantCulture);
-                    sb.AppendLine($"color=c=0x0c1018:s={targetW}x{targetH}:r=15:d={dur},format=yuv420p[v{i}];");
+                    sb.AppendLine($"anullsrc=r=48000:cl=stereo,atrim=0:{dur}[a{i}];");
                 }
-                concatInputs.Append($"[v{i}]");
+                concatInputs.Append($"[a{i}]");
             }
-            if (info.HasAudio)
+
+            if (audioOut)
             {
-                sb.AppendLine($"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];");
+                sb.AppendLine($"{concatInputs}concat=n={valid.Count}:v=0:a=1[outa]");
+                string scriptFile = Path.Combine(Path.GetTempPath(), $"opencap-concat-{Guid.NewGuid():N}.txt");
+                await File.WriteAllTextAsync(scriptFile, sb.ToString(), ct);
+                try
+                {
+                    args.AddRange(["-/filter_complex", scriptFile, "-map", "[outa]", "-c:a", "aac", "-b:a", "128k", tempOut]);
+                    await RunAsync(args, ct);
+                }
+                finally { try { File.Delete(scriptFile); } catch { } }
             }
             else
             {
-                string dur = Math.Max(0.2, info.DurationSeconds).ToString("F3", CultureInfo.InvariantCulture);
-                sb.AppendLine($"anullsrc=r=48000:cl=stereo,atrim=0:{dur}[a{i}];");
+                sb.AppendLine($"{concatInputs}concat=n={valid.Count}:v=1:a=1[outv][outa]");
+                string scriptFile = Path.Combine(Path.GetTempPath(), $"opencap-concat-{Guid.NewGuid():N}.txt");
+                await File.WriteAllTextAsync(scriptFile, sb.ToString(), ct);
+                try
+                {
+                    args.AddRange(["-/filter_complex", scriptFile, "-map", "[outv]", "-map", "[outa]",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", tempOut]);
+                    await RunAsync(args, ct);
+                }
+                finally { try { File.Delete(scriptFile); } catch { } }
             }
-            concatInputs.Append($"[a{i}]");
-        }
 
+            File.Move(tempOut, fullOut, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tempOut)) File.Delete(tempOut); } catch { }
+        }
+    }
+
+    private static bool AreStreamCopyCompatible(IReadOnlyList<MediaProbeInfo> probes, bool audioOut)
+    {
+        if (probes.Count < 2) return false;
+        MediaProbeInfo first = probes[0];
+        if (string.IsNullOrEmpty(first.StreamSignature)) return false;
         if (audioOut)
         {
-            sb.AppendLine($"{concatInputs}concat=n={valid.Count}:v=0:a=1[outa]");
-            string scriptFile = Path.Combine(Path.GetTempPath(), $"opencap-concat-{Guid.NewGuid():N}.txt");
-            await File.WriteAllTextAsync(scriptFile, sb.ToString(), ct);
-            try
-            {
-                args.AddRange(["-/filter_complex", scriptFile, "-map", "[outa]", "-c:a", "aac", "-b:a", "128k", outputPath]);
-                await RunAsync(args, ct);
-            }
-            finally { try { File.Delete(scriptFile); } catch { } }
+            if (first.VideoCount != 0 || first.AudioCount != 1 || string.IsNullOrEmpty(first.AudioCodec)
+                || string.IsNullOrEmpty(first.AudioTimeBase) || first.SampleRate <= 0 || first.Channels <= 0)
+                return false;
+            return probes.All(p => p.VideoCount == 0 && p.AudioCount == 1
+                && string.Equals(p.StreamSignature, first.StreamSignature, StringComparison.Ordinal));
         }
-        else
-        {
-            sb.AppendLine($"{concatInputs}concat=n={valid.Count}:v=1:a=1[outv][outa]");
-            string scriptFile = Path.Combine(Path.GetTempPath(), $"opencap-concat-{Guid.NewGuid():N}.txt");
-            await File.WriteAllTextAsync(scriptFile, sb.ToString(), ct);
-            try
-            {
-                args.AddRange(["-/filter_complex", scriptFile, "-map", "[outv]", "-map", "[outa]",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", outputPath]);
-                await RunAsync(args, ct);
-            }
-            finally { try { File.Delete(scriptFile); } catch { } }
-        }
+        if (first.VideoCount != 1 || first.AudioCount > 1 || string.IsNullOrEmpty(first.VideoCodec)
+            || string.IsNullOrEmpty(first.VideoTimeBase) || first.Width <= 0 || first.Height <= 0)
+            return false;
+        if (first.AudioCount == 1 && (string.IsNullOrEmpty(first.AudioCodec) || string.IsNullOrEmpty(first.AudioTimeBase)
+            || first.SampleRate <= 0 || first.Channels <= 0))
+            return false;
+        return probes.All(p => p.VideoCount == 1 && p.AudioCount == first.AudioCount
+            && string.Equals(p.StreamSignature, first.StreamSignature, StringComparison.Ordinal));
     }
 
     /// <summary>Fast single-range cut (optional stream copy).</summary>

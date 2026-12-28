@@ -596,7 +596,8 @@ internal sealed class ManagedOnlineRecognizer : IDisposable
         OnlineModelIdentity model,
         HotwordSelection hotwords,
         float rule3MinUtteranceLength = 18.0f,
-        int numThreads = 2)
+        int numThreads = 2,
+        bool createDefaultStream = true)
     {
         var config = new OnlineRecognizerConfig();
         config.FeatConfig.SampleRate = 16_000;
@@ -634,7 +635,7 @@ internal sealed class ManagedOnlineRecognizer : IDisposable
         try
         {
             _recognizer = new OnlineRecognizer(config);
-            NewStream();
+            if (createDefaultStream) NewStream();
         }
         catch
         {
@@ -668,10 +669,66 @@ internal sealed class ManagedOnlineRecognizer : IDisposable
     public void Accept(ReadOnlySpan<float> samples)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_stream is null || samples.Length == 0) return;
-        float[] copy = samples.ToArray();
-        try { _stream.AcceptWaveform(16_000, copy); }
-        finally { Array.Clear(copy); }
+        if (_stream is null || samples.IsEmpty) return;
+        NativeOnlineStream.AcceptWaveformSpan(_stream, samples, 16_000);
+    }
+
+    internal OnlineStream CreateDetachedStream()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        OnlineStream stream = _recognizer.CreateStream();
+        if (stream.Handle == IntPtr.Zero)
+        {
+            stream.Dispose();
+            throw new InvalidOperationException("无法创建实时识别流。");
+        }
+        return stream;
+    }
+
+    internal bool IsReady(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _recognizer.IsReady(stream);
+    }
+
+    internal bool IsStreamEndpoint(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _recognizer.IsEndpoint(stream);
+    }
+
+    internal string GetText(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        OnlineRecognizerResult result = _recognizer.GetResult(stream);
+        string text = result.Text ?? "";
+        if (text.Length > 100_000) throw new InvalidDataException("实时识别单句过长。");
+        return text;
+    }
+
+    internal void Accept(OnlineStream stream, ReadOnlySpan<float> samples)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (samples.IsEmpty) return;
+        NativeOnlineStream.AcceptWaveformSpan(stream, samples, 16_000);
+    }
+
+    internal void Decode(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _recognizer.Decode(stream);
+    }
+
+    internal void Reset(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _recognizer.Reset(stream);
+    }
+
+    internal void FinishInput(OnlineStream stream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        stream.InputFinished();
     }
 
     public void DecodeReady()

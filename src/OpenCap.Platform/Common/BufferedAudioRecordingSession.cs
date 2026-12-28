@@ -79,8 +79,7 @@ public sealed class BufferedAudioRecordingSession : IAudioRecordingSession, IAud
         _systemGain = systemGain;
         if (systemGain is not null) { _gainLeft = new float[BlockFrames]; _gainRight = new float[BlockFrames]; }
         IInterleavedAudioSink encoded = encoding.Channels == 1 ? new StereoToMonoAudioSink(writer) : writer;
-        if (observer is not null) _observed = new ObservedAudioSink(encoded, observer);
-        IInterleavedAudioSink output = (IInterleavedAudioSink?)_observed ?? encoded;
+        IInterleavedAudioSink output = encoded;
         if (microphoneDenoiseEnabled is not null)
         {
             _microphoneDenoiseEnabled = microphoneDenoiseEnabled;
@@ -88,6 +87,14 @@ public sealed class BufferedAudioRecordingSession : IAudioRecordingSession, IAud
             // live preference here would retroactively change queued audio.
             _microphoneDenoising = new MicrophoneDenoisingSink(output, static () => true);
             output = _microphoneDenoising;
+        }
+        // Keep the realtime observer UPSTREAM of MicrophoneDenoisingSink so WebRTC AEC3, ASR,
+        // and voiceprint receive linear raw microphone audio without nonlinear FFT distortion,
+        // while the saved microphone.m4a file stays denoised and soft-limited.
+        if (observer is not null)
+        {
+            _observed = new ObservedAudioSink(output, observer);
+            output = _observed;
         }
         // The microphone sink limits after denoising. The system route retains its
         // original limiter and never enters the microphone processing chain.

@@ -135,6 +135,12 @@ public interface IRecordedAudioObserver
     void OnCompleted(long endSample, Exception? error);
 }
 
+/// <summary>Optional zero-roundtrip fast path for observers that directly consume 16 kHz mono PCM.</summary>
+public interface IMono16kAudioObserver
+{
+    void OnMono16kSamples(ReadOnlySpan<float> mono16k, long startSample16k);
+}
+
 public interface IRealtimeAudioRecorder
 {
     Task<IAudioRecordingSession> StartAsync(string destination, IRecordedAudioObserver observer,

@@ -14,7 +14,8 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     private const int RingCapacity = SampleRate16k * 20; // 20 s (~1.28 MB)
     private const int MaxSpeakers = 12;
 
-    private readonly object _gate = new();
+    private readonly object _ringGate = new();
+    private readonly object _modelGate = new();
     private readonly float[] _ring = new float[RingCapacity];
     private long _ringFirstSample16k;
     private long _ringNextSample16k;
@@ -26,10 +27,18 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     private readonly IReadOnlyList<VoiceprintProfile> _knownProfiles;
     private readonly float _knownThreshold;
     private readonly int _maxSpeakers;
-    private readonly ManagedSpeakerEmbeddingExtractor _extractor;
+    private readonly ISpeakerEmbeddingExtractor _extractor;
+    private readonly bool _ownsExtractor;
     private readonly float _threshold;
     private readonly string _prefix;
-    private bool _disposed;
+    private long _requestCount;
+    private long _inferenceCount;
+    private long _evictedSkipCount;
+    private int _disposed;
+
+    public long RequestCount => Interlocked.Read(ref _requestCount);
+    public long InferenceCount => Interlocked.Read(ref _inferenceCount);
+    public long EvictedSkipCount => Interlocked.Read(ref _evictedSkipCount);
 
     private sealed class SpeakerCentroid(int id, float[] vector)
     {
@@ -44,13 +53,44 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         string prefix = "说话人 ",
         IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
         float knownThreshold = 0.50f,
-        int maxSpeakers = MaxSpeakers)
+        int maxSpeakers = MaxSpeakers,
+        int numThreads = 1)
     {
         ArgumentNullException.ThrowIfNull(model);
         string embPath = Path.Combine(model.Directory, model.EmbeddingFileName);
         if (!File.Exists(embPath))
             throw new FileNotFoundException("找不到声纹嵌入模型：" + model.EmbeddingFileName, embPath);
-        _extractor = new ManagedSpeakerEmbeddingExtractor(embPath, Math.Clamp(Environment.ProcessorCount, 1, 2));
+        _extractor = new ManagedSpeakerEmbeddingExtractor(embPath, Math.Clamp(numThreads, 1, 2));
+        _ownsExtractor = true;
+        _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
+        _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
+        _maxSpeakers = Math.Clamp(maxSpeakers <= 0 ? MaxSpeakers : maxSpeakers, 1, 20);
+        _prefix = prefix;
+        _knownProfiles = knownProfiles ?? [];
+    }
+
+    public LiveVoiceprintSpeakerTagger(
+        ManagedSpeakerEmbeddingExtractor sharedExtractor,
+        float threshold = 0.56f,
+        string prefix = "说话人 ",
+        IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
+        float knownThreshold = 0.50f,
+        int maxSpeakers = MaxSpeakers)
+        : this((ISpeakerEmbeddingExtractor)sharedExtractor, threshold, prefix, knownProfiles, knownThreshold, maxSpeakers)
+    {
+    }
+
+    internal LiveVoiceprintSpeakerTagger(
+        ISpeakerEmbeddingExtractor sharedExtractor,
+        float threshold = 0.56f,
+        string prefix = "说话人 ",
+        IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
+        float knownThreshold = 0.50f,
+        int maxSpeakers = MaxSpeakers)
+    {
+        ArgumentNullException.ThrowIfNull(sharedExtractor);
+        _extractor = sharedExtractor;
+        _ownsExtractor = false;
         _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
         _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
         _maxSpeakers = Math.Clamp(maxSpeakers <= 0 ? MaxSpeakers : maxSpeakers, 1, 20);
@@ -78,12 +118,12 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     /// </summary>
     public void PushMono16k(ReadOnlySpan<float> mono16k, long startSample16k)
     {
-        if (_disposed || mono16k.IsEmpty) return;
+        if (Volatile.Read(ref _disposed) != 0 || mono16k.IsEmpty) return;
         if (startSample16k < 0) startSample16k = 0;
 
-        lock (_gate)
+        lock (_ringGate)
         {
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             WriteMono16kLocked(mono16k, startSample16k);
         }
     }
@@ -95,27 +135,34 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     /// <summary>Extracts voiceprint for the utterance [startSample16k, endSample16k] at 16 kHz and assigns speaker label.</summary>
     public string? IdentifyUtterance16k(long startSample16k, long endSample16k)
     {
-        if (_disposed) return null;
+        if (Volatile.Read(ref _disposed) != 0) return null;
+        Interlocked.Increment(ref _requestCount);
+
         long start16 = Math.Max(0, startSample16k);
         long end16 = Math.Max(start16, endSample16k);
         int desiredLen = (int)Math.Clamp(end16 - start16, 0, SampleRate16k * 6);
         if (desiredLen < SampleRate16k * 8 / 10) return null; // need >= 0.8 s speech for stable voiceprint
 
         float[] slice;
-        lock (_gate)
+        lock (_ringGate)
         {
-            if (!_clockInitialized || _ringNextSample16k <= _ringFirstSample16k) return null;
+            if (!_clockInitialized || _ringNextSample16k <= _ringFirstSample16k)
+            {
+                Interlocked.Increment(ref _evictedSkipCount);
+                return null;
+            }
             long availableEnd = _ringNextSample16k;
             long availableStart = _ringFirstSample16k;
             long s = Math.Clamp(start16, availableStart, availableEnd);
             long e = Math.Clamp(end16, s, availableEnd);
             int len = (int)Math.Min(e - s, SampleRate16k * 6);
+            // NEVER substitute the tail of the ring buffer when historical audio has already been evicted:
+            // doing so misattributes old sentences to the most recent speaker and pollutes speaker centroids.
             if (len < SampleRate16k * 8 / 10)
             {
-                len = (int)Math.Min(desiredLen, Math.Min(availableEnd - availableStart, RingCapacity));
-                s = availableEnd - len;
+                Interlocked.Increment(ref _evictedSkipCount);
+                return null;
             }
-            if (len < SampleRate16k * 8 / 10) return null;
 
             slice = new float[len];
             int copied = 0;
@@ -138,10 +185,12 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
             }
             if (energy / slice.Length < 0.000015) return null;
 
+            // Inference holds ONLY _modelGate, NEVER _ringGate, so audio ingestion stays non-blocking.
             float[]? vec;
-            lock (_gate)
+            lock (_modelGate)
             {
-                if (_disposed) return null;
+                if (Volatile.Read(ref _disposed) != 0) return null;
+                Interlocked.Increment(ref _inferenceCount);
                 vec = _extractor.Extract(slice);
             }
             if (vec is null || !Normalize(vec)) return null;
@@ -154,16 +203,16 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
                 (VoiceprintProfile? matched, float sim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, _knownThreshold);
                 if (matched is not null && !string.IsNullOrWhiteSpace(matched.Name))
                 {
-                    lock (_gate) { _matchedKnownNames.Add(matched.Name); }
+                    lock (_modelGate) { _matchedKnownNames.Add(matched.Name); }
                     return matched.Name;
                 }
                 (softKnown, softKnownSim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, Math.Max(0.42f, _knownThreshold - 0.08f));
             }
 
             // 2) Fallback: online session clustering for unknown speakers, respecting preset attendee count cap.
-            lock (_gate)
+            lock (_modelGate)
             {
-                if (_disposed) return null;
+                if (Volatile.Read(ref _disposed) != 0) return null;
                 SpeakerCentroid? best = null;
                 float bestSim = -1f;
                 foreach (SpeakerCentroid c in _speakers)
@@ -208,13 +257,13 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
 
     private void PushStereo48kCore(ReadOnlySpan<float> interleaved, long? startSample48k)
     {
-        if (_disposed || interleaved.Length < 2) return;
+        if (Volatile.Read(ref _disposed) != 0 || interleaved.Length < 2) return;
         int frames = interleaved.Length / 2;
         if (frames == 0) return;
 
-        lock (_gate)
+        lock (_ringGate)
         {
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
             _resampler ??= new StreamingPcmResampler(48_000, 2, SampleRate16k, 1);
 
             int needed = _resampler.GetOutputCapacity(frames);
@@ -339,15 +388,20 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
 
     public void Dispose()
     {
-        lock (_gate)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_ringGate)
         {
-            if (_disposed) return;
-            _disposed = true;
             _resampler?.Dispose();
             _resampler = null;
-            _extractor.Dispose();
             Array.Clear(_ring);
             Array.Clear(_resampleBuffer);
+        }
+        if (_ownsExtractor)
+        {
+            lock (_modelGate)
+            {
+                _extractor.Dispose();
+            }
         }
     }
 }

@@ -53,6 +53,21 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
     private readonly long _quota;
     private string _currentPath;
     private int _closed;
+    private long _submittedCount;
+    private long _completedCount;
+    private long _failedCount;
+    private long _cancelledCount;
+    private long _droppedCount;
+    private long _totalQueueMs;
+    private long _totalProcessingMs;
+
+    public long SubmittedCount => Interlocked.Read(ref _submittedCount);
+    public long CompletedCount => Interlocked.Read(ref _completedCount);
+    public long FailedCount => Interlocked.Read(ref _failedCount);
+    public long CancelledCount => Interlocked.Read(ref _cancelledCount);
+    public long DroppedCount => Interlocked.Read(ref _droppedCount);
+    public long TotalQueueMilliseconds => Interlocked.Read(ref _totalQueueMs);
+    public long TotalProcessingMilliseconds => Interlocked.Read(ref _totalProcessingMs);
 
     private LiveSentenceReviewWorker(OfflineReviewModel? model, SharedOfflineInferenceScheduler? sharedScheduler,
         FileStream evidence, FileStream journal, string evidencePath, LiveReviewOptions options)
@@ -192,9 +207,22 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
     public bool TrySubmit(LiveTranscriptionUpdate source, float[] samples)
     {
         if (samples.Length is < 1 or > MaximumSentenceSamples || Volatile.Read(ref _closed) != 0)
+        {
+            Interlocked.Increment(ref _droppedCount);
             return false;
-        try { return _jobs.TryAdd(new Job(source, samples, Stopwatch.GetTimestamp())); }
-        catch (InvalidOperationException) { return false; }
+        }
+        try
+        {
+            bool added = _jobs.TryAdd(new Job(source, samples, Stopwatch.GetTimestamp()));
+            if (added) Interlocked.Increment(ref _submittedCount);
+            else Interlocked.Increment(ref _droppedCount);
+            return added;
+        }
+        catch (InvalidOperationException)
+        {
+            Interlocked.Increment(ref _droppedCount);
+            return false;
+        }
     }
 
     public bool TryTake(out LiveReviewOutcome? outcome) => _outcomes.TryDequeue(out outcome);
@@ -248,12 +276,14 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                     _cancellation.Token.ThrowIfCancellationRequested();
                     if (job.Source.Text.Length > 20_000 || _journal.Length > MaximumJournalBytes - 512 * 1024)
                     {
+                        Interlocked.Increment(ref _failedCount);
                         _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, null, "句段过长或复核恢复日志已满", null, null, null, queueMs, 0));
                         continue;
                     }
                     long size = checked((long)job.Samples.Length * sizeof(float));
                     if (totalBytes > _quota - size)
                     {
+                        Interlocked.Increment(ref _failedCount);
                         _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, null, "复核 PCM 已达到所选磁盘配额", null, null, null, queueMs, 0));
                         continue;
                     }
@@ -279,8 +309,10 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                     string text;
                     if (_sharedScheduler is not null)
                     {
-                        float[] copy = job.Samples.ToArray();
-                        text = _sharedScheduler.RecognizeAsync(copy, _cancellation.Token).GetAwaiter().GetResult();
+                        // Borrowed call awaits the worker completion unconditionally (never WaitAsync short-circuit),
+                        // so job.Samples is untouched until this line returns and finally clears it safely.
+                        text = _sharedScheduler.RecognizeBorrowedAsync(job.Samples, _cancellation.Token)
+                            .GetAwaiter().GetResult();
                         if (string.IsNullOrWhiteSpace(text) || text.Length > 20_000)
                             throw new InvalidDataException("复核未返回有效文字。");
                     }
@@ -289,12 +321,17 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                         text = _model!.Recognize(job.Samples, _cancellation.Token);
                     }
                     _cancellation.Token.ThrowIfCancellationRequested();
+                    long procMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     JournalResult(job, text, null);
+                    Interlocked.Increment(ref _completedCount);
+                    Interlocked.Add(ref _totalQueueMs, queueMs);
+                    Interlocked.Add(ref _totalProcessingMs, procMs);
                     _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, text, null, offset, job.Samples.Length, pcmHash,
-                        queueMs, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, Path.GetFileName(_currentPath)));
+                        queueMs, procMs, Path.GetFileName(_currentPath)));
                 }
                 catch (OperationCanceledException)
                 {
+                    Interlocked.Increment(ref _cancelledCount);
                     if (savedOffset is not null) { try { JournalResult(job, null, "cancelled"); } catch (IOException) { } }
                     _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, null, "复核已取消", savedOffset,
                         savedOffset is null ? null : job.Samples.Length, savedHash,
@@ -302,6 +339,7 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
                 }
                 catch (Exception error)
                 {
+                    Interlocked.Increment(ref _failedCount);
                     if (savedOffset is not null) { try { JournalResult(job, null, error.Message); } catch (IOException) { } }
                     _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, null, error.Message, savedOffset,
                         savedOffset is null ? null : job.Samples.Length, savedHash,
@@ -312,7 +350,17 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
             }
             CloseChunk();
             if (!_cancellation.IsCancellationRequested && failure is null)
-                _model?.VerifyAfterUse(_cancellation.Token);
+            {
+                if (_sharedScheduler is not null)
+                {
+                    if (!_sharedScheduler.VerifyFilesAfterUse(_cancellation.Token))
+                        throw new IOException("共享复核模型在使用期间发生变化或已释放。");
+                }
+                else
+                {
+                    _model?.VerifyAfterUse(_cancellation.Token);
+                }
+            }
             AppendJournal(json =>
             {
                 json.WriteString("kind", "worker_finished");
@@ -331,6 +379,7 @@ internal sealed class LiveSentenceReviewWorker : IDisposable
             while (_jobs.TryTake(out Job? job))
             {
                 Array.Clear(job.Samples);
+                Interlocked.Increment(ref _cancelledCount);
                 _outcomes.Enqueue(new(job.Source.Id, job.Source.Revision, null, "复核工作未完成", null, null, null, 0, 0));
             }
             try { if (evidenceOpen) _evidence.Dispose(); } catch (Exception error) { failure ??= error.Message; }

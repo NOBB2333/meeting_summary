@@ -724,6 +724,391 @@ public sealed class SpeechPipelineTests : IDisposable
 
     #endregion
 
+    #region SharedOnlineInferenceScheduler & LiveVoiceprintSpeakerTagger
+
+    private sealed class FakeSharedOnlineEngine : ISharedOnlineEngine
+    {
+        public readonly List<string> Events = [];
+        public readonly object Gate = new();
+        public readonly List<FakeOnlineStream> Streams = [];
+        public int EngineDisposedAtSeq = -1;
+        public int Seq;
+
+        public IOnlineStreamHandle CreateStream()
+        {
+            var s = new FakeOnlineStream(this, Streams.Count);
+            lock (Gate) Streams.Add(s);
+            return s;
+        }
+
+        public void Dispose()
+        {
+            lock (Gate)
+            {
+                EngineDisposedAtSeq = ++Seq;
+                Events.Add("engine:dispose");
+            }
+        }
+    }
+
+    private sealed class FakeOnlineStream(FakeSharedOnlineEngine owner, int id) : IOnlineStreamHandle
+    {
+        public int Id { get; } = id;
+        public int PendingChunks;
+        public int DecodeCalls;
+        public int ResetCalls;
+        public int FinishCalls;
+        public int DisposedAtSeq = -1;
+        public bool TriggerEndpointOnNextDecode;
+        public bool TriggerEndpointOnFirstZeroTail;
+        public int? TriggerEndpointAtCall;
+        public int ReadyStepsPerAccept = 1;
+        public ManualResetEventSlim? BlockFirstDecodeEntered;
+        public ManualResetEventSlim? BlockFirstDecodeRelease;
+        private int _blockedOnce;
+        public string OutputText = "";
+        public int TotalAcceptedSamples;
+
+        public bool IsReady => Volatile.Read(ref PendingChunks) > 0;
+        public bool IsEndpoint
+        {
+            get
+            {
+                if (TriggerEndpointAtCall is int target && Volatile.Read(ref DecodeCalls) == target)
+                {
+                    TriggerEndpointAtCall = null;
+                    return true;
+                }
+                if (!TriggerEndpointOnNextDecode) return false;
+                TriggerEndpointOnNextDecode = false;
+                return true;
+            }
+        }
+        public string Text => OutputText;
+
+        public void Accept(ReadOnlySpan<float> samples16k)
+        {
+            if (TriggerEndpointOnFirstZeroTail && !samples16k.IsEmpty && MathF.Abs(samples16k[^1]) < 1e-6f)
+            {
+                TriggerEndpointOnFirstZeroTail = false;
+                TriggerEndpointOnNextDecode = true;
+            }
+            lock (owner.Gate) owner.Events.Add($"accept:{Id}");
+            Interlocked.Add(ref TotalAcceptedSamples, samples16k.Length);
+            Interlocked.Add(ref PendingChunks, ReadyStepsPerAccept);
+        }
+
+        public void Decode()
+        {
+            if (BlockFirstDecodeEntered is not null && Interlocked.Exchange(ref _blockedOnce, 1) == 0)
+            {
+                BlockFirstDecodeEntered.Set();
+                BlockFirstDecodeRelease?.Wait(TimeSpan.FromSeconds(5));
+            }
+            Interlocked.Decrement(ref PendingChunks);
+            int call = Interlocked.Increment(ref DecodeCalls);
+            lock (owner.Gate) owner.Events.Add($"decode:{Id}");
+            OutputText = $"track{Id}-msg{call}";
+        }
+
+        public void Reset()
+        {
+            Interlocked.Increment(ref ResetCalls);
+            lock (owner.Gate) owner.Events.Add($"reset:{Id}");
+            OutputText = "";
+        }
+
+        public void FinishInput()
+        {
+            Interlocked.Increment(ref FinishCalls);
+        }
+
+        public void Dispose()
+        {
+            lock (owner.Gate)
+            {
+                if (DisposedAtSeq >= 0) return;
+                DisposedAtSeq = ++owner.Seq;
+                owner.Events.Add($"stream{Id}:dispose");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SharedOnlineInferenceScheduler_FairlyInterleavesTwoStreams_IsolatesResets_AndDisposesStreamsBeforeEngine()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var engine = new FakeSharedOnlineEngine();
+        var identity = new OnlineModelIdentity("fake-online", "00", "", "", "", "", "00");
+        var hotwords = new HotwordSelection("", [], 0);
+        var scheduler = new SharedOnlineInferenceScheduler(identity, engine, hotwords, numThreads: 1);
+
+        ILiveTranscriptionSession sys = await scheduler.CreateTrackSessionAsync("system", new LiveTranscriptionOptions(), cancellationToken: ct);
+        ILiveTranscriptionSession mic = await scheduler.CreateTrackSessionAsync("microphone", new LiveTranscriptionOptions(), cancellationToken: ct);
+
+        // Wait briefly for worker thread to materialize both streams via single-threaded registration.
+        FakeOnlineStream s0 = engine.Streams[0];
+        FakeOnlineStream s1 = engine.Streams[1];
+        s0.TriggerEndpointOnNextDecode = true; // Endpoint on stream 0 must NOT reset stream 1
+
+        // Feed 4 bursts of stereo 48k audio into both tracks simultaneously.
+        float[] pcm48 = new float[960 * 2];
+        for (int i = 0; i < 4; i++)
+        {
+            long pos = i * 960;
+            sys.OnSamples(pcm48, pos);
+            mic.OnSamples(pcm48, pos);
+        }
+        sys.OnCompleted(4 * 960, null);
+        mic.OnCompleted(4 * 960, null);
+
+        LiveTranscriptionResult rSys = await sys.Completion.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        LiveTranscriptionResult rMic = await mic.Completion.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.Null(rSys.Error);
+        Assert.Null(rMic.Error);
+        Assert.True(s0.DecodeCalls >= 1);
+        Assert.True(s1.DecodeCalls >= 1);
+        Assert.Equal(1, s0.ResetCalls);
+        Assert.Equal(0, s1.ResetCalls); // Stream 1 untouched by stream 0 endpoint!
+
+        SharedOnlineSchedulerMetrics metrics = scheduler.GetMetrics();
+        Assert.Equal(s0.DecodeCalls + s1.DecodeCalls, metrics.DecodeSteps);
+        Assert.Equal(0, metrics.DroppedFrames48k);
+
+        scheduler.Dispose();
+
+        // All streams must be disposed strictly before the shared recognizer engine.
+        Assert.True(s0.DisposedAtSeq > 0);
+        Assert.True(s1.DisposedAtSeq > 0);
+        Assert.True(engine.EngineDisposedAtSeq > s0.DisposedAtSeq);
+        Assert.True(engine.EngineDisposedAtSeq > s1.DisposedAtSeq);
+    }
+
+    [Fact]
+    public async Task SharedOnlineInferenceScheduler_DisposeWhileNativeDecodeBlocked_NeverDisposesEarly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+
+        var engine = new FakeSharedOnlineEngine();
+        var identity = new OnlineModelIdentity("fake-online", "00", "", "", "", "", "00");
+        var hotwords = new HotwordSelection("", [], 0);
+        var scheduler = new SharedOnlineInferenceScheduler(identity, engine, hotwords, numThreads: 1);
+
+        ILiveTranscriptionSession sys = await scheduler.CreateTrackSessionAsync("system", new LiveTranscriptionOptions(), cancellationToken: ct);
+        FakeOnlineStream s0 = engine.Streams[0];
+        s0.BlockFirstDecodeEntered = entered;
+        s0.BlockFirstDecodeRelease = release;
+
+        // Large enough block to guarantee swr_convert produces >= 1 output sample immediately.
+        float[] pcm48 = new float[2048 * 2];
+        sys.OnSamples(pcm48, 0);
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5), ct), "Worker must enter blocked Decode().");
+
+        // Trigger Dispose() concurrently while Decode() is blocked on the worker thread.
+        Task disposeTask = Task.Run(() => scheduler.Dispose(), ct);
+        await Task.Delay(150, ct);
+
+        // Neither the stream nor the engine may be disposed while Decode() is still executing!
+        Assert.Equal(-1, s0.DisposedAtSeq);
+        Assert.Equal(-1, engine.EngineDisposedAtSeq);
+        Assert.False(disposeTask.IsCompleted);
+
+        release.Set();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(s0.DisposedAtSeq > 0);
+        Assert.True(engine.EngineDisposedAtSeq > s0.DisposedAtSeq);
+    }
+
+    private sealed class SynchronousProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
+
+    [Fact]
+    public async Task SharedOnlineInferenceScheduler_MultipleReadyChunksDrainBeforeNextAccept_AndPreserveEndpoint()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var engine = new FakeSharedOnlineEngine();
+        var identity = new OnlineModelIdentity("fake-online", "00", "", "", "", "", "00");
+        var hotwords = new HotwordSelection("", [], 0);
+        var scheduler = new SharedOnlineInferenceScheduler(identity, engine, hotwords, numThreads: 1);
+
+        ILiveTranscriptionSession sys = await scheduler.CreateTrackSessionAsync("system", new LiveTranscriptionOptions(), cancellationToken: ct);
+        FakeOnlineStream s0 = engine.Streams[0];
+        s0.ReadyStepsPerAccept = 3; // Each Accept produces 3 ready chunks; endpoint fires on decode step 2.
+        s0.TriggerEndpointAtCall = 2;
+
+        float[] pcm48 = new float[2048 * 2];
+        sys.OnSamples(pcm48, 0);
+        sys.OnSamples(pcm48, 2048);
+        sys.OnCompleted(4096, null);
+
+        LiveTranscriptionResult result = await sys.Completion.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Null(result.Error);
+        Assert.True(s0.DecodeCalls >= 6, $"Expected at least 6 decode steps across 2 accepts, got {s0.DecodeCalls}.");
+        Assert.Equal(1, s0.ResetCalls);
+        Assert.Equal(0, s0.PendingChunks);
+
+        // Strictly verify all 3 ready steps from the first Accept drained BEFORE the second Accept ran.
+        List<string> events;
+        lock (engine.Gate) events = [.. engine.Events];
+        int firstAccept = events.IndexOf("accept:0");
+        int secondAccept = events.IndexOf("accept:0", firstAccept + 1);
+        Assert.True(firstAccept >= 0 && secondAccept > firstAccept, "Expected at least two Accept calls.");
+        int decodesBetween = events.Skip(firstAccept + 1).Take(secondAccept - firstAccept - 1).Count(e => e == "decode:0");
+        Assert.Equal(3, decodesBetween);
+
+        scheduler.Dispose();
+    }
+
+    [Fact]
+    public async Task SharedOnlineInferenceScheduler_GapPaddingEndpointUsesAdvancedSampleClock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var engine = new FakeSharedOnlineEngine();
+        var identity = new OnlineModelIdentity("fake-online", "00", "", "", "", "", "00");
+        var hotwords = new HotwordSelection("", [], 0);
+        var scheduler = new SharedOnlineInferenceScheduler(identity, engine, hotwords, numThreads: 1);
+
+        var updates = new List<LiveTranscriptionUpdate>();
+        var progress = new SynchronousProgress<LiveTranscriptionUpdate>(u =>
+        {
+            lock (updates) updates.Add(u);
+        });
+        ILiveTranscriptionSession sys = await scheduler.CreateTrackSessionAsync("system", new LiveTranscriptionOptions(), progress, ct);
+        FakeOnlineStream s0 = engine.Streams[0];
+        s0.TriggerEndpointOnFirstZeroTail = true;
+
+        // Send 6 consecutive 4096-frame active blocks (24,576 frames @ 48kHz, above 19,200 lookahead trim).
+        const int blockFrames = OpenCap.Media.BoundedPlanarAudioQueue.MaximumFramesPerBlock;
+        float[] active = new float[blockFrames * 2];
+        Array.Fill(active, 0.25f);
+        for (int i = 0; i < 6; i++)
+            sys.OnSamples(active, i * blockFrames);
+
+        // Introduce a single full-chunk silence gap [24,576, 28,672), then resume at 28,672.
+        // When silence padding triggers Endpoint, _expected MUST already be 28,672 (so EndSample = 28,672 - 19,200 = 9,472),
+        // rather than stale pre-padding 24,576 (which would yield 5,376).
+        long gapStart = 6L * blockFrames;
+        long postGapStart = gapStart + blockFrames;
+        sys.OnSamples(active, postGapStart);
+        sys.OnCompleted(postGapStart + blockFrames, null);
+
+        LiveTranscriptionResult result = await sys.Completion.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Null(result.Error);
+        Assert.Equal(1, s0.ResetCalls);
+
+        LiveTranscriptionUpdate endpointUpdate;
+        lock (updates)
+            endpointUpdate = Assert.Single(updates, u => u.Finalized && u.State == "实时定稿，未经过会后复核" && u.Id == 1);
+
+        Assert.Equal(postGapStart - 19_200L, endpointUpdate.EndSample);
+        scheduler.Dispose();
+    }
+
+    [Fact]
+    public async Task SharedOnlineInferenceScheduler_Mono16kDirectIngest_SkipsResamplerAndPreservesClock()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var engine = new FakeSharedOnlineEngine();
+        var identity = new OnlineModelIdentity("fake-online", "00", "", "", "", "", "00");
+        var hotwords = new HotwordSelection("", [], 0);
+        var scheduler = new SharedOnlineInferenceScheduler(identity, engine, hotwords, numThreads: 1);
+
+        var updates = new List<LiveTranscriptionUpdate>();
+        var progress = new SynchronousProgress<LiveTranscriptionUpdate>(u =>
+        {
+            lock (updates) updates.Add(u);
+        });
+        ILiveTranscriptionSession sys = await scheduler.CreateTrackSessionAsync("system", new LiveTranscriptionOptions(), progress, ct);
+        OpenCap.Core.Recording.IMono16kAudioObserver mono = Assert.IsAssignableFrom<OpenCap.Core.Recording.IMono16kAudioObserver>(sys);
+        FakeOnlineStream s0 = engine.Streams[0];
+        s0.TriggerEndpointOnFirstZeroTail = true;
+
+        // Feed 6 consecutive 1600-sample active mono-16k chunks (9600 samples = 28,800 frames @ 48k).
+        const int chunk16 = 1600;
+        float[] active16 = new float[chunk16];
+        Array.Fill(active16, 0.2f);
+        for (int i = 0; i < 6; i++)
+            mono.OnMono16kSamples(active16, i * chunk16);
+
+        // Insert a 1600-sample silence gap [9600, 11200) at 16k (= [28800, 33600) at 48k), then resume at 11200.
+        long postGap16 = 7L * chunk16;
+        mono.OnMono16kSamples(active16, postGap16);
+        sys.OnCompleted((postGap16 + chunk16) * 3L, null);
+
+        LiveTranscriptionResult result = await sys.Completion.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Null(result.Error);
+        // Exact 16k sample count submitted: 7 active chunks + 1 gap chunk = 12,800 (zero resampler delay or rounding loss!).
+        Assert.Equal(8 * chunk16, s0.TotalAcceptedSamples);
+        LiveTranscriptionUpdate endpointUpdate;
+        lock (updates)
+            endpointUpdate = Assert.Single(updates, u => u.Finalized && u.State == "实时定稿，未经过会后复核" && u.Id == 1);
+        Assert.Equal(postGap16 * 3L - 19_200L, endpointUpdate.EndSample);
+        scheduler.Dispose();
+    }
+
+    private sealed class BlockingFakeSpeakerExtractor : ISpeakerEmbeddingExtractor
+    {
+        public readonly ManualResetEventSlim EnteredExtract = new(false);
+        public readonly ManualResetEventSlim AllowExtractExit = new(false);
+        public int ExtractCalls;
+
+        public float[]? Extract(ReadOnlySpan<float> samples)
+        {
+            Interlocked.Increment(ref ExtractCalls);
+            EnteredExtract.Set();
+            AllowExtractExit.Wait(TimeSpan.FromSeconds(5));
+            return [1f, 0f, 0f, 0f];
+        }
+
+        public void Dispose()
+        {
+            EnteredExtract.Dispose();
+            AllowExtractExit.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task LiveVoiceprintSpeakerTagger_SkipsEvictedHistoricalAudio_AndDoesNotBlockRingWritesDuringExtract()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var extractor = new BlockingFakeSpeakerExtractor();
+        using var tagger = new LiveVoiceprintSpeakerTagger(extractor, threshold: 0.5f, prefix: "S", maxSpeakers: 4);
+
+        // Push 25 seconds of active 16 kHz audio (ring only keeps latest 20s: [80_000, 400_000)).
+        float[] tone = new float[16_000];
+        for (int i = 0; i < tone.Length; i++) tone[i] = 0.25f;
+        for (int sec = 0; sec < 25; sec++)
+            tagger.PushMono16k(tone, sec * 16_000L);
+
+        // Historical utterance [0, 32_000) was evicted -> MUST return null, NEVER fall back to ring tail!
+        string? evicted = tagger.IdentifyUtterance16k(0, 32_000);
+        Assert.Null(evicted);
+        Assert.Equal(1, tagger.EvictedSkipCount);
+        Assert.Equal(0, tagger.InferenceCount);
+
+        // Recent utterance [368_000, 392_000) IS inside ring -> Extract runs without holding _ringGate.
+        Task<string?> identifyTask = Task.Run(() => tagger.IdentifyUtterance16k(368_000, 392_000), ct);
+        Assert.True(extractor.EnteredExtract.Wait(TimeSpan.FromSeconds(3), ct));
+
+        // While Extract() is blocked inside _modelGate, PushMono16k MUST complete immediately on _ringGate!
+        Task pushTask = Task.Run(() => tagger.PushMono16k(tone, 25 * 16_000L), ct);
+        await pushTask.WaitAsync(TimeSpan.FromSeconds(1), ct);
+
+        extractor.AllowExtractExit.Set();
+        string? assigned = await identifyTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Equal("S1", assigned);
+        Assert.Equal(1, tagger.InferenceCount);
+    }
+
+    #endregion
+
     #region Helpers
 
     private static void AssertValidSha256(string sha256, string context = "SHA-256")

@@ -150,7 +150,7 @@ public sealed class DualTrackAecCoordinator : IDisposable
     /// Processes near-end (microphone) 16 kHz mono samples through AEC3 / NLMS and writes cleaned samples
     /// into <paramref name="cleanOut"/>. Returns the number of cleaned samples written.
     /// </summary>
-    public int ProcessMicrophoneMono16k(ReadOnlySpan<float> nearIn, Span<float> cleanOut, long hostMicroseconds = 0)
+    public int ProcessMicrophoneMono16k(ReadOnlySpan<float> nearIn, Span<float> cleanOut, long hostMicroseconds = 0, bool forceProcessBufferedInput = false)
     {
         if (cleanOut.Length < nearIn.Length)
             throw new ArgumentException("Output span must be at least as large as the input span.", nameof(cleanOut));
@@ -159,7 +159,7 @@ public sealed class DualTrackAecCoordinator : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (!Enabled)
+            if (!Enabled && !forceProcessBufferedInput)
             {
                 for (int i = 0; i < nearIn.Length; i++)
                     cleanOut[i] = Sanitize(nearIn[i]);
@@ -178,8 +178,48 @@ public sealed class DualTrackAecCoordinator : IDisposable
 
             if (!_webRtcAvailable)
             {
-                _fallback.ProcessNearEnd(nearIn, cleanOut);
-                return nearIn.Length;
+                int drained = DrainOutputRingLocked(cleanOut);
+                // Strictly preserve FIFO order: drain pending _nearAccum (to cleanOut or back into _outRing)
+                // even when _outRing already filled cleanOut completely.
+                if (_nearAccumCount > 0)
+                {
+                    int validPending = _nearAccumCount;
+                    _nearAccumCount = 0;
+                    int take = Math.Min(validPending, cleanOut.Length - drained);
+                    if (take > 0)
+                    {
+                        _fallback.ProcessNearEnd(_nearAccum.AsSpan(0, take), cleanOut.Slice(drained, take));
+                        drained += take;
+                    }
+                    if (take < validPending)
+                    {
+                        int restPending = validPending - take;
+                        EnsureOutputScratch(restPending);
+                        _fallback.ProcessNearEnd(_nearAccum.AsSpan(take, restPending), _resampleOutputScratch.AsSpan(0, restPending));
+                        EnqueueOutputRingLocked(_resampleOutputScratch.AsSpan(0, restPending));
+                    }
+                }
+                int room = cleanOut.Length - drained;
+                if (room > 0)
+                {
+                    int direct = Math.Min(room, nearIn.Length);
+                    _fallback.ProcessNearEnd(nearIn[..direct], cleanOut.Slice(drained, direct));
+                    drained += direct;
+                    if (direct < nearIn.Length)
+                    {
+                        int rest = nearIn.Length - direct;
+                        EnsureOutputScratch(rest);
+                        _fallback.ProcessNearEnd(nearIn[direct..], _resampleOutputScratch.AsSpan(0, rest));
+                        EnqueueOutputRingLocked(_resampleOutputScratch.AsSpan(0, rest));
+                    }
+                }
+                else
+                {
+                    EnsureOutputScratch(nearIn.Length);
+                    _fallback.ProcessNearEnd(nearIn, _resampleOutputScratch.AsSpan(0, nearIn.Length));
+                    EnqueueOutputRingLocked(_resampleOutputScratch.AsSpan(0, nearIn.Length));
+                }
+                return drained;
             }
 
             int written = DrainOutputRingLocked(cleanOut);
@@ -249,6 +289,79 @@ public sealed class DualTrackAecCoordinator : IDisposable
             }
 
             return written;
+        }
+    }
+
+    /// <summary>
+    /// Drains any buffered AEC output ring samples and processes the final partial near-end frame
+    /// (zero-padded internally, returning only the valid input sample count) before clearing mic state.
+    /// </summary>
+    public int FlushMicrophoneMono16k(Span<float> cleanOut)
+    {
+        lock (_gate)
+        {
+            if (_disposed || cleanOut.IsEmpty) return 0;
+            // Always drain pending output ring samples even if AEC was toggled off or degraded to NLMS.
+            int written = DrainOutputRingLocked(cleanOut);
+            if (_nearAccumCount > 0 && written < cleanOut.Length)
+            {
+                int validTail = _nearAccumCount;
+                _nearAccumCount = 0;
+
+                ReadOnlySpan<float> processed;
+                if (_webRtcAvailable && _apm is not null && _streamConfig is not null)
+                {
+                    _nearAccum.AsSpan(0, validTail).CopyTo(_captureInFrame[0]);
+                    _captureInFrame[0].AsSpan(validTail).Clear();
+                    try
+                    {
+                        int delayMs = Math.Clamp((int)Math.Round(_smoothedDelayMs), 0, MaxDelayMs);
+                        _apm.SetStreamDelayMs(delayMs);
+                        ApmError err = _apm.ProcessStream(_captureInFrame, _streamConfig, _streamConfig, _captureOutFrame);
+                        if (err == ApmError.NoError)
+                        {
+                            processed = _captureOutFrame[0];
+                        }
+                        else
+                        {
+                            DegradeToFallback([]);
+                            EnsureOutputScratch(validTail);
+                            _fallback.ProcessNearEnd(_nearAccum.AsSpan(0, validTail), _resampleOutputScratch.AsSpan(0, validTail));
+                            processed = _resampleOutputScratch;
+                        }
+                    }
+                    catch
+                    {
+                        DegradeToFallback([]);
+                        EnsureOutputScratch(validTail);
+                        _fallback.ProcessNearEnd(_nearAccum.AsSpan(0, validTail), _resampleOutputScratch.AsSpan(0, validTail));
+                        processed = _resampleOutputScratch;
+                    }
+                }
+                else
+                {
+                    EnsureOutputScratch(validTail);
+                    _fallback.ProcessNearEnd(_nearAccum.AsSpan(0, validTail), _resampleOutputScratch.AsSpan(0, validTail));
+                    processed = _resampleOutputScratch;
+                }
+
+                written += WriteOrQueueOutputLocked(processed[..validTail], cleanOut[written..]);
+            }
+            return written;
+        }
+    }
+
+    /// <summary>Clears only near-end microphone framing buffers at a mic gap boundary without disturbing system reference.</summary>
+    public void ResetMicrophoneState()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            Array.Clear(_nearAccum);
+            Array.Clear(_outRing);
+            _nearAccumCount = 0;
+            _outHead = 0;
+            _outCount = 0;
         }
     }
 

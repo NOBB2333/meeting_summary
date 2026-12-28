@@ -17,7 +17,8 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
     private sealed record InferenceJob(
         float[] Samples,
         TaskCompletionSource<string> Completion,
-        CancellationToken CancellationToken);
+        CancellationToken CancellationToken,
+        bool ClearBufferOnComplete);
 
     private readonly string _modelDirectory;
     private readonly OfflineModelKind _kind;
@@ -30,7 +31,9 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
     private readonly Channel<InferenceJob> _channel;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _workerTask;
+    private readonly bool _requireVad;
     private int _disposed;
+    private int _workerExited;
 
     private SharedOfflineInferenceScheduler(
         string modelDirectory,
@@ -39,7 +42,8 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
         LiveSentenceOptions options,
         OfflineRecognizer recognizer,
         VerifiedOfflinePunctuationSession? punctuation,
-        int queueCapacity)
+        int queueCapacity,
+        bool requireVad)
     {
         _modelDirectory = modelDirectory;
         _kind = kind;
@@ -47,6 +51,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
         _options = options;
         _recognizer = recognizer;
         _punctuation = punctuation;
+        _requireVad = requireVad;
         _glossary = new GlossaryPostProcessor(options.Glossary);
         _channel = Channel.CreateBounded<InferenceJob>(new BoundedChannelOptions(Math.Clamp(queueCapacity, 4, 128))
         {
@@ -88,7 +93,8 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
     public static Task<SharedOfflineInferenceScheduler> CreateAsync(
         LiveSentenceOptions options,
         int queueCapacity = 32,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool requireVad = true)
         => Task.Run(() =>
         {
             ArgumentNullException.ThrowIfNull(options);
@@ -96,7 +102,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
                 throw new ArgumentException("共享识别器语言参数无效。", nameof(options));
 
             string directory = Path.GetFullPath(options.Model.Directory);
-            OfflineModelKind kind = OfflineModelValidation.Verify(directory, includeVad: true, cancellationToken);
+            OfflineModelKind kind = OfflineModelValidation.Verify(directory, includeVad: requireVad, cancellationToken);
             if (options.Model.Kind is { } requested && requested != kind)
                 throw new InvalidDataException("所选模型与实际文件不一致。");
             OfflineModelIdentity identity = OfflineModelValidation.Inspect(directory, kind, cancellationToken);
@@ -121,7 +127,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
 
                 cancellationToken.ThrowIfCancellationRequested();
                 var scheduler = new SharedOfflineInferenceScheduler(
-                    directory, kind, identity, options, recognizer, punctuation, queueCapacity);
+                    directory, kind, identity, options, recognizer, punctuation, queueCapacity, requireVad);
                 recognizer = null;
                 punctuation = null;
                 return scheduler;
@@ -135,7 +141,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
 
     /// <summary>
     /// Enqueues a 16 kHz mono utterance for inference on the single shared <see cref="OfflineRecognizer"/>.
-    /// Ownership of <paramref name="mono16kSamples"/> is transferred and zeroed after inference.
+    /// Ownership of <paramref name="mono16kSamples"/> transfers upon enqueue and the worker clears it when done.
     /// </summary>
     public async Task<string> RecognizeAsync(float[] mono16kSamples, CancellationToken cancellationToken = default)
     {
@@ -144,7 +150,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var job = new InferenceJob(mono16kSamples, tcs, cancellationToken);
+        var job = new InferenceJob(mono16kSamples, tcs, cancellationToken, ClearBufferOnComplete: true);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
         try
         {
@@ -156,7 +162,42 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
             throw;
         }
 
-        return await tcs.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+        // Wait on tcs.Task directly (not WaitAsync) so cancellation never returns while the worker still reads the array.
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Borrows <paramref name="mono16kSamples"/> for inference without clearing it. The caller remains owner
+    /// and must NOT mutate or clear the buffer until the returned task completes (even on cancellation).
+    /// </summary>
+    public async Task<string> RecognizeBorrowedAsync(float[] mono16kSamples, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mono16kSamples);
+        if (mono16kSamples.Length == 0) return "";
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new InferenceJob(mono16kSamples, tcs, cancellationToken, ClearBufferOnComplete: false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        await _channel.Writer.WriteAsync(job, linked.Token).ConfigureAwait(false);
+
+        // Critically: do NOT wrap tcs.Task in WaitAsync(token). Cancellation flows via job.CancellationToken
+        // and tcs.Task completes strictly AFTER the worker stops touching mono16kSamples.
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    public bool VerifyFilesAfterUse(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _workerExited) != 0)
+            return false;
+        if (OfflineModelValidation.Verify(_modelDirectory, includeVad: _requireVad, cancellationToken) != _kind)
+            return false;
+        lock (_punctuationGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return false;
+            _punctuation?.VerifyUnchanged(cancellationToken);
+        }
+        return true;
     }
 
     /// <summary>
@@ -258,7 +299,7 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
                     }
                     finally
                     {
-                        Array.Clear(job.Samples);
+                        if (job.ClearBufferOnComplete) Array.Clear(job.Samples);
                     }
                 }
             }
@@ -270,9 +311,18 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
         {
             while (_channel.Reader.TryRead(out InferenceJob? remaining))
             {
-                Array.Clear(remaining.Samples);
+                if (remaining.ClearBufferOnComplete) Array.Clear(remaining.Samples);
                 remaining.Completion.TrySetCanceled();
             }
+            // Native objects are destroyed EXCLUSIVELY by the owning worker thread on exit —
+            // never cross-thread by Dispose() after a Wait timeout.
+            lock (_punctuationGate)
+            {
+                try { _punctuation?.Dispose(); } catch { }
+            }
+            try { _recognizer.Dispose(); } catch { }
+            Volatile.Write(ref _workerExited, 1);
+            _shutdown.Dispose();
         }
     }
 
@@ -295,14 +345,10 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _channel.Writer.TryComplete();
-        _shutdown.Cancel();
-        try { _workerTask.Wait(TimeSpan.FromSeconds(5)); } catch { }
-        lock (_punctuationGate)
-        {
-            try { _punctuation?.Dispose(); } catch { }
-        }
-        try { _recognizer.Dispose(); } catch { }
-        _shutdown.Dispose();
+        try { _shutdown.Cancel(); } catch (ObjectDisposedException) { }
+        // Do NOT destroy native _recognizer/_punctuation here if the worker is still inside Decode().
+        // The worker thread's finally block is the sole owner responsible for releasing them safely.
+        try { _workerTask.Wait(TimeSpan.FromSeconds(10)); } catch { }
     }
 
     private sealed class SharedTrackVadSession : ILiveTranscriptionSession

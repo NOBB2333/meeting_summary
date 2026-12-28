@@ -214,6 +214,60 @@ public sealed class OpenCapCoreTests : IDisposable
         Assert.True(splicedInfo.HasVideo);
         Assert.True(splicedInfo.HasAudio);
         Assert.InRange(splicedInfo.DurationSeconds, 3.2, 4.8);
+
+        // Verify homogeneous lossless stream-copy concat + AAC mux-copy keep codec/geometry/duration intact.
+        string videoCopy = Path.Combine(_tempDir, "single_copy_a.mp4");
+        File.Copy(singleCut, videoCopy, overwrite: true);
+        string concatLossless = Path.Combine(_tempDir, "concat_lossless.mp4");
+        await FfmpegCli.ConcatMediaAsync([singleCut, videoCopy], concatLossless, TestContext.Current.CancellationToken);
+        MediaProbeInfo losslessInfo = await FfmpegCli.ProbeAsync(concatLossless, TestContext.Current.CancellationToken);
+        Assert.Equal("h264", losslessInfo.VideoCodec);
+        Assert.Equal("aac", losslessInfo.AudioCodec);
+        Assert.Equal(cutInfo.Width, losslessInfo.Width);
+        Assert.Equal(cutInfo.Height, losslessInfo.Height);
+        Assert.InRange(losslessInfo.DurationSeconds, 3.5, 4.6);
+
+        string muxedOut = Path.Combine(_tempDir, "muxed_copy.mp4");
+        await FfmpegCli.MuxVideoAudioAsync(singleCut, audioOnly, muxedOut, TestContext.Current.CancellationToken);
+        MediaProbeInfo muxedInfo = await FfmpegCli.ProbeAsync(muxedOut, TestContext.Current.CancellationToken);
+        Assert.Equal("h264", muxedInfo.VideoCodec);
+        Assert.Equal("aac", muxedInfo.AudioCodec);
+        Assert.InRange(muxedInfo.DurationSeconds, 1.5, 2.5);
+
+        // Regression test (P1-4): when videoPath carries an embedded silent audio track (e.g. anullsrc after concat),
+        // MuxVideoAudioAsync MUST explicitly map 1:a:0 (the real audible audio track), never 0:a:0.
+        string silentVideo = Path.Combine(_tempDir, "silent_video.mp4");
+        using (var proc = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = FfmpegCli.FindFfmpeg()!,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            }
+        })
+        {
+            foreach (string a in new[]
+            {
+                "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=15:d=2",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", silentVideo
+            }) proc.StartInfo.ArgumentList.Add(a);
+            proc.Start();
+            await proc.WaitForExitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(0, proc.ExitCode);
+        }
+        string muxedOverSilent = Path.Combine(_tempDir, "muxed_over_silent.mp4");
+        await FfmpegCli.MuxVideoAudioAsync(silentVideo, audioOnly, muxedOverSilent, TestContext.Current.CancellationToken);
+        float[] muxedPeaks = await FfmpegCli.ExtractWaveformAsync(muxedOverSilent, barCount: 32, TestContext.Current.CancellationToken);
+        Assert.Contains(muxedPeaks, p => p > 0.5f);
+
+        // Regression test (P1-D): ConcatMediaAsync must reject output path colliding with any input without deleting the input.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            FfmpegCli.ConcatMediaAsync([singleCut, videoCopy], singleCut, TestContext.Current.CancellationToken));
+        Assert.True(File.Exists(singleCut));
     }
 
     [Fact]
