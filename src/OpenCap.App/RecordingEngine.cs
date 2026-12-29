@@ -1083,7 +1083,7 @@ public sealed class RecordingEngine : IDisposable
         string glossaryFingerprint = opts.Glossary is { Count: > 0 }
             ? string.Join('\u001f', opts.Glossary.Select(g => $"{g.Wrong}\u001e{g.Correct}"))
             : "";
-        string key = $"{opts.Model.Directory}|{opts.PunctuationRequested}|{opts.PunctuationModel?.Directory}|{opts.Hotwords}|{opts.VadProfile}|{opts.PreferTenVad}|{glossaryFingerprint}|{requireVad}";
+        string key = $"{opts.Model.Directory}|{opts.Language}|{opts.PunctuationRequested}|{opts.PunctuationModel?.Directory}|{opts.Hotwords}|{opts.VadProfile}|{opts.PreferTenVad}|{glossaryFingerprint}|{requireVad}";
         await _warmGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -2332,7 +2332,7 @@ public sealed class RecordingEngine : IDisposable
             {
                 var sentenceOpts = new LiveSentenceOptions(
                     offlineModel,
-                    Language: "auto",
+                    Language: _settings.GetEffectiveAsrLanguage(),
                     PunctuationRequested: _settings.EnableLivePunctuation,
                     PunctuationModel: punctModel,
                     Hotwords: effectiveHotwords,
@@ -2404,7 +2404,7 @@ public sealed class RecordingEngine : IDisposable
             {
                 var reviewSentenceOpts = new LiveSentenceOptions(
                     offlineModel,
-                    Language: "auto",
+                    Language: _settings.GetEffectiveAsrLanguage(),
                     PunctuationRequested: _settings.EnableLivePunctuation,
                     PunctuationModel: punctModel,
                     Hotwords: effectiveHotwords,
@@ -2537,7 +2537,7 @@ public sealed class RecordingEngine : IDisposable
             reviewOpts = new LiveReviewOptions(
                 offlineModel,
                 evidenceBasePath,
-                Language: "auto",
+                Language: _settings.GetEffectiveAsrLanguage(),
                 PunctuationRequested: _settings.EnableLivePunctuation,
                 PunctuationModel: punctModel,
                 EvidenceQuotaBytes: 512L * 1024 * 1024,

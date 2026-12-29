@@ -903,6 +903,10 @@
                         <text class="oc-caption">本地旗舰 / 二遍精校指定模型</text>
                         <Select Size="ControlSize.Small" Options="@revChoices" Value="@cfg.ReviewModelDir" ValueChanged="@(v => { cfg.ReviewModelDir = v; SaveAndApplyHw(); })" />
                     </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">本地识别语言（推荐「中文 + 中英夹杂」，避免 SenseVoice 低音量误切韩/英文）</text>
+                        <Select Size="ControlSize.Small" Options="@_asrLanguageOptions" Value="@cfg.GetEffectiveAsrLanguage()" ValueChanged="@(v => { cfg.AsrLanguage = v; SaveAndApplyHw(); })" />
+                    </div>
                 </div>
 
                 <div class="oc-set-section">
@@ -1403,6 +1407,13 @@
         new("compact", "节省空间 (10fps)"),
         new("balanced", "均衡推荐 (15fps)"),
         new("quality", "高画质 (30fps)")
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> _asrLanguageOptions =
+    [
+        new("zh", "★ 中文 + 中英夹杂 (zh · 推荐，防低音量幻觉)"),
+        new("auto", "自动检测 (auto · 纯日韩/多语会议)"),
+        new("en", "英文优先 (en)")
     ];
 
     private static readonly IReadOnlyList<SelectOption> _liveSpeakerEngineOptions =

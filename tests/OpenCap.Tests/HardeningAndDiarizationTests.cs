@@ -453,6 +453,26 @@ public sealed class HardeningAndDiarizationTests : IDisposable
     }
 
     [Fact]
+    public void AsrDefaults_UseZhLanguage_AndSkipOnlyPureDigitalSilence()
+    {
+        var defaults = new AppSettings();
+        Assert.Equal("zh", defaults.AsrLanguage);
+        Assert.Equal("zh", defaults.GetEffectiveAsrLanguage());
+        defaults.AsrLanguage = "auto";
+        Assert.Equal("auto", defaults.GetEffectiveAsrLanguage());
+        defaults.AsrLanguage = "invalid";
+        Assert.Equal("zh", defaults.GetEffectiveAsrLanguage());
+
+        float[] dead = new float[1600];
+        Array.Fill(dead, 0.0001f); // -80 dBFS
+        Assert.True(SharedOfflineInferenceScheduler.IsDigitalSilence(dead));
+
+        float[] whisper = new float[1600];
+        for (int i = 0; i < whisper.Length; i++) whisper[i] = 0.012f * MathF.Sin(i * 0.1f); // -38 dB peak
+        Assert.False(SharedOfflineInferenceScheduler.IsDigitalSilence(whisper));
+    }
+
+    [Fact]
     public void AppSettings_ParseGlossaryEntries_ParsesStandaloneTerms_Slashes_AndCtxHints_PreservingAcronyms()
     {
         const string raw = """

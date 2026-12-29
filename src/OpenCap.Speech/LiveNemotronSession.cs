@@ -20,8 +20,8 @@ public sealed class LiveNemotronSession : IDisposable
     private const int PushBatchFrames16k = 16_000;  // 1.0 s push cadence
     private const int SnapshotInterval16k = 32_000; // 2.0 s UI snapshot cadence
     private const int MaxQueuedChunks = 160;        // 16 s max (~1.0 MB peak RAM)
-    private const float SilenceRmsThreshold = 0.0025f;   // ~-52 dBFS
-    private const float SilencePeakThreshold = 0.01f;    // ~-40 dBFS
+    private const float SilenceRmsThreshold = 0.00158f;  // ~-56 dBFS (catches quiet far-field speech)
+    private const float SilencePeakThreshold = 0.0063f;  // ~-44 dBFS
     private const int SilenceHangoverBatches = 2;        // keep 2 s tail after speech
 
     public readonly record struct TimelineRun(long BackendStartMs, long BackendEndMs, long VirtualStartMs);

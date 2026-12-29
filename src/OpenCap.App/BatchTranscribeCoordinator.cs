@@ -274,7 +274,7 @@ public sealed class BatchTranscribeCoordinator : IDisposable
                         {
                             PostState(status: $"{prefix}正在使用本地模型 {localModel!.DisplayName.Split('·')[0].Trim()} 识别…");
                             var opts = new OfflineTranscriptionOptions(
-                                Language: "auto",
+                                Language: _settings.GetEffectiveAsrLanguage(),
                                 PunctuationRequested: usePunctAndGlossary && punct is not null,
                                 PunctuationModelDirectory: punct?.Directory,
                                 Hotwords: hotwords,

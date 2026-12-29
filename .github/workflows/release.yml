@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 3.4.0 or 3.4.1-beta.1; leading v is optional)'
+        description: 'Release version (e.g. 3.4.1 or 3.4.2-beta.1; leading v is optional)'
         required: true
-        default: '3.4.0'
+        default: '3.4.1'
         type: string
       prerelease:
         description: 'Mark GitHub Release as pre-release (auto-enabled when version contains "-")'

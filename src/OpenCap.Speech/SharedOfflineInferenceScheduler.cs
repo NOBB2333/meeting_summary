@@ -253,6 +253,12 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
                             continue;
                         }
 
+                        if (IsDigitalSilence(job.Samples))
+                        {
+                            job.Completion.TrySetResult("");
+                            continue;
+                        }
+
                         using OfflineStream stream = _recognizer.CreateStream();
                         if (_kind == OfflineModelKind.FireRedAsr2Ctc)
                         {
@@ -324,6 +330,27 @@ public sealed class SharedOfflineInferenceScheduler : IDisposable
             Volatile.Write(ref _workerExited, 1);
             _shutdown.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Returns true only for pure digital silence (&lt; -60 dBFS RMS and &lt; -46 dBFS peak),
+    /// preventing models like SenseVoice from hallucinating "Okay." / "Yeah." on dead silence
+    /// while never dropping quiet far-field speech.
+    /// </summary>
+    public static bool IsDigitalSilence(ReadOnlySpan<float> samples)
+    {
+        if (samples.IsEmpty) return true;
+        double sumSq = 0;
+        float peak = 0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            float s = samples[i];
+            if (!float.IsFinite(s)) continue;
+            float abs = MathF.Abs(s);
+            if (abs > peak) peak = abs;
+            sumSq += s * (double)s;
+        }
+        return peak < 0.005f && Math.Sqrt(sumSq / samples.Length) < 0.001f;
     }
 
     internal static string StripControlTokens(string raw)

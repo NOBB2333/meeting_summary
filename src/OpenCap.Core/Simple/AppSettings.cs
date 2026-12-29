@@ -53,6 +53,12 @@ public sealed class AppSettings
     public string HotkeyRecord { get; set; } = "Ctrl+Alt+F9";
     public string HotkeyPause { get; set; } = "Ctrl+Alt+F10";
     public string AsrMode { get; set; } = "balanced"; // off | balanced | sentence | fast | cloud | offline
+    /// <summary>
+    /// Preferred local ASR language ("zh" recommended for Chinese + mixed English code-switching; "auto" | "en").
+    /// Empirically prevents SenseVoice low-SNR hallucinations while keeping genuine English intact.
+    /// </summary>
+    public string AsrLanguage { get; set; } = "zh";
+    public string GetEffectiveAsrLanguage() => AsrLanguage is "auto" or "en" or "zh" ? AsrLanguage : "zh";
     public bool EnableLivePunctuation { get; set; } = true;
     public bool EnableLiveSpeakerTag { get; set; } = true;
     /// <summary>
