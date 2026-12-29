@@ -38,8 +38,10 @@ internal sealed unsafe class OnlineSpeakerNemoBackend : IOnlineSpeakerBackend
 
     public string LibrarySha256 => _libraryFingerprint.Sha256;
     public string LibraryVersion { get; private set; } = "";
+    public bool UsingGpu { get; private set; }
+    public string ComputeBackend { get; private set; } = "CPU";
 
-    public OnlineSpeakerNemoBackend(string libraryPath, string modelPath, CancellationToken token, int sampleRate = 48_000, bool verifyTwice = true)
+    public OnlineSpeakerNemoBackend(string libraryPath, string modelPath, CancellationToken token, int sampleRate = 48_000, bool verifyTwice = true, bool preferGpu = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(libraryPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
@@ -82,9 +84,30 @@ internal sealed unsafe class OnlineSpeakerNemoBackend : IOnlineSpeakerBackend
             _retainedFrameStart = (delegate* unmanaged[Cdecl]<nint, long>)NativeLibrary.GetExport(_library, "nemo_speech_diar_frame_probs_start");
             _error = (delegate* unmanaged[Cdecl]<nint>)NativeLibrary.GetExport(_library, "nemo_speech_asr_last_error");
             _modelPath = Marshal.StringToCoTaskMemUTF8(model);
-            var config = new Config { Size = (nuint)sizeof(Config), ModelPath = _modelPath, Gpu = -1, LeftContextFrames = -1 };
+            (bool hasGpu, string gpuName) = NemotronDiarizationRunner.DetectGpuBackend(library);
             nint modelHandle = 0;
-            int status = create(&config, &modelHandle);
+            int status = -1;
+            if (preferGpu && hasGpu)
+            {
+                var gpuConfig = new Config { Size = (nuint)sizeof(Config), ModelPath = _modelPath, Gpu = 0, LeftContextFrames = -1 };
+                status = create(&gpuConfig, &modelHandle);
+                if (status == 0 && modelHandle != 0)
+                {
+                    UsingGpu = true;
+                    ComputeBackend = gpuName;
+                }
+                else
+                {
+                    if (modelHandle != 0) { _destroy(modelHandle); modelHandle = 0; }
+                }
+            }
+            if (modelHandle == 0)
+            {
+                var cpuConfig = new Config { Size = (nuint)sizeof(Config), ModelPath = _modelPath, Gpu = -1, LeftContextFrames = -1 };
+                status = create(&cpuConfig, &modelHandle);
+                UsingGpu = false;
+                ComputeBackend = "CPU";
+            }
             _model = modelHandle;
             Check(status, "加载在线说话人模型");
             if (_model == 0) throw new InvalidOperationException("在线说话人模型未返回有效句柄。");

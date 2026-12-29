@@ -2761,7 +2761,12 @@ public sealed class RecordingEngine : IDisposable
     {
         string pref = (_settings.LiveSpeakerEngine ?? "auto").Trim().ToLowerInvariant();
         if (pref == "sherpa") return null;
-        return NemotronDiarizationRunner.FindLocalInstall(_settings.ModelDir);
+        NemotronDiarizationInstall? install = NemotronDiarizationRunner.FindLocalInstall(_settings.ModelDir);
+        if (install is null) return null;
+        // Only auto-enable real-time Nemotron when a GPU backend (Vulkan/CUDA/Metal) is installed;
+        // CPU-only builds stay off in "auto" mode to avoid ~3-core burn (users can still opt in explicitly).
+        if (pref == "auto" && !install.HasGpuBackend) return null;
+        return install;
     }
 
     private void OnNemotronSnapshot(int sessionGen, bool forMic, bool hasOtherTrack, long baseOffsetMs, OnlineSpeakerSnapshot snap)

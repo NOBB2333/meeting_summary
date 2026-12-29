@@ -20,6 +20,11 @@ public sealed class LiveNemotronSession : IDisposable
     private const int PushBatchFrames16k = 16_000;  // 1.0 s push cadence
     private const int SnapshotInterval16k = 32_000; // 2.0 s UI snapshot cadence
     private const int MaxQueuedChunks = 160;        // 16 s max (~1.0 MB peak RAM)
+    private const float SilenceRmsThreshold = 0.0025f;   // ~-52 dBFS
+    private const float SilencePeakThreshold = 0.01f;    // ~-40 dBFS
+    private const int SilenceHangoverBatches = 2;        // keep 2 s tail after speech
+
+    public readonly record struct TimelineRun(long BackendStartMs, long BackendEndMs, long VirtualStartMs);
 
     private readonly record struct Chunk(float[] Buffer, int Length);
 
@@ -46,9 +51,13 @@ public sealed class LiveNemotronSession : IDisposable
     private int _producerClosed;
     private int _degradedNotified;
     private long _droppedChunks;
+    private long _skippedSilenceBatches;
     private int _disposed;
 
     public long DroppedChunks => Interlocked.Read(ref _droppedChunks);
+    public long SkippedSilenceBatches => Interlocked.Read(ref _skippedSilenceBatches);
+    public bool UsingGpu { get; private set; }
+    public string ComputeBackend { get; private set; } = "CPU";
     public double LastRealTimeFactor { get; private set; }
     public bool IsDegraded => Volatile.Read(ref _degradedNotified) != 0;
 
@@ -228,9 +237,18 @@ public sealed class LiveNemotronSession : IDisposable
     {
         OnlineSpeakerNemoBackend? backend = null;
         float[] batch = new float[PushBatchFrames16k];
+        float[] preRoll = new float[PushBatchFrames16k];
+        bool hasPreRoll = false;
+        long preRollVirtualSamples = 0;
+        int preRollLen = 0;
+        bool inSpeechRun = false;
+        int hangoverLeft = 0;
         int batchLen = 0;
-        long pushedSamples = 0;
+        long virtualSamples = 0;
+        long backendSamples = 0;
         long nextSnapshotAt = SnapshotInterval16k;
+        bool dirtySinceSnapshot = false;
+        var timelineMaps = new List<TimelineRun>(64);
         var sw = Stopwatch.StartNew();
         bool initialized = false;
         double emaRtf = 0;
@@ -243,10 +261,13 @@ public sealed class LiveNemotronSession : IDisposable
                 _modelPath,
                 _stopCts.Token,
                 sampleRate: SampleRate16k,
-                verifyTwice: false);
+                verifyTwice: false,
+                preferGpu: true);
+            UsingGpu = backend.UsingGpu;
+            ComputeBackend = backend.ComputeBackend;
             initialized = true;
             _ready.TrySetResult(true);
-            SafeStatus("实时 NVIDIA Nemotron-3-Diarization 已就绪（16 kHz 单轨低内存流式）。");
+            SafeStatus($"实时 NVIDIA Nemotron-3-Diarization 已就绪（{backend.ComputeBackend} · 16 kHz 静音门控流式）。");
 
             while (_channel.Reader.WaitToReadAsync(_stopCts.Token).AsTask().GetAwaiter().GetResult())
             {
@@ -265,7 +286,12 @@ public sealed class LiveNemotronSession : IDisposable
 
                             if (batchLen >= PushBatchFrames16k)
                             {
-                                PushBatchAndMaybeReport(backend, batch.AsSpan(0, batchLen), ref pushedSamples, ref nextSnapshotAt, ref emaRtf, sw);
+                                ProcessBatchWithSilenceGate(
+                                    backend, batch.AsSpan(0, batchLen),
+                                    preRoll, ref hasPreRoll, ref preRollLen, ref preRollVirtualSamples,
+                                    ref inSpeechRun, ref hangoverLeft,
+                                    ref virtualSamples, ref backendSamples, ref nextSnapshotAt,
+                                    ref dirtySinceSnapshot, timelineMaps, ref emaRtf, sw);
                                 batchLen = 0;
                             }
                         }
@@ -282,18 +308,23 @@ public sealed class LiveNemotronSession : IDisposable
             {
                 if (batchLen > 0)
                 {
-                    PushBatchAndMaybeReport(backend, batch.AsSpan(0, batchLen), ref pushedSamples, ref nextSnapshotAt, ref emaRtf, sw);
+                    ProcessBatchWithSilenceGate(
+                        backend, batch.AsSpan(0, batchLen),
+                        preRoll, ref hasPreRoll, ref preRollLen, ref preRollVirtualSamples,
+                        ref inSpeechRun, ref hangoverLeft,
+                        ref virtualSamples, ref backendSamples, ref nextSnapshotAt,
+                        ref dirtySinceSnapshot, timelineMaps, ref emaRtf, sw);
                     batchLen = 0;
                 }
-                if (pushedSamples > 0)
+                if (backendSamples > 0)
                 {
-                    OnlineSpeakerSnapshot finalSnap = backend.Snapshot(
-                        pushedSamples,
+                    OnlineSpeakerSnapshot finalRaw = backend.Snapshot(
+                        backendSamples,
                         finish: true,
                         sw.ElapsedMilliseconds,
                         0,
                         0);
-                    SafeSnapshot(finalSnap);
+                    SafeSnapshot(RemapSnapshot(finalRaw, virtualSamples, timelineMaps));
                 }
             }
         }
@@ -314,40 +345,182 @@ public sealed class LiveNemotronSession : IDisposable
                 ArrayPool<float>.Shared.Return(leftover.Buffer);
             }
             Array.Clear(batch);
+            Array.Clear(preRoll);
             try { backend?.Dispose(); } catch { }
             _done.TrySetResult(true);
         }
     }
 
-    private void PushBatchAndMaybeReport(
+    private void ProcessBatchWithSilenceGate(
         OnlineSpeakerNemoBackend backend,
         ReadOnlySpan<float> samples,
-        ref long pushedSamples,
+        float[] preRoll,
+        ref bool hasPreRoll,
+        ref int preRollLen,
+        ref long preRollVirtualSamples,
+        ref bool inSpeechRun,
+        ref int hangoverLeft,
+        ref long virtualSamples,
+        ref long backendSamples,
         ref long nextSnapshotAt,
+        ref bool dirtySinceSnapshot,
+        List<TimelineRun> timelineMaps,
         ref double emaRtf,
         Stopwatch sw)
     {
+        bool isSpeech = HasSpeechEnergy(samples);
+        if (isSpeech)
+        {
+            if (hasPreRoll && !inSpeechRun && preRollLen > 0)
+            {
+                PushMappedBatch(backend, preRoll.AsSpan(0, preRollLen), preRollVirtualSamples, ref backendSamples, timelineMaps, ref emaRtf, out _);
+                hasPreRoll = false;
+                preRollLen = 0;
+                dirtySinceSnapshot = true;
+            }
+            PushMappedBatch(backend, samples, virtualSamples, ref backendSamples, timelineMaps, ref emaRtf, out long pushMs);
+            inSpeechRun = true;
+            hangoverLeft = SilenceHangoverBatches;
+            dirtySinceSnapshot = true;
+            virtualSamples += samples.Length;
+            MaybeEmitSnapshot(backend, virtualSamples, backendSamples, ref nextSnapshotAt, ref dirtySinceSnapshot, timelineMaps, pushMs, sw);
+            return;
+        }
+
+        if (hangoverLeft > 0)
+        {
+            hangoverLeft--;
+            PushMappedBatch(backend, samples, virtualSamples, ref backendSamples, timelineMaps, ref emaRtf, out long pushMs);
+            if (hangoverLeft == 0) inSpeechRun = false;
+            dirtySinceSnapshot = true;
+            virtualSamples += samples.Length;
+            MaybeEmitSnapshot(backend, virtualSamples, backendSamples, ref nextSnapshotAt, ref dirtySinceSnapshot, timelineMaps, pushMs, sw);
+            return;
+        }
+
+        // Pure silence outside speech/hangover: save 1 s pre-roll for clean onset, skip inference completely (0% CPU/GPU).
+        samples.CopyTo(preRoll);
+        preRollLen = samples.Length;
+        preRollVirtualSamples = virtualSamples;
+        hasPreRoll = true;
+        virtualSamples += samples.Length;
+        Interlocked.Increment(ref _skippedSilenceBatches);
+    }
+
+    private void PushMappedBatch(
+        OnlineSpeakerNemoBackend backend,
+        ReadOnlySpan<float> samples,
+        long batchVirtualStartSamples,
+        ref long backendSamples,
+        List<TimelineRun> timelineMaps,
+        ref double emaRtf,
+        out long pushMs)
+    {
+        long backendStartMs = backendSamples * 1000L / SampleRate16k;
+        long backendEndMs = (backendSamples + samples.Length) * 1000L / SampleRate16k;
+        long virtualStartMs = batchVirtualStartSamples * 1000L / SampleRate16k;
+
         long t0 = Stopwatch.GetTimestamp();
         backend.Push(samples, SampleRate16k);
-        double pushMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        double elapsedMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        pushMs = (long)elapsedMs;
         double durMs = samples.Length * 1000.0 / SampleRate16k;
-        double rtf = durMs > 0 ? pushMs / durMs : 0;
+        double rtf = durMs > 0 ? elapsedMs / durMs : 0;
         emaRtf = emaRtf <= 0 ? rtf : emaRtf * 0.7 + rtf * 0.3;
         LastRealTimeFactor = emaRtf;
-        pushedSamples += samples.Length;
+        backendSamples += samples.Length;
 
-        if (pushedSamples >= nextSnapshotAt)
+        if (timelineMaps.Count > 0)
         {
-            long pendingApprox = _channel.Reader.Count * ChunkFrames16k;
-            OnlineSpeakerSnapshot snap = backend.Snapshot(
-                pushedSamples,
-                finish: false,
-                sw.ElapsedMilliseconds,
-                (long)pushMs,
-                pendingApprox);
-            SafeSnapshot(snap);
-            nextSnapshotAt = pushedSamples + SnapshotInterval16k;
+            TimelineRun last = timelineMaps[^1];
+            if (last.BackendEndMs == backendStartMs
+                && (virtualStartMs - last.VirtualStartMs) == (backendStartMs - last.BackendStartMs))
+            {
+                timelineMaps[^1] = last with { BackendEndMs = backendEndMs };
+                return;
+            }
         }
+        timelineMaps.Add(new TimelineRun(backendStartMs, backendEndMs, virtualStartMs));
+    }
+
+    private void MaybeEmitSnapshot(
+        OnlineSpeakerNemoBackend backend,
+        long virtualSamples,
+        long backendSamples,
+        ref long nextSnapshotAt,
+        ref bool dirtySinceSnapshot,
+        List<TimelineRun> timelineMaps,
+        long pushMs,
+        Stopwatch sw)
+    {
+        if (!dirtySinceSnapshot || virtualSamples < nextSnapshotAt) return;
+        long pendingApprox = _channel.Reader.Count * ChunkFrames16k;
+        OnlineSpeakerSnapshot raw = backend.Snapshot(
+            backendSamples,
+            finish: false,
+            sw.ElapsedMilliseconds,
+            pushMs,
+            pendingApprox);
+        SafeSnapshot(RemapSnapshot(raw, virtualSamples, timelineMaps));
+        dirtySinceSnapshot = false;
+        nextSnapshotAt = virtualSamples + SnapshotInterval16k;
+    }
+
+    private static OnlineSpeakerSnapshot RemapSnapshot(
+        OnlineSpeakerSnapshot raw,
+        long virtualSamples,
+        IReadOnlyList<TimelineRun> timelineMaps)
+        => raw with
+        {
+            InputEndSample = virtualSamples,
+            Intervals = RemapIntervals(raw.Intervals, timelineMaps)
+        };
+
+    public static bool HasSpeechEnergy(ReadOnlySpan<float> samples)
+    {
+        if (samples.IsEmpty) return false;
+        double sumSq = 0;
+        float peak = 0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            float s = samples[i];
+            if (!float.IsFinite(s)) continue;
+            float abs = MathF.Abs(s);
+            if (abs > peak) peak = abs;
+            sumSq += s * (double)s;
+        }
+        if (peak >= SilencePeakThreshold) return true;
+        return Math.Sqrt(sumSq / samples.Length) >= SilenceRmsThreshold;
+    }
+
+    public static IReadOnlyList<OnlineSpeakerInterval> RemapIntervals(
+        IReadOnlyList<OnlineSpeakerInterval> intervals,
+        IReadOnlyList<TimelineRun> timelineMaps)
+    {
+        if (intervals.Count == 0 || timelineMaps.Count == 0) return intervals;
+        var mapped = new List<OnlineSpeakerInterval>(intervals.Count);
+        for (int i = 0; i < intervals.Count; i++)
+        {
+            OnlineSpeakerInterval iv = intervals[i];
+            long s = (long)iv.StartMs;
+            long e = (long)iv.EndMs;
+            if (e <= s) continue;
+
+            for (int r = 0; r < timelineMaps.Count; r++)
+            {
+                TimelineRun run = timelineMaps[r];
+                if (run.BackendEndMs <= s) continue;
+                if (run.BackendStartMs >= e) break;
+                long clippedS = Math.Max(s, run.BackendStartMs);
+                long clippedE = Math.Min(e, run.BackendEndMs);
+                if (clippedE <= clippedS) continue;
+                ulong virtS = (ulong)Math.Max(0, run.VirtualStartMs + (clippedS - run.BackendStartMs));
+                ulong virtE = (ulong)Math.Max(0, run.VirtualStartMs + (clippedE - run.BackendStartMs));
+                if (virtE > virtS)
+                    mapped.Add(new OnlineSpeakerInterval(virtS, virtE, iv.Slot, iv.Stable));
+            }
+        }
+        return mapped;
     }
 
     private void SafeSnapshot(OnlineSpeakerSnapshot snap)

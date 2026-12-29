@@ -295,10 +295,10 @@
                             <div class="oc-row-wrap">
                                 <text class="oc-h2">★ 核心推荐 · NVIDIA Nemotron-3-Diarization (~115 MB · Apache-2.0)</text>
                                 <Badge Variant="@(nemoInstall is not null ? BadgeVariant.Success : BadgeVariant.Warning)">
-                                    @(nemoInstall is not null ? "已安装 ✓" : "未安装")
+                                    @(nemoInstall is not null ? $"已安装 · {nemoInstall.GpuBackendName}" : "未安装")
                                 </Badge>
                             </div>
-                            <text class="oc-caption">Sortformer V3（8 槽位 / 10ms 重叠检测），支持实时流式与离线高精说话人分析。需放置 nemo_speech_asr_c.dll + Nemotron-3-Diarization.q8_0.gguf。</text>
+                            <text class="oc-caption">Sortformer V3（8 槽位 / 10ms 重叠检测），优先使用 GPU（Windows 推荐 vulkan 版兼容 Intel/AMD/NVIDIA，NVIDIA 可选 cuda 版）+ 静音门控 0 占用；放置 nemo_speech_asr_c.dll + Nemotron-3-Diarization.q8_0.gguf。</text>
                             <text class="oc-caption oc-mono oc-truncate">@($"安装路径：{nemoTargetDir}")</text>
                         </div>
                         <div class="oc-row-wrap shrink-0">
@@ -897,7 +897,7 @@
                     <div class="oc-col-tight">
                         <text class="oc-caption">实时说话人分离引擎</text>
                         <Select Size="ControlSize.Small" Options="@_liveSpeakerEngineOptions" Value="@cfg.LiveSpeakerEngine" ValueChanged="@(v => { cfg.LiveSpeakerEngine = v; SaveAndApplyHw(); })" />
-                        <text class="oc-caption">@(State.NemotronInstall.Value is not null ? "已检测到本地 NVIDIA Nemotron-3-Diarization：实时仅在系统音轨启用（16 kHz / ~1 MB 环形缓冲），麦克风单人直标「我」，避免双倍 CPU 占用。" : "本机未检测到 NVIDIA Nemotron-3-Diarization（可选本地插件），自动使用 Sherpa-ONNX CAM++ / ERes2Net。")</text>
+                        <text class="oc-caption">@(State.NemotronInstall.Value is { } ni ? (ni.HasGpuBackend ? $"已检测到 NVIDIA Nemotron-3-Diarization（{ni.GpuBackendName} GPU 加速 + 静音门控 0 占用），「自动」模式优先实时启用。" : "已检测到纯 CPU 版 NVIDIA Nemotron-3-Diarization：为避免占满约 3 核 CPU，「自动」模式默认走轻量 CAM++ / ERes2Net；推荐安装官方 vulkan/cuda GPU 版或在上方手动切换。") : "本机未检测到 NVIDIA Nemotron-3-Diarization（可选本地插件），自动使用 Sherpa-ONNX CAM++ / ERes2Net。")</text>
                     </div>
                     <div class="oc-col-tight">
                         <text class="oc-caption">本地旗舰 / 二遍精校指定模型</text>

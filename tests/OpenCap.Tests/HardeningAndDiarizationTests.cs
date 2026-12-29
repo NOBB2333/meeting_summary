@@ -417,6 +417,42 @@ public sealed class HardeningAndDiarizationTests : IDisposable
     }
 
     [Fact]
+    public void LiveNemotronSession_SilenceGateAndTimelineRemap_SkipSilenceWithoutDrift()
+    {
+        float[] zeros = new float[16_000];
+        Assert.False(LiveNemotronSession.HasSpeechEnergy(zeros));
+
+        float[] quiet = new float[16_000];
+        for (int i = 0; i < quiet.Length; i++) quiet[i] = 0.001f * MathF.Sin(i * 0.1f);
+        Assert.False(LiveNemotronSession.HasSpeechEnergy(quiet));
+
+        float[] voice = new float[16_000];
+        for (int i = 0; i < voice.Length; i++) voice[i] = 0.08f * MathF.Sin(i * 0.1f);
+        Assert.True(LiveNemotronSession.HasSpeechEnergy(voice));
+
+        // 0..3000ms backend = 0..3000ms wall-clock; 3000..6000ms backend = 13000..16000ms wall-clock (10s silence skipped!)
+        IReadOnlyList<LiveNemotronSession.TimelineRun> map =
+        [
+            new(0, 3000, 0),
+            new(3000, 6000, 13_000)
+        ];
+        IReadOnlyList<OpenCap.Core.Recording.OnlineSpeakerInterval> raw =
+        [
+            new(500, 2500, 1, true),
+            new(2000, 4500, 2, true) // spans skipped silence boundary: must split cleanly!
+        ];
+
+        IReadOnlyList<OpenCap.Core.Recording.OnlineSpeakerInterval> mapped = LiveNemotronSession.RemapIntervals(raw, map);
+        Assert.Equal(3, mapped.Count);
+        Assert.Equal(500UL, mapped[0].StartMs);
+        Assert.Equal(2500UL, mapped[0].EndMs);
+        Assert.Equal(2000UL, mapped[1].StartMs);
+        Assert.Equal(3000UL, mapped[1].EndMs);
+        Assert.Equal(13_000UL, mapped[2].StartMs);
+        Assert.Equal(14_500UL, mapped[2].EndMs);
+    }
+
+    [Fact]
     public void AppSettings_ParseGlossaryEntries_ParsesStandaloneTerms_Slashes_AndCtxHints_PreservingAcronyms()
     {
         const string raw = """

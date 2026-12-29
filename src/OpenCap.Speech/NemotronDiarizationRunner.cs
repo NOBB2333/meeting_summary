@@ -4,7 +4,11 @@ using OpenCap.Media;
 
 namespace OpenCap.Speech;
 
-public sealed record NemotronDiarizationInstall(string LibraryPath, string ModelPath);
+public sealed record NemotronDiarizationInstall(
+    string LibraryPath,
+    string ModelPath,
+    bool HasGpuBackend = false,
+    string GpuBackendName = "CPU");
 
 public sealed record NemotronDiarizationReport(
     double AudioSeconds,
@@ -15,7 +19,8 @@ public sealed record NemotronDiarizationReport(
     ulong TotalOverlapMs,
     int OverlapPairs,
     IReadOnlyList<OnlineSpeakerInterval> Intervals,
-    string LibraryVersion);
+    string LibraryVersion,
+    string ComputeBackend = "CPU");
 
 /// <summary>
 /// Opt-in silent file/stream runner for NVIDIA Nemotron-3-Diarization (Sortformer V3, 8 slots, 10 ms overlap)
@@ -43,20 +48,56 @@ public static class NemotronDiarizationRunner
             string modelPath = Path.Combine(nemoDir, ModelFileName);
             if (!File.Exists(modelPath)) continue;
 
-            string? libPath = FindNativeLibrary(nemoDir);
+            string? libPath = FindNativeLibrary(nemoDir, out bool hasGpu, out string backendName);
             if (libPath is not null)
-                return new NemotronDiarizationInstall(libPath, modelPath);
+                return new NemotronDiarizationInstall(libPath, modelPath, hasGpu, backendName);
         }
         return null;
     }
 
-    private static string? FindNativeLibrary(string nemoDir)
+    internal static (bool HasGpu, string Name) DetectGpuBackend(string libraryPath)
     {
+        string? dir = Path.GetDirectoryName(libraryPath);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return (false, "CPU");
+        if (File.Exists(Path.Combine(dir, "ggml-cuda.dll")) || File.Exists(Path.Combine(dir, "libggml-cuda.so")))
+            return (true, "CUDA");
+        if (File.Exists(Path.Combine(dir, "ggml-metal.dylib")) || File.Exists(Path.Combine(dir, "libggml-metal.dylib")))
+            return (true, "Metal");
+        if (File.Exists(Path.Combine(dir, "ggml-vulkan.dll")) || File.Exists(Path.Combine(dir, "libggml-vulkan.so")) || File.Exists(Path.Combine(dir, "libggml-vulkan.dylib")))
+            return (true, "Vulkan");
+        return (false, "CPU");
+    }
+
+    private static string? FindNativeLibrary(string nemoDir, out bool hasGpu, out string backendName)
+    {
+        var candidates = new List<string>();
         string direct = Path.Combine(nemoDir, NativeLibraryName);
-        if (File.Exists(direct)) return direct;
+        if (File.Exists(direct)) candidates.Add(direct);
         string binDir = Path.Combine(nemoDir, "bin");
-        if (!Directory.Exists(binDir)) return null;
-        return Directory.EnumerateFiles(binDir, NativeLibraryName, SearchOption.AllDirectories).FirstOrDefault();
+        if (Directory.Exists(binDir))
+            candidates.AddRange(Directory.EnumerateFiles(binDir, NativeLibraryName, SearchOption.AllDirectories));
+
+        if (candidates.Count == 0)
+        {
+            hasGpu = false;
+            backendName = "CPU";
+            return null;
+        }
+
+        // Prefer GPU-accelerated builds (CUDA > Metal > Vulkan > CPU) whenever multiple runtimes exist side by side.
+        var ranked = candidates
+            .Select(path =>
+            {
+                (bool gpu, string name) = DetectGpuBackend(path);
+                int score = name switch { "CUDA" => 3, "Metal" => 3, "Vulkan" => 2, _ => 0 };
+                return (Path: path, HasGpu: gpu, Name: name, Score: score);
+            })
+            .OrderByDescending(x => x.Score)
+            .First();
+
+        hasGpu = ranked.HasGpu;
+        backendName = ranked.Name;
+        return ranked.Path;
     }
 
     public static Task<NemotronDiarizationReport> RunFileAsync(
@@ -122,7 +163,8 @@ public static class NemotronDiarizationRunner
                 overlapMs,
                 overlapPairs,
                 snap.Intervals,
-                backend.LibraryVersion);
+                backend.LibraryVersion,
+                backend.ComputeBackend);
         }
         finally
         {
