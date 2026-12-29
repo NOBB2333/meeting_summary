@@ -8,6 +8,22 @@ namespace OpenCap.Core.Simple;
 /// <summary>Exports meeting transcripts and summaries to TXT, Markdown, SRT, JSON, or minimal valid DOCX.</summary>
 public static class SimpleExporter
 {
+    public static Task ExportTranscriptAsync(string outputPath, MeetingDetail detail, bool includeDeleted = false)
+    {
+        MeetingDetail snapshot = detail with
+        {
+            Segments = detail.Segments.Select(s => new SimpleSegment
+            {
+                Id = s.Id, StartMs = s.StartMs, EndMs = s.EndMs, Speaker = s.Speaker,
+                TrackLabel = s.TrackLabel, DraftText = s.DraftText, Text = s.Text, Deleted = s.Deleted
+            }).ToList()
+        };
+        return Task.Run(() => ExportTranscript(outputPath, snapshot, includeDeleted));
+    }
+
+    public static Task ExportMarkdownOrWordAsync(string outputPath, string title, string markdown)
+        => Task.Run(() => ExportMarkdownOrWord(outputPath, title, markdown));
+
     public static void ExportTranscript(string outputPath, MeetingDetail detail, bool includeDeleted = false)
     {
         string ext = Path.GetExtension(outputPath).ToLowerInvariant();

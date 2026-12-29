@@ -18,6 +18,16 @@
         }
 
         MeetingDetail? detail = _detail;
+        int spkDoneVer = State.SpeakerAnalysis.CompletedVersion.Value;
+        if (detail is not null && spkDoneVer != _seenSpeakerDoneVersion)
+        {
+            _seenSpeakerDoneVersion = spkDoneVer;
+            if (string.Equals(State.SpeakerAnalysis.LastCompletedFolder.Value, detail.Meta.FolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                MeetingMeta reloadMeta = detail.Meta;
+                UiDispatcher.Post(() => LoadMeeting(reloadMeta));
+            }
+        }
         List<MeetingListEntry> masterEntries = BuildMasterEntries(allMeetings, detail?.Meta);
         string tab = _tab.Value;
         bool busy = _busy.Value;
@@ -317,7 +327,7 @@
                             </Button>
                             @if (_hasCorrectionSnapshot.Value)
                             {
-                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => RevertCorrection(detail))">
+                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(e => _ = RevertCorrectionAsync(detail))">
                                     <Icon Document="@ArcIcons.Undo2" Size="13px" />
                                     <text>撤销校对</text>
                                 </Button>
@@ -400,6 +410,7 @@
                                                                  EditingSegmentId="@_editingSegId.Value"
                                                                  EditDraft="@_segTextDraft.Value"
                                                                  FollowPlayback="@_followPlayback.Value"
+                                                                 SeekVersion="@_seekVersion.Value"
                                                                  Revision="@_rev.Value"
                                                                  OnToggleKeep="@((s, keep) => ToggleSegmentKeep(detail, s, keep))"
                                                                  OnSeekToSegment="@SeekToSegment"
@@ -454,12 +465,14 @@
 
                                     @if (editSum)
                                     {
-                                        <div class="flex flex-col flex-1 min-h-0 p-3">
-                                            <Textarea Value="@detail.SummaryMarkdown"
-                                                      ValueChanged="@(v => SaveSummaryInline(detail, v))"
-                                                      Placeholder="编辑 Markdown 会议纪要…"
-                                                      Rows="18"
-                                                      Class="flex-1 min-h-0" />
+                                        <div class="oc-rec-pane-scroll">
+                                            <div class="oc-rec-notes-wrap">
+                                                <Textarea Value="@detail.SummaryMarkdown"
+                                                          ValueChanged="@(v => SaveSummaryInline(detail, v))"
+                                                          Placeholder="编辑 Markdown 会议纪要…"
+                                                          Rows="@EstimateTextareaRows(detail.SummaryMarkdown, 18)"
+                                                          Class="oc-rec-notes-area" />
+                                            </div>
                                         </div>
                                     }
                                     else
@@ -572,6 +585,13 @@
                         else if (tab == "speakers")
                         {
                             IReadOnlyList<InstalledSpeakerModels> spkModels = State.SpeakerModels.Value;
+                            NemotronDiarizationInstall? nemoInstall = State.NemotronInstall.Value;
+                            SpeakerAnalysisCoordinator spkJob = State.SpeakerAnalysis;
+                            bool spkRunning = spkJob.IsRunning.Value;
+                            string spkStatusText = spkJob.Status.Value;
+                            string activeEngine = nemoInstall is not null ? _speakerEngine.Value : "sherpa";
+                            bool canAnalyze = !busy && !spkRunning && hasMedia && segs.Count > 0
+                                && (activeEngine == "nemotron" ? nemoInstall is not null : spkModels.Count > 0);
                             var speakerGroups = segs
                                 .Where(s => !string.IsNullOrWhiteSpace(s.Speaker))
                                 .GroupBy(s => s.Speaker)
@@ -582,28 +602,48 @@
                             <div class="flex flex-col flex-1 min-h-0">
                                 <div class="oc-pane-head">
                                     <div class="oc-row-wrap">
+                                        @if (nemoInstall is not null)
+                                        {
+                                            <SegmentedControl Size="ControlSize.Small"
+                                                              Options="@_speakerEngineOptions"
+                                                              Value="@activeEngine"
+                                                              ValueChanged="@(v => { _speakerEngine.Value = v; _rev.Value++; })" />
+                                        }
                                         <Switch Label="含麦克风多人声纹"
                                                 Checked="@_diarizeAllTracks.Value"
                                                 CheckedChanged="@(v => _diarizeAllTracks.Value = v)" />
-                                        <text class="oc-caption">人数（0=自动）</text>
-                                        <NumberField Value="@_speakerCount.Value"
-                                                     ValueChanged="@(v => _speakerCount.Value = Math.Clamp((int)Math.Round(v), 0, 20))"
-                                                     Min="0"
-                                                     Max="20"
-                                                     Step="1"
-                                                     ShowSteppers="true"
-                                                     Size="ControlSize.Small"
-                                                     Class="w-28" />
+                                        @if (activeEngine != "nemotron")
+                                        {
+                                            <text class="oc-caption">人数（0=自动）</text>
+                                            <NumberField Value="@_speakerCount.Value"
+                                                         ValueChanged="@(v => _speakerCount.Value = Math.Clamp((int)Math.Round(v), 0, 20))"
+                                                         Min="0"
+                                                         Max="20"
+                                                         Step="1"
+                                                         ShowSteppers="true"
+                                                         Size="ControlSize.Small"
+                                                         Class="w-28" />
+                                        }
                                     </div>
                                     <div class="oc-row-wrap">
                                         <Button Variant="ButtonVariant.Primary"
                                                 Size="ControlSize.Small"
-                                                Disabled="@(busy || !hasMedia || spkModels.Count == 0 || segs.Count == 0)"
-                                                IsLoading="@busy"
-                                                OnClick="@(e => _ = AnalyzeSpeakersAsync(detail, spkModels.FirstOrDefault()))">
+                                                Disabled="@(!canAnalyze)"
+                                                IsLoading="@(busy || spkRunning)"
+                                                OnClick="@(_ => StartSpeakerAnalysis(detail, spkModels.FirstOrDefault(), activeEngine == "nemotron" ? nemoInstall : null))">
                                             <Icon Document="@ArcIcons.Users" Size="13px" />
-                                            <text>分析说话人</text>
+                                            <text>@(activeEngine == "nemotron" ? "用 NVIDIA Nemotron-3-Diarization 分析" : "分析说话人")</text>
                                         </Button>
+                                        @if (nemoInstall is not null && State.VoxLockInstall.Value is { } voxInstall && State.OfflineModels.Value.Count > 0)
+                                        {
+                                            <Button Variant="ButtonVariant.Secondary"
+                                                    Size="ControlSize.Small"
+                                                    Disabled="@(busy || spkRunning || !hasMedia || segs.Count == 0)"
+                                                    OnClick="@(_ => StartOverlapSeparation(detail, nemoInstall, voxInstall, State.OfflineModels.Value[0]))">
+                                                <Icon Document="@ArcIcons.Sparkles" Size="13px" />
+                                                <text>拆分重叠对话 (VoxLock)</text>
+                                            </Button>
+                                        }
                                         <Button Variant="ButtonVariant.Ghost"
                                                 Size="ControlSize.Small"
                                                 OnClick="@(_ => { State.PendingSettingsTab = "voiceprints"; State.ActivePage.Value = StudioPage.Settings; })">
@@ -613,6 +653,40 @@
                                     </div>
                                 </div>
 
+                                @if (spkRunning || !string.IsNullOrWhiteSpace(spkStatusText) || !canAnalyze)
+                                {
+                                    bool forOther = spkRunning && !string.Equals(spkJob.MeetingFolder.Value, meta.FolderPath, StringComparison.OrdinalIgnoreCase);
+                                    <div class="oc-pane-subbar">
+                                        @if (spkRunning)
+                                        {
+                                            <div class="oc-row-tight oc-grow min-w-0">
+                                                <StatusDot Tone="StatusDotTone.Info" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
+                                                <text class="oc-caption oc-grow">@(forOther ? $"正在后台分析「{spkJob.MeetingTitle.Value}」· {spkStatusText}" : spkStatusText)</text>
+                                            </div>
+                                            <div class="oc-row-tight shrink-0">
+                                                <Badge Variant="BadgeVariant.Accent">@($"已耗时 {spkJob.ElapsedText.Value}")</Badge>
+                                                <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => spkJob.Cancel())">
+                                                    <Icon Document="@ArcIcons.X" Size="12px" />
+                                                    <text>取消</text>
+                                                </Button>
+                                            </div>
+                                        }
+                                        else if (!string.IsNullOrWhiteSpace(spkStatusText))
+                                        {
+                                            <text class="oc-caption oc-grow">@spkStatusText</text>
+                                        }
+                                        else if (!canAnalyze && !busy)
+                                        {
+                                            string whyDisabled = !hasMedia
+                                                ? "当前会议没有本地音视频文件，无法执行说话人分析。"
+                                                : segs.Count == 0
+                                                    ? "当前会议暂无逐字稿，请先完成转写后再分析说话人。"
+                                                    : "尚未检测到可用的说话人模型，请前往「设置 → 模型中心」下载 CAM++ 或 ERes2Net。";
+                                            <text class="oc-caption oc-grow">@whyDisabled</text>
+                                        }
+                                    </div>
+                                }
+
                                 <div class="oc-scroll p-4">
                                     @if (speakerGroups.Count == 0)
                                     {
@@ -621,7 +695,7 @@
                                                 <Icon Document="@ArcIcons.Users" Size="20px" />
                                             </div>
                                             <text class="oc-h2">尚未标注说话人</text>
-                                            <text class="oc-caption">@(spkModels.Count > 0 ? "点击上方「分析说话人」会自动区分多人并匹配音色库；如果是单麦克风录了多人对话/视频，请打开左上角「含麦克风多人声纹」。" : "请先在「设置 → 模型中心」下载 CAM++ 说话人模型。")</text>
+                                            <text class="oc-caption">@(activeEngine == "nemotron" ? "已检测到本地 NVIDIA Nemotron-3-Diarization（8 槽重叠说话增强，CPU 离线推理，不自动匹配音色库姓名）。点击上方「用 NVIDIA Nemotron-3-Diarization 分析」即可分离。" : spkModels.Count > 0 ? "点击上方「分析说话人」会自动区分多人并匹配音色库；如果是单麦克风录了多人对话/视频，请打开左上角「含麦克风多人声纹」。" : "请先在「设置 → 模型中心」下载 CAM++ 说话人模型。")</text>
                                         </div>
                                     }
                                     else
@@ -811,12 +885,14 @@
                                         <text>+ 时间戳</text>
                                     </Button>
                                 </div>
-                                <div class="flex flex-col flex-1 min-h-0 p-4">
-                                    <Textarea Value="@detail.Notes"
-                                              ValueChanged="@(v => SaveNotesInline(detail, v))"
-                                              Placeholder="会议个人笔记（实时自动保存至 notes.txt）…"
-                                              Rows="20"
-                                              Class="flex-1 min-h-0" />
+                                <div class="oc-rec-pane-scroll">
+                                    <div class="oc-rec-notes-wrap">
+                                        <Textarea Value="@detail.Notes"
+                                                  ValueChanged="@(v => SaveNotesInline(detail, v))"
+                                                  Placeholder="会议个人笔记（实时自动保存至 notes.txt）…"
+                                                  Rows="@EstimateTextareaRows(detail.Notes, 20)"
+                                                  Class="oc-rec-notes-area" />
+                                    </div>
                                 </div>
                             </div>
                         }
@@ -829,17 +905,18 @@
 
     @if (_confirmDeleteMeta.Value is { } pendingDel)
     {
+        bool useTrash = State.Settings.MoveDeletedToRecycleBin;
         <div class="oc-modal-backdrop">
             <div class="oc-modal-dialog p-5 gap-4">
-                <text class="oc-h1">删除会议</text>
-                <text class="oc-caption">确定要永久删除「@pendingDel.Title」及其媒体文件吗？此操作不可撤销。</text>
+                <text class="oc-h1">@(useTrash ? "移至回收站" : "永久删除会议")</text>
+                <text class="oc-caption">@(useTrash ? $"确定要将「{pendingDel.Title}」及其媒体文件移至系统回收站吗？可在回收站中恢复。" : $"确定要永久删除「{pendingDel.Title}」及其媒体文件吗？此操作不可撤销。")</text>
                 <div class="oc-row justify-end">
                     <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => _confirmDeleteMeta.Value = null)">
                         <text>取消</text>
                     </Button>
-                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => ExecuteConfirmedDelete(pendingDel))">
+                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(e => _ = ExecuteConfirmedDeleteAsync(pendingDel))">
                         <Icon Document="@ArcIcons.Trash2" Size="13px" />
-                        <text>确认删除</text>
+                        <text>@(useTrash ? "确认移至回收站" : "确认永久删除")</text>
                     </Button>
                 </div>
             </div>
@@ -885,14 +962,17 @@
     private readonly State<bool> _modalOpen = new(false);
     private readonly State<float[]> _waveformPeaks = new([]);
     private readonly State<string> _activeSegId = new("");
+    private readonly State<int> _seekVersion = new(0);
     private readonly State<string> _editingSegId = new("");
     private readonly State<string> _segTextDraft = new("");
     private readonly State<bool> _hasCorrectionSnapshot = new(false);
     private readonly State<bool> _hasMedia = new(false);
     private readonly State<bool> _hasDualTracks = new(false);
     private readonly State<bool> _editSummary = new(false);
+    private readonly State<string> _speakerEngine = new("sherpa");
+    private int _seenSpeakerDoneVersion;
     private readonly State<int> _speakerCount = new(0);
-    private readonly State<bool> _diarizeAllTracks = new(true);
+    private readonly State<bool> _diarizeAllTracks = new(false);
     private readonly State<bool> _usePresetAttendeesOnly = new(false);
     private readonly State<HashSet<string>> _selectedSpeakers = new([]);
     private readonly State<string> _mergeTargetName = new("");
@@ -907,6 +987,11 @@
     private string _loadedFolder = "";
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _waveCts;
+    private readonly SemaphoreSlim _txSaveGate = new(1, 1);
+    private CancellationTokenSource? _notesDebounceCts;
+    private CancellationTokenSource? _summaryDebounceCts;
+    private (MeetingMeta Meta, string Text)? _pendingNotesSave;
+    private (MeetingMeta Meta, string Text)? _pendingSummarySave;
     private long _lastPosTickMs;
 
     private static readonly IReadOnlyList<SegmentedOption> _groupModeOptions =
@@ -920,6 +1005,12 @@
         new("all", "全部"),
         new("keep", "保留"),
         new("cut", "已剪除")
+    ];
+
+    private static readonly IReadOnlyList<SegmentedOption> _speakerEngineOptions =
+    [
+        new("sherpa", "CAM++ / ERes2Net（默认）"),
+        new("nemotron", "NVIDIA Nemotron-3-Diarization（重叠增强）")
     ];
 
     private static readonly IReadOnlyList<SegmentedOption> _studioTabs =
@@ -956,6 +1047,7 @@
 
     protected override void OnMount()
     {
+        _seenSpeakerDoneVersion = State.SpeakerAnalysis.CompletedVersion.Peek();
         MeetingMeta? initial = State.SelectedMeeting.Peek() ?? State.Meetings.Peek().FirstOrDefault();
         if (initial is not null)
         {
@@ -967,6 +1059,8 @@
 
     protected override void OnUnmount()
     {
+        // Note: State.SpeakerAnalysis is intentionally NOT cancelled on page navigation!
+        FlushPendingInlineSaves();
         _cts?.Cancel();
         _waveCts?.Cancel();
         try { _media.Pause(); } catch { }
@@ -977,6 +1071,7 @@
 
     private void LoadMeeting(MeetingMeta meta)
     {
+        FlushPendingInlineSaves();
         _loadedFolder = meta.FolderPath;
         _waveCts?.Cancel();
         _waveCts = new CancellationTokenSource();
@@ -1270,7 +1365,14 @@
         try { ActiveMedia.Seek(TimeSpan.FromSeconds(clamped)); } catch { }
         _positionSec.Value = clamped;
         SimpleSegment? seg = ResolveActiveSegment(_detail, clamped);
+        if (seg is null && _detail is { Segments.Count: > 0 } d)
+        {
+            long targetMs = (long)(clamped * 1000);
+            seg = d.Segments.OrderBy(s => Math.Abs(s.StartMs - targetMs)).FirstOrDefault();
+        }
         _activeSegId.Value = seg?.Id ?? "";
+        _followPlayback.Value = true;
+        _seekVersion.Value++;
         _rev.Value++;
     }
 
@@ -1297,6 +1399,7 @@
         }
         _activeSegId.Value = seg?.Id ?? "";
         _followPlayback.Value = true;
+        _seekVersion.Value++;
         if (startPlayback && _hasMedia.Value && !_isPlaying.Value)
         {
             try
@@ -1507,7 +1610,7 @@
         }
         if (restored > 0)
         {
-            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            QueueSaveTranscript(detail.Meta, detail.Segments);
             _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
             _status.Value = $"已恢复全部 {restored} 句被标记剪除的逐字稿。";
             AppHost.Toast("已全部恢复", $"恢复 {restored} 句", ToastTone.Success);
@@ -1543,7 +1646,7 @@
     private void ToggleSegmentKeep(MeetingDetail detail, SimpleSegment seg, bool keep)
     {
         seg.Deleted = !keep;
-        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        QueueSaveTranscript(detail.Meta, detail.Segments);
         _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
         _rev.Value++;
     }
@@ -1558,7 +1661,7 @@
     private void CommitSegmentEdit(MeetingDetail detail, SimpleSegment seg)
     {
         seg.Text = _segTextDraft.Value.Trim();
-        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        QueueSaveTranscript(detail.Meta, detail.Segments);
         _hasSidecarSrt.Value = detail.Segments.Any(s => !s.Deleted && !string.IsNullOrWhiteSpace(s.Text));
         _editingSegId.Value = "";
         _rev.Value++;
@@ -1575,7 +1678,7 @@
         int marked = AiTranscriptCorrector.MarkFillerWords(detail.Segments);
         if (marked > 0)
         {
-            State.Store.SaveTranscript(detail.Meta, detail.Segments);
+            QueueSaveTranscript(detail.Meta, detail.Segments);
             _status.Value = $"已标记 {marked} 句语气口水词为剪除状态（随时可取消勾选恢复）。";
             AppHost.Toast("口水词清理完成", $"已标记 {marked} 句", ToastTone.Success);
             _rev.Value++;
@@ -1599,7 +1702,7 @@
             int changed = await AiTranscriptCorrector.CorrectAsync(State.Settings, State.Secrets, State.Store, detail.Meta, detail.Segments, cts.Token);
             if (changed > 0)
             {
-                State.Store.SaveTranscript(detail.Meta, detail.Segments);
+                await SaveTranscriptSerializedAsync(detail.Meta, detail.Segments);
                 _hasCorrectionSnapshot.Value = true;
                 _status.Value = $"AI 校对完成，修正 {changed} 处错误（可随时点击「撤销校对」还原）。";
                 AppHost.Toast("AI 校对完成", $"共修正 {changed} 句", ToastTone.Success);
@@ -1615,14 +1718,14 @@
         finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
     }
 
-    private void RevertCorrection(MeetingDetail detail)
+    private async Task RevertCorrectionAsync(MeetingDetail detail)
     {
-        TranscriptCorrectionSnapshot? snap = State.Store.LoadCorrectionSnapshot(detail.Meta);
+        TranscriptCorrectionSnapshot? snap = await Task.Run(() => State.Store.LoadCorrectionSnapshot(detail.Meta));
         if (snap is null || snap.OriginalSegments.Count == 0) return;
         detail.Segments.Clear();
         detail.Segments.AddRange(snap.OriginalSegments);
-        State.Store.SaveTranscript(detail.Meta, detail.Segments);
-        State.Store.ClearCorrectionSnapshot(detail.Meta);
+        await SaveTranscriptSerializedAsync(detail.Meta, detail.Segments);
+        await Task.Run(() => State.Store.ClearCorrectionSnapshot(detail.Meta));
         _hasCorrectionSnapshot.Value = false;
         _status.Value = "已撤销 AI 校对，恢复至校对前原文。";
         AppHost.Toast("已撤销校对", "逐字稿已恢复原版", ToastTone.Info);
@@ -1642,7 +1745,7 @@
             int count = await AiTranscriptCorrector.GenerateBilingualAsync(State.Settings, State.Secrets, detail.Segments, cts.Token);
             if (count > 0)
             {
-                State.Store.SaveTranscript(detail.Meta, detail.Segments);
+                await SaveTranscriptSerializedAsync(detail.Meta, detail.Segments);
                 _status.Value = $"双语字幕已生成（{count} 句），现在可直接导出双语 SRT / MD / DOCX。";
                 AppHost.Toast("双语字幕已就绪", $"共翻译 {count} 句", ToastTone.Success);
                 _rev.Value++;
@@ -1714,7 +1817,7 @@
         if (string.IsNullOrWhiteSpace(dest)) return;
         try
         {
-            SimpleExporter.ExportTranscript(dest, detail, includeDeleted: false);
+            await SimpleExporter.ExportTranscriptAsync(dest, detail, includeDeleted: false);
             _status.Value = $"已导出：{Path.GetFileName(dest)}";
             AppHost.Toast("导出成功", dest, ToastTone.Success);
         }
@@ -1728,20 +1831,94 @@
         AiProfile? found = State.Settings.AiProfiles.FirstOrDefault(p => p.Id == profileId);
         if (found is null) return;
         State.Settings.SyncLegacyAiFields(found);
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
         _rev.Value++;
     }
 
     private void SaveSummaryInline(MeetingDetail detail, string markdown)
     {
         _detail = detail with { SummaryMarkdown = markdown };
-        State.Store.SaveSummary(detail.Meta, markdown);
+        _pendingSummarySave = (detail.Meta, markdown);
+        _summaryDebounceCts?.Cancel();
+        _summaryDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _summaryDebounceCts = cts;
+        _ = DebouncedSaveAsync(cts.Token, () =>
+        {
+            if (_pendingSummarySave is { } pending)
+            {
+                _pendingSummarySave = null;
+                return State.Store.SaveSummaryAsync(pending.Meta, pending.Text);
+            }
+            return Task.CompletedTask;
+        });
     }
 
     private void SaveNotesInline(MeetingDetail detail, string notes)
     {
         _detail = detail with { Notes = notes };
-        State.Store.SaveNotes(detail.Meta, notes);
+        _pendingNotesSave = (detail.Meta, notes);
+        _notesDebounceCts?.Cancel();
+        _notesDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _notesDebounceCts = cts;
+        _ = DebouncedSaveAsync(cts.Token, () =>
+        {
+            if (_pendingNotesSave is { } pending)
+            {
+                _pendingNotesSave = null;
+                return State.Store.SaveNotesAsync(pending.Meta, pending.Text);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
+    private static async Task DebouncedSaveAsync(CancellationToken ct, Func<Task> saveAction)
+    {
+        try
+        {
+            await Task.Delay(400, ct).ConfigureAwait(false);
+            await saveAction().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private void FlushPendingInlineSaves()
+    {
+        _notesDebounceCts?.Cancel(); _notesDebounceCts?.Dispose(); _notesDebounceCts = null;
+        _summaryDebounceCts?.Cancel(); _summaryDebounceCts?.Dispose(); _summaryDebounceCts = null;
+        if (_pendingNotesSave is { } pn)
+        {
+            _pendingNotesSave = null;
+            _ = State.Store.SaveNotesAsync(pn.Meta, pn.Text);
+        }
+        if (_pendingSummarySave is { } ps)
+        {
+            _pendingSummarySave = null;
+            _ = State.Store.SaveSummaryAsync(ps.Meta, ps.Text);
+        }
+    }
+
+    private void QueueSaveTranscript(MeetingMeta meta, List<SimpleSegment> segments)
+    {
+        List<SimpleSegment> snap = segments.Select(s => new SimpleSegment
+        {
+            Id = s.Id, StartMs = s.StartMs, EndMs = s.EndMs, Speaker = s.Speaker,
+            TrackLabel = s.TrackLabel, DraftText = s.DraftText, Text = s.Text, Deleted = s.Deleted
+        }).ToList();
+        _ = SaveTranscriptSerializedAsync(meta, snap);
+    }
+
+    private async Task SaveTranscriptSerializedAsync(MeetingMeta meta, List<SimpleSegment> segments)
+    {
+        await _txSaveGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await State.Store.SaveTranscriptAsync(meta, segments).ConfigureAwait(false);
+        }
+        catch { }
+        finally { _txSaveGate.Release(); }
     }
 
     private async Task GenerateSummaryAsync(MeetingDetail detail)
@@ -1788,7 +1965,7 @@
                 });
             }, cts.Token);
 
-            State.Store.SaveSummary(detail.Meta, final);
+            await State.Store.SaveSummaryAsync(detail.Meta, final);
             if (_loadedFolder == detail.Meta.FolderPath)
             {
                 _detail = detail with { SummaryMarkdown = final };
@@ -1906,7 +2083,7 @@
         if (string.IsNullOrWhiteSpace(dest)) return;
         try
         {
-            SimpleExporter.ExportMarkdownOrWord(dest, detail.Meta.Title, detail.SummaryMarkdown);
+            await SimpleExporter.ExportMarkdownOrWordAsync(dest, detail.Meta.Title, detail.SummaryMarkdown);
             AppHost.Toast("纪要已导出", dest, ToastTone.Success);
         }
         catch (Exception ex) { _status.Value = "导出纪要失败：" + ex.Message; }
@@ -1914,49 +2091,49 @@
 
     // ---- Track-Aware Speakers, Splice, Rename, Import, Delete ----
 
-    private async Task AnalyzeSpeakersAsync(MeetingDetail detail, InstalledSpeakerModels? model)
+    private void StartSpeakerAnalysis(MeetingDetail detail, InstalledSpeakerModels? model, NemotronDiarizationInstall? nemoInstall = null)
     {
-        if (_busy.Value || model is null) return;
-        _cts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _cts = cts;
-        _busy.Value = true;
-        _status.Value = "正在启动本地声纹说话人分析…";
-        try
-        {
-            string localUser = string.IsNullOrWhiteSpace(State.Settings.LocalUserSpeakerName)
-                ? "我" : State.Settings.LocalUserSpeakerName.Trim();
-            IReadOnlyList<VoiceprintProfile> allVoices = State.Voiceprints.GetSnapshot();
-            HashSet<string> presetIds = State.Recorder.SelectedVoiceprintIds.Peek();
-            IReadOnlyList<VoiceprintProfile> knownVoices = _usePresetAttendeesOnly.Value && presetIds.Count > 0
-                ? allVoices.Where(v => presetIds.Contains(v.Id)).ToArray()
-                : allVoices;
-            int requestedCount = _speakerCount.Value > 0
-                ? _speakerCount.Value
-                : State.Recorder.ExpectedSpeakerCount.Peek();
-            List<SimpleSpeakerRunner.SpeakerSegmentTurn> turns = await SimpleSpeakerRunner.RunOnSystemTrackAsync(
-                detail.Meta.FolderPath,
-                model,
-                detail.Segments,
-                localUserName: localUser,
-                speakerCount: requestedCount,
-                threshold: 0.55f,
-                progress: new Progress<string>(m => UiDispatcher.Post(() => _status.Value = m)),
-                cancellationToken: cts.Token,
-                knownProfiles: knownVoices,
-                includeAllTracks: _diarizeAllTracks.Value);
+        if (_busy.Value || State.SpeakerAnalysis.IsRunning.Peek() || (nemoInstall is null && model is null)) return;
+        string localUser = string.IsNullOrWhiteSpace(State.Settings.LocalUserSpeakerName)
+            ? "我" : State.Settings.LocalUserSpeakerName.Trim();
+        IReadOnlyList<VoiceprintProfile> allVoices = State.Voiceprints.GetSnapshot();
+        HashSet<string> presetIds = State.Recorder.SelectedVoiceprintIds.Peek();
+        IReadOnlyList<VoiceprintProfile> knownVoices = _usePresetAttendeesOnly.Value && presetIds.Count > 0
+            ? allVoices.Where(v => presetIds.Contains(v.Id)).ToArray()
+            : allVoices;
+        int requestedCount = _speakerCount.Value > 0
+            ? _speakerCount.Value
+            : State.Recorder.ExpectedSpeakerCount.Peek();
 
+        bool started = State.SpeakerAnalysis.TryStart(
+            detail,
+            model,
+            nemoInstall,
+            localUserName: localUser,
+            includeAllTracks: _diarizeAllTracks.Value,
+            requestedSpeakerCount: requestedCount,
+            knownVoices: knownVoices);
+        if (started)
+        {
             _selectedSpeakers.Value = [];
             _mergeTargetName.Value = "";
-            State.Store.SaveTranscript(detail.Meta, detail.Segments);
-            int distinct = detail.Segments.Select(s => s.Speaker).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().Count();
-            _status.Value = $"说话人分析完成！共识别 {distinct} 位发言人（已对照音色库 {knownVoices.Count} 人）。";
-            AppHost.Toast("说话人分析完成", $"识别出 {distinct} 位发言人", ToastTone.Success);
             _rev.Value++;
         }
-        catch (OperationCanceledException) { _status.Value = "已取消说话人分析。"; }
-        catch (Exception ex) { _status.Value = "说话人分析失败：" + ex.Message; }
-        finally { _busy.Value = false; if (ReferenceEquals(_cts, cts)) _cts = null; cts.Dispose(); }
+    }
+
+    private void StartOverlapSeparation(MeetingDetail detail, NemotronDiarizationInstall nemoInstall, VoxLockInstall voxInstall, InstalledOfflineModel asrModel)
+    {
+        if (_busy.Value || State.SpeakerAnalysis.IsRunning.Peek()) return;
+        bool started = State.SpeakerAnalysis.TryStartOverlapSeparation(
+            detail,
+            nemoInstall,
+            voxInstall,
+            asrModel,
+            multiPersonMic: _diarizeAllTracks.Value);
+        if (started)
+        {
+            _rev.Value++;
+        }
     }
 
     private void ToggleSelectedSpeaker(string speaker, bool isChecked)
@@ -1982,7 +2159,7 @@
             .ToList();
 
         int changed = VoiceprintLibrary.MergeSpeakerLabels(detail.Segments, selected, targetName);
-        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        QueueSaveTranscript(detail.Meta, detail.Segments);
         _selectedSpeakers.Value = [];
         _mergeTargetName.Value = "";
         _rev.Value++;
@@ -1994,11 +2171,13 @@
             try
             {
                 float[] emb = await VoiceprintService.ExtractFromMediaAsync(detail.Meta.MediaPath, model, combinedRanges);
+                string embSha = VoiceprintLibrary.ComputeFileSha256Cached(Path.Combine(model.Directory, model.EmbeddingFileName));
                 VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(
                     targetName,
                     emb,
                     model.EmbeddingFileName,
-                    $"合并自「{detail.Meta.Title}」（{string.Join("、", selected)}）");
+                    $"合并自「{detail.Meta.Title}」（{string.Join("、", selected)}）",
+                    embSha);
                 State.RefreshVoiceprints();
                 _status.Value = $"已将 {selected.Length} 个说话人（{changed} 句）合并为「{saved.Name}」，并融合写入音色库（{saved.SampleCount} 次样本）！";
                 AppHost.Toast("合并并录入音色成功", $"已合并 {selected.Length} 个标签为「{saved.Name}」，下次录制自动识别。", ToastTone.Success);
@@ -2025,7 +2204,7 @@
         {
             if (seg.Speaker == oldName) seg.Speaker = trimmed;
         }
-        State.Store.SaveTranscript(detail.Meta, detail.Segments);
+        QueueSaveTranscript(detail.Meta, detail.Segments);
         _rev.Value++;
 
         // Automatically remember this speaker's voiceprint when renamed to a real name!
@@ -2049,7 +2228,8 @@
         try
         {
             float[] emb = await VoiceprintService.ExtractFromMediaAsync(detail.Meta.MediaPath, model, ranges);
-            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(speakerName, emb, model.EmbeddingFileName, $"来自「{detail.Meta.Title}」");
+            string embSha = VoiceprintLibrary.ComputeFileSha256Cached(Path.Combine(model.Directory, model.EmbeddingFileName));
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(speakerName, emb, model.EmbeddingFileName, $"来自「{detail.Meta.Title}」", embSha);
             State.RefreshVoiceprints();
             _status.Value = $"已将「{saved.Name}」写入音色库（融合 {saved.SampleCount} 次样本），后续录制自动识别！";
             AppHost.Toast("音色库已记住声纹", $"下次录到「{saved.Name}」的声音将自动标注姓名。", ToastTone.Success);
@@ -2066,9 +2246,20 @@
     {
         string trimmed = (newTitle ?? "").Trim();
         if (string.IsNullOrEmpty(trimmed) || trimmed == meta.Title) return;
-        State.Store.RenameMeeting(meta, trimmed);
-        State.RefreshLibrary();
+        meta.Title = trimmed;
         _rev.Value++;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await State.Store.RenameMeetingAsync(meta, trimmed).ConfigureAwait(false);
+                State.RefreshLibrary();
+            }
+            catch (Exception ex)
+            {
+                UiDispatcher.Post(() => AppHost.Toast("重命名失败", ex.Message, ToastTone.Danger));
+            }
+        });
     }
 
     private async Task ImportMediaAsync()
@@ -2083,7 +2274,7 @@
             {
                 try { dur = (await FfmpegCli.ProbeAsync(path)).DurationSeconds; } catch { }
             }
-            MeetingMeta meta = State.Store.CreateMeeting(Path.GetFileNameWithoutExtension(path), path, copyMedia: true, durationSeconds: dur, sourceKind: "imported");
+            MeetingMeta meta = await State.Store.CreateMeetingAsync(Path.GetFileNameWithoutExtension(path), path, copyMedia: true, durationSeconds: dur, sourceKind: "imported");
             State.RefreshLibrary();
             State.SelectedMeeting.Value = meta;
             AppHost.Toast("导入成功", meta.Title, ToastTone.Success);
@@ -2094,28 +2285,48 @@
 
     private async Task DeleteCurrentAsync(MeetingMeta meta)
     {
+        bool useTrash = State.Settings.MoveDeletedToRecycleBin;
         if (AppHost.Platform?.Dialogs is { IsSupported: true } dialogs)
         {
-            bool confirmed = await dialogs.ConfirmAsync("删除会议", $"确定要永久删除「{meta.Title}」及其媒体文件吗？此操作不可撤销。", "删除", "取消", destructive: true);
+            string msg = useTrash
+                ? $"确定要将「{meta.Title}」及其媒体文件移至系统回收站吗？可在回收站中恢复。"
+                : $"确定要永久删除「{meta.Title}」及其媒体文件吗？此操作不可撤销。";
+            bool confirmed = await dialogs.ConfirmAsync(
+                useTrash ? "移至回收站" : "永久删除会议",
+                msg,
+                useTrash ? "移至回收站" : "永久删除",
+                "取消",
+                destructive: !useTrash);
             if (!confirmed) return;
-            ExecuteConfirmedDelete(meta);
+            await ExecuteConfirmedDeleteAsync(meta);
             return;
         }
         _confirmDeleteMeta.Value = meta;
     }
 
-    private void ExecuteConfirmedDelete(MeetingMeta meta)
+    private async Task ExecuteConfirmedDeleteAsync(MeetingMeta meta)
     {
         _confirmDeleteMeta.Value = null;
+        bool useTrash = State.Settings.MoveDeletedToRecycleBin;
+        _busy.Value = true;
         try { _media.Stop(); } catch { }
         try { _audioMedia.Stop(); } catch { }
-        WindowsMediaPathResolver.RemoveCachedLinks(meta.MediaPath, State.Settings.LibraryDir);
-        State.Store.DeleteMeeting(meta);
-        _detail = null;
-        _loadedFolder = "";
-        State.SelectedMeeting.Value = null;
-        State.RefreshLibrary();
-        AppHost.Toast("已删除会议", meta.Title, ToastTone.Info);
+        try
+        {
+            string libDir = State.Settings.LibraryDir;
+            await Task.Run(() => WindowsMediaPathResolver.RemoveCachedLinks(meta.MediaPath, libDir));
+            await State.Store.DeleteMeetingAsync(meta, moveToRecycleBin: useTrash);
+            _detail = null;
+            _loadedFolder = "";
+            State.SelectedMeeting.Value = null;
+            State.RefreshLibrary();
+            AppHost.Toast(useTrash ? "已移至回收站" : "已永久删除会议", meta.Title, ToastTone.Info);
+        }
+        catch (Exception ex)
+        {
+            AppHost.Toast(useTrash ? "移至回收站失败" : "删除会议失败", ex.Message, ToastTone.Danger);
+        }
+        finally { _busy.Value = false; }
     }
 
     private void AddClipPath(string path)
@@ -2180,6 +2391,19 @@
             || path.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".webm", StringComparison.OrdinalIgnoreCase);
+
+    private static int EstimateTextareaRows(string? text, int minRows = 18)
+    {
+        if (string.IsNullOrEmpty(text)) return minRows;
+        int rows = 0, cols = 0;
+        foreach (char ch in text)
+        {
+            if (ch == '\n') { rows += Math.Max(1, (cols + 55) / 56); cols = 0; }
+            else if (ch != '\r') { cols += ch > 127 ? 2 : 1; }
+        }
+        rows += Math.Max(1, (cols + 55) / 56);
+        return Math.Max(minRows, rows + 3);
+    }
 
     private static string FormatSec(double sec)
         => SimpleSegment.FormatTime((long)(Math.Max(0, sec) * 1000));

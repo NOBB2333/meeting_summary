@@ -8,7 +8,7 @@
    Screen 2 (scroll down): Left Live Transcript | Synced Drag Divider | Right Meeting Notes & Live AI Summary */
 .oc-rec-scroll {
   flex: 1; min-width: 0; min-height: 0;
-  overflow-y: auto;
+  overflow-y: auto; scrollbar-width: thin;
   padding: 14px 18px 24px 18px;
   display: flex; flex-direction: column; gap: 14px;
 }
@@ -33,16 +33,75 @@
 }
 .oc-rec-config-card {
   flex: 1; width: 100%; min-width: 0; min-height: 0;
-  overflow-x: hidden; overflow-y: auto;
+  overflow: hidden;
   background: var(--oc-surface-2); border: 1px solid var(--oc-border);
-  border-radius: var(--oc-r-lg); padding: 10px 14px;
+  border-radius: var(--oc-r-lg);
+  display: flex; flex-direction: column;
+}
+.oc-rec-config-scroll {
+  flex: 1; width: 100%; min-width: 0; min-height: 0;
+  overflow-x: hidden; overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.oc-rec-config-footer {
+  flex-shrink: 0; width: 100%; min-width: 0;
+  padding: 12px 16px 14px 16px;
+  background: var(--oc-surface-1);
+  border-top: 1px solid var(--oc-border-subtle);
   display: flex; flex-direction: column; gap: 8px;
+}
+.oc-rec-section {
+  width: 100%; min-width: 0;
+  display: flex; flex-direction: column; gap: 9px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--oc-border-subtle);
+}
+.oc-rec-section-last { border-bottom: none; padding-bottom: 0; }
+.oc-rec-section-head {
+  width: 100%; min-width: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px;
+}
+.oc-rec-track-row {
+  width: 100%; min-width: 0;
+  padding: 9px 11px; gap: 7px;
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
+  border-radius: var(--oc-r-md);
+  display: flex; flex-direction: column;
+}
+.oc-rec-inline-action {
+  width: 100%; min-width: 0;
+  display: flex; flex-direction: row; align-items: center; gap: 6px;
+}
+.oc-rec-adv-toggle {
+  width: 100%; min-width: 0;
+  padding: 8px 11px; gap: 8px;
+  background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
+  border-radius: var(--oc-r-md);
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+  cursor: pointer;
+}
+.oc-rec-adv-body {
+  width: 100%; min-width: 0;
+  padding: 10px 11px; gap: 10px;
+  background: var(--oc-surface-0); border: 1px solid var(--oc-border-subtle);
+  border-radius: var(--oc-r-md);
+  display: flex; flex-direction: column;
+}
+.oc-rec-size-badge {
+  font-family: var(--oc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px; font-weight: 600;
+  color: var(--arc-text-secondary);
+  white-space: nowrap;
 }
 .oc-rec-subcard {
   width: 100%; min-width: 0;
   background: var(--oc-surface-1); border: 1px solid var(--oc-border-subtle);
-  border-radius: var(--oc-r-md); padding: 8px 12px;
-  display: flex; flex-direction: column; gap: 5px;
+  border-radius: var(--oc-r-md); padding: 9px 12px;
+  display: flex; flex-direction: column; gap: 6px;
 }
 .oc-rec-controls-bar {
   padding: 10px 14px; gap: 8px; flex-shrink: 0;
@@ -54,6 +113,33 @@
   background: var(--oc-surface-2); border: 1px solid var(--oc-border);
   border-radius: var(--oc-r-lg);
   display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-rec-tab-body {
+  flex: 1; width: 100%; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.oc-rec-pane-scroll {
+  flex: 1; width: 100%; min-width: 0; min-height: 0;
+  overflow-x: hidden; overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+.oc-rec-notes-wrap {
+  width: 100%; min-width: 0; min-height: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+  display: flex; flex-direction: column;
+}
+.oc-rec-notes-area {
+  width: 100%; min-width: 0;
+  flex: 1 0 auto;
+}
+.oc-rec-ai-list {
+  width: 100%; min-width: 0;
+  box-sizing: border-box;
+  padding: 12px;
+  display: flex; flex-direction: column; gap: 10px;
 }
 .oc-pane-head {
   min-height: 44px; flex-shrink: 0; padding: 6px 14px;
@@ -164,7 +250,7 @@
   background: var(--oc-stage-bg); color: var(--oc-stage-fg);
   border: 1px solid var(--oc-stage-pill-border);
   display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 8px;
-  overflow-y: auto;
+  overflow-y: auto; scrollbar-width: thin;
 }
 .oc-media-error-bar {
   flex-shrink: 0; padding: 4px 10px;
@@ -271,7 +357,7 @@
 .oc-set-nav-item:hover { background: var(--arc-ghost-raised-hover); color: var(--arc-foreground); }
 .oc-set-nav-item-active { background: var(--arc-accent-subtle); color: var(--arc-accent); border-color: var(--oc-border-subtle); }
 
-.oc-set-body { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 20px 28px; }
+.oc-set-body { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 20px 28px; }
 .oc-set-container { max-width: 860px; display: flex; flex-direction: column; gap: 22px; padding-bottom: 36px; }
 .oc-set-section {
   display: flex; flex-direction: column; gap: 12px;

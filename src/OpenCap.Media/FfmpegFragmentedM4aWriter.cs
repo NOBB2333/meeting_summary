@@ -9,6 +9,8 @@ namespace OpenCap.Media;
 public sealed unsafe class FfmpegFragmentedM4aWriter : IInterleavedAudioSink, IDisposable
 {
     public const int SampleRate = 48_000;
+    public const int FlushIntervalSeconds = 5;
+    private const long FlushIntervalSamples = SampleRate * FlushIntervalSeconds;
     private readonly Stream _destination;
     private readonly int _channels;
     private readonly int _bitRate;
@@ -110,7 +112,7 @@ public sealed unsafe class FfmpegFragmentedM4aWriter : IInterleavedAudioSink, ID
             if (result != ffmpeg.AVERROR_EOF) FfmpegVideoProbe.Check(result, "结束音频编码");
             DrainPackets();
             _output!.Check(ffmpeg.av_write_trailer(_format), "结束 M4A");
-            _output.Flush();
+            FlushOutput();
             _completed = true;
         }
         catch { _faulted = true; throw; }
@@ -166,9 +168,9 @@ public sealed unsafe class FfmpegFragmentedM4aWriter : IInterleavedAudioSink, ID
         {
             // Delaying moov allows MP4 to represent the AAC encoder's priming samples as an edit.
             FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&options, "movflags", "frag_keyframe+delay_moov+default_base_moof", 0), "设置分片 M4A");
-            FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&options, "frag_duration", "1000000", 0), "设置音频分片间隔");
+            FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&options, "frag_duration", "5000000", 0), "设置音频分片间隔");
             _output.Check(ffmpeg.avformat_write_header(_format, &options), "写入 M4A 头");
-            _output.Flush();
+            FlushOutput();
         }
         finally { ffmpeg.av_dict_free(&options); }
     }
@@ -209,12 +211,23 @@ public sealed unsafe class FfmpegFragmentedM4aWriter : IInterleavedAudioSink, ID
                 EncodedPackets++;
                 if (timestamp >= _nextFlushSample)
                 {
-                    _output.Flush();
-                    _nextFlushSample = timestamp > long.MaxValue - SampleRate ? long.MaxValue : timestamp + SampleRate;
+                    FlushOutput();
+                    _nextFlushSample = timestamp > long.MaxValue - FlushIntervalSamples ? long.MaxValue : timestamp + FlushIntervalSamples;
                 }
             }
             finally { ffmpeg.av_packet_unref(_packet); }
         }
+    }
+
+    private void FlushOutput()
+    {
+        _output!.Flush();
+        // Flush buffered bytes through to durable storage on the ~1s fragment boundary and Complete()
+        // so sudden power loss loses at most ~1s of audio.
+        if (_destination is FileStream fs)
+            fs.Flush(flushToDisk: true);
+        else
+            _destination.Flush();
     }
 
     private void ThrowIfUnavailable()

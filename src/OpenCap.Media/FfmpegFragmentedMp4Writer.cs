@@ -11,6 +11,7 @@ namespace OpenCap.Media;
 public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
 {
     private const int TimeScale = 1_000_000;
+    private const long FlushIntervalUs = TimeScale * 5L;
     private readonly int _width;
     private readonly int _height;
     private readonly int _outputWidth;
@@ -226,7 +227,7 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
             _format->pb = _output.Context;
             _format->flags |= ffmpeg.AVFMT_FLAG_CUSTOM_IO;
             FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&containerOptions, "movflags", "frag_keyframe+frag_custom+empty_moov+default_base_moof", 0), "设置分片 MP4");
-            FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&containerOptions, "frag_duration", "1000000", 0), "设置分片间隔");
+            FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&containerOptions, "frag_duration", "5000000", 0), "设置分片间隔");
             FfmpegVideoProbe.Check(ffmpeg.av_dict_set(&containerOptions, "video_track_timescale", "1000000", 0), "设置媒体时钟");
             CheckOutput(ffmpeg.avformat_write_header(_format, &containerOptions), "写入 MP4 头");
             FlushOutput();
@@ -286,7 +287,7 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
                     CheckOutput(ffmpeg.av_write_frame(_format, null), "写入已确认的视频分片");
                     FlushOutput();
                     Interlocked.Exchange(ref _fragmentConfirmedThrough, _lastWrittenEnd);
-                    _nextFlushTimestamp = timestamp > long.MaxValue - TimeScale ? long.MaxValue : timestamp + TimeScale;
+                    _nextFlushTimestamp = timestamp > long.MaxValue - FlushIntervalUs ? long.MaxValue : timestamp + FlushIntervalUs;
                 }
             }
             finally { ffmpeg.av_packet_unref(_packet); }
@@ -301,9 +302,12 @@ public sealed unsafe class FfmpegFragmentedMp4Writer : IDisposable
     private void FlushOutput()
     {
         _output!.Flush();
-        // AVIO flush alone can leave bytes inside FileStream's managed buffer. This
-        // flushes that buffer for process-crash recovery; it is not a disk fsync.
-        _destination.Flush();
+        // Flush buffered bytes through to durable storage every ~5s fragment boundary so crash/power loss
+        // loses at most ~5s of video without spamming disk fsync every second.
+        if (_destination is FileStream fs)
+            fs.Flush(flushToDisk: true);
+        else
+            _destination.Flush();
     }
 
     private void ThrowIfUnavailable()

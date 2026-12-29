@@ -5,11 +5,15 @@ using OpenCap.Core.Recording;
 
 namespace OpenCap.Platform.Windows;
 
-internal sealed record WindowsWindow(nint Handle, uint ProcessId, ulong ProcessCreated, string Title, int Width, int Height)
+internal sealed record WindowsWindow(nint Handle, uint ProcessId, ulong ProcessCreated, string Title, int Width, int Height, bool IsMinimized = false)
 {
     internal string Id => string.Create(CultureInfo.InvariantCulture,
         $"win-window:{unchecked((ulong)Handle.ToInt64()):X}:{ProcessId:X}:{ProcessCreated:X}");
-    internal ScreenRecordingTarget Target => new(Id, $"{Title} · {Width} × {Height}", Width, Height);
+    internal ScreenRecordingTarget Target => new(
+        Id,
+        IsMinimized ? $"{Title}（已最小化） · {Width} × {Height}" : $"{Title} · {Width} × {Height}",
+        Width,
+        Height);
 }
 
 internal static unsafe partial class WindowsWindowEnumerator
@@ -73,20 +77,36 @@ internal static unsafe partial class WindowsWindowEnumerator
     private static WindowsWindow? Read(nint window, Dictionary<uint, ulong>? pidCache = null)
     {
         // Run cheapest user32 metadata filters first so hidden/untitled/tiny helper windows skip DWM & OpenProcess entirely.
-        if (window == 0 || IsWindowVisible(window) == 0 || IsIconic(window) != 0)
+        if (window == 0 || IsWindowVisible(window) == 0)
             return null;
         int style = GetWindowLong(window, -20);
         if ((style & 0x80) != 0 && (style & 0x40000) == 0) return null; // Tool windows without WS_EX_APPWINDOW.
         int length = GetWindowTextLength(window);
         if (length <= 0) return null;
-        if (!GetWindowRect(window, out GdiNative.Rect rect)) return null;
-        int width = checked(rect.Right - rect.Left) & ~1, height = checked(rect.Bottom - rect.Top) & ~1;
-        if (width is < 64 or > 8192 || height is < 64 or > 8192) return null;
         if (GetAncestor(window, 2) != window) return null;
         uint cloaked = 0;
         if (DwmGetWindowAttribute(window, 14, &cloaked, sizeof(uint)) >= 0 && cloaked != 0) return null;
         if (GetWindowThreadProcessId(window, out uint process) == 0 || process == 0 || process == (uint)Environment.ProcessId)
             return null;
+
+        bool isMinimized = IsIconic(window) != 0;
+        int width, height;
+        if (isMinimized)
+        {
+            // Keep minimized desktop apps visible in the window picker using their restored placement dimensions.
+            WindowPlacement placement = new() { Length = (uint)sizeof(WindowPlacement) };
+            if (!GetWindowPlacement(window, ref placement)) return null;
+            width = checked(placement.NormalPosition.Right - placement.NormalPosition.Left) & ~1;
+            height = checked(placement.NormalPosition.Bottom - placement.NormalPosition.Top) & ~1;
+            if (width is < 64 or > 8192 || height is < 64 or > 8192) return null;
+        }
+        else
+        {
+            if (!GetWindowRect(window, out GdiNative.Rect rect)) return null;
+            width = checked(rect.Right - rect.Left) & ~1;
+            height = checked(rect.Bottom - rect.Top) & ~1;
+            if (width is < 64 or > 8192 || height is < 64 or > 8192) return null;
+        }
 
         ulong created;
         if (pidCache is not null)
@@ -108,8 +128,9 @@ internal static unsafe partial class WindowsWindowEnumerator
         int written = GetWindowText(window, title, capacity);
         if (written <= 0) return null;
         string name = new(title, 0, written);
-        if (string.IsNullOrWhiteSpace(name)) return null;
-        return new WindowsWindow(window, process, created, name, width, height);
+        if (string.IsNullOrWhiteSpace(name) || string.Equals(name, "Program Manager", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return new WindowsWindow(window, process, created, name, width, height, isMinimized);
     }
 
     private static ulong ProcessCreation(uint processId)
@@ -141,6 +162,19 @@ internal static unsafe partial class WindowsWindowEnumerator
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongW")] private static partial int GetWindowLong(nint window, int index);
     [LibraryImport("user32.dll", EntryPoint = "GetWindowTextLengthW")] private static partial int GetWindowTextLength(nint window);
     [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")] private static partial int GetWindowText(nint window, char* text, int capacity);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointStruct { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowPlacement
+    {
+        public uint Length, Flags, ShowCmd;
+        public PointStruct MinPosition, MaxPosition;
+        public GdiNative.Rect NormalPosition;
+    }
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowPlacement")]
+    [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetWindowPlacement(nint window, ref WindowPlacement placement);
     [LibraryImport("user32.dll", EntryPoint = "GetWindowRect")]
     [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetWindowRect(nint window, out GdiNative.Rect rectangle);
     [LibraryImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]

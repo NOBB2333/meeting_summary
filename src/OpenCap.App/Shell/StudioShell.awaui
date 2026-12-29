@@ -146,6 +146,20 @@
                 <Badge Variant="BadgeVariant.Outline">@State.Recorder.ActiveChannelLabel.Value</Badge>
             </div>
             <div class="oc-topbar-right">
+                @if (State.SpeakerAnalysis.IsRunning.Value)
+                {
+                    <div class="oc-pill cursor-pointer" @onclick="@(() => State.ActivePage.Value = StudioPage.Library)">
+                        <StatusDot Tone="StatusDotTone.Info" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>@($"说话人分析中 · {State.SpeakerAnalysis.ElapsedText.Value}")</text>
+                    </div>
+                }
+                @if (State.BatchTranscribe.IsRunning.Value)
+                {
+                    <div class="oc-pill cursor-pointer" @onclick="@(() => State.ActivePage.Value = StudioPage.Transcribe)">
+                        <StatusDot Tone="StatusDotTone.Info" Pulse="true" Size="StatusDotSize.Sm" ShowLabel="false" />
+                        <text>@($"批量转写中 · {State.BatchTranscribe.ElapsedText.Value}")</text>
+                    </div>
+                }
                 @if (isRec)
                 {
                     <div class="oc-pill oc-pill-rec cursor-pointer" @onclick="@(() => State.ActivePage.Value = StudioPage.Record)">
@@ -230,7 +244,7 @@
     private void OnThemeToggled(bool isDark)
     {
         State.Settings.Theme = isDark ? "dark" : "light";
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
         AppThemeController.Apply(State.Settings.Theme, State.Settings.UiDensity, State.Settings.MotionLevel);
     }
 }

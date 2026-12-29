@@ -431,7 +431,7 @@ public sealed partial class LiveTranscriptPanel : Component
                     OnClick = _ =>
                     {
                         cfg.IncludeMicrophone = true;
-                        cfg.Save();
+                        Task _save = cfg.SaveAsync();
                         r.SyncAudioMonitors();
                     },
                     Children =

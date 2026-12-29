@@ -45,8 +45,11 @@ public sealed class WindowsScreenRecorder : IScreenRecorder, IScreenPreviewRecor
             cancellationToken.ThrowIfCancellationRequested();
             if (!WindowsGraphicsCaptureNative.IsSupported()) return [];
             using var dpi = new PerMonitorDpiScope();
-            return WindowsWindowEnumerator.Windows(cancellationToken).Select(window => window.Target)
-                .OrderBy(target => target.Label, StringComparer.CurrentCultureIgnoreCase).ToArray();
+            return WindowsWindowEnumerator.Windows(cancellationToken)
+                .OrderBy(w => w.IsMinimized)
+                .ThenBy(w => w.Title, StringComparer.CurrentCultureIgnoreCase)
+                .Select(window => window.Target)
+                .ToArray();
         }, cancellationToken);
 
     public IScreenPreviewSession StartPreview(string targetId, ScreenRecordingRegion? region = null)

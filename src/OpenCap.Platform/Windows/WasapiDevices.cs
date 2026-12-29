@@ -26,7 +26,7 @@ internal static unsafe partial class WasapiDevices
         => instance == 0 ? throw new InvalidOperationException("音频 COM 接口为空。") : *(nint**)instance;
     internal static void Check(int result, string operation)
     {
-        if (result < 0) throw new IOException(operation + "失败，HRESULT 0x" + unchecked((uint)result).ToString("X8"));
+        if (result < 0) throw new IOException(operation + "失败，HRESULT 0x" + unchecked((uint)result).ToString("X8"), result);
     }
     internal static void Release(ref nint instance)
     {
@@ -79,7 +79,7 @@ internal static unsafe partial class WasapiDevices
                 fixed (char* id = requested)
                 {
                     int hr = ((delegate* unmanaged[Stdcall]<nint, char*, nint*, int>)Vtable(enumerator)[5])(enumerator, id, &device);
-                    if (hr < 0) throw new IOException("所选音频设备不可用；不会改用默认设备。HRESULT 0x" + unchecked((uint)hr).ToString("X8"));
+                    if (hr < 0) throw new IOException("所选音频设备不可用；不会改用默认设备。HRESULT 0x" + unchecked((uint)hr).ToString("X8"), hr);
                 }
                 if (GetId(device) != requested) throw new InvalidDataException("Windows 返回的设备与所选设备不一致。");
             }

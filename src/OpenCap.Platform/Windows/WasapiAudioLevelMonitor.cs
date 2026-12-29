@@ -18,6 +18,8 @@ internal sealed class WasapiAudioLevelMonitorSession : IAudioLevelMonitorSession
     private volatile string? _error;
     private long _sampleCursor;
     private int _disposed;
+    private int _threadExited;
+    private int _ctsDisposed;
 
     public WasapiAudioLevelMonitorSession(bool loopback, string? requestedDevice, Func<float>? gain = null, IRecordedAudioObserver? observer = null)
     {
@@ -37,56 +39,96 @@ internal sealed class WasapiAudioLevelMonitorSession : IAudioLevelMonitorSession
         var left = new float[BlockFrames];
         var right = new float[BlockFrames];
         var interleaved = _observer is not null ? new float[BlockFrames * 2] : null;
+        int retryDelayMs = 400;
         try
         {
-            using var source = new WasapiPacketSource(_loopback, _requestedDevice, failureChanged: message => _error = message);
-            while (!_stop.IsCancellationRequested)
+            while (Volatile.Read(ref _disposed) == 0 && !_stop.IsCancellationRequested)
             {
-                CapturedAudioPacket packet = source.Read(left, right, _stop.Token);
-                if (packet.Frames <= 0) continue;
-                int frames = Math.Min(packet.Frames, BlockFrames);
-                if (_gain is { } getGain)
+                try
                 {
-                    float gain = Math.Clamp(getGain(), 0.25f, 4f);
-                    if (Math.Abs(gain - 1f) > 0.001f)
+                    using var source = new WasapiPacketSource(_loopback, _requestedDevice, failureChanged: message => _error = message);
+                    while (Volatile.Read(ref _disposed) == 0 && !_stop.IsCancellationRequested)
                     {
-                        for (int i = 0; i < frames; i++)
+                        CapturedAudioPacket packet = source.Read(left, right, _stop.Token);
+                        if (packet.Frames <= 0) continue;
+                        retryDelayMs = 400;
+                        int frames = Math.Min(packet.Frames, BlockFrames);
+                        if (_gain is { } getGain)
                         {
-                            left[i] = Math.Clamp(left[i] * gain, -1f, 1f);
-                            right[i] = Math.Clamp(right[i] * gain, -1f, 1f);
+                            float gain = Math.Clamp(getGain(), 0.25f, 4f);
+                            if (Math.Abs(gain - 1f) > 0.001f)
+                            {
+                                for (int i = 0; i < frames; i++)
+                                {
+                                    left[i] = Math.Clamp(left[i] * gain, -1f, 1f);
+                                    right[i] = Math.Clamp(right[i] * gain, -1f, 1f);
+                                }
+                            }
                         }
+                        _meter.Submit(left.AsSpan(0, frames), right.AsSpan(0, frames), Stopwatch.GetTimestamp());
+                        if (_observer is { } obs && interleaved is not null)
+                        {
+                            for (int i = 0; i < frames; i++)
+                            {
+                                interleaved[i * 2] = left[i];
+                                interleaved[i * 2 + 1] = right[i];
+                            }
+                            long pos = _sampleCursor;
+                            _sampleCursor = checked(pos + frames);
+                            try { obs.OnSamples(interleaved.AsSpan(0, frames * 2), pos); } catch { }
+                        }
+                        if (_error is not null) _error = null;
                     }
                 }
-                _meter.Submit(left.AsSpan(0, frames), right.AsSpan(0, frames), Stopwatch.GetTimestamp());
-                if (_observer is { } obs && interleaved is not null)
+                catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0 || _stop.IsCancellationRequested)
                 {
-                    for (int i = 0; i < frames; i++)
-                    {
-                        interleaved[i * 2] = left[i];
-                        interleaved[i * 2 + 1] = right[i];
-                    }
-                    long pos = _sampleCursor;
-                    _sampleCursor = checked(pos + frames);
-                    try { obs.OnSamples(interleaved.AsSpan(0, frames * 2), pos); } catch { }
+                    break;
                 }
-                if (_error is not null) _error = null;
+                catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+                {
+                    break;
+                }
+                catch (Exception error)
+                {
+                    _error = error.Message;
+                    _meter.Reset();
+                    if (Volatile.Read(ref _disposed) != 0) break;
+                    try
+                    {
+                        if (_stop.Token.WaitHandle.WaitOne(retryDelayMs))
+                            break;
+                    }
+                    catch (ObjectDisposedException) { break; }
+                    retryDelayMs = Math.Min(2000, retryDelayMs * 2);
+                }
             }
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        catch (Exception error) { _error = error.Message; }
         finally
         {
             try { _observer?.OnCompleted(_sampleCursor, null); } catch { }
+            Volatile.Write(ref _threadExited, 1);
+            if (Volatile.Read(ref _disposed) != 0) TryDisposeCts();
+        }
+    }
+
+    private void TryDisposeCts()
+    {
+        if (Interlocked.Exchange(ref _ctsDisposed, 1) == 0)
+        {
+            try { _stop.Dispose(); } catch { }
         }
     }
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _stop.Cancel();
+        try { _stop.Cancel(); } catch { }
         if (Thread.CurrentThread != _thread && _thread.IsAlive)
             _thread.Join(TimeSpan.FromMilliseconds(500));
         _meter.Reset();
-        _stop.Dispose();
+        // Only dispose CTS immediately if the worker thread has actually exited;
+        // otherwise let the worker's finally block dispose it safely.
+        if (Volatile.Read(ref _threadExited) != 0 || !_thread.IsAlive)
+            TryDisposeCts();
     }
 }

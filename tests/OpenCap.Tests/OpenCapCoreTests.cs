@@ -399,7 +399,7 @@ public sealed class OpenCapCoreTests : IDisposable
         float[] queryAlice = new float[64];
         queryAlice[0] = 0.98f; queryAlice[1] = 0.22f;
         VoiceprintLibrary.Normalize(queryAlice);
-        (VoiceprintProfile? hit, float sim) = reloaded.Match(queryAlice, threshold: 0.50f);
+        (VoiceprintProfile? hit, float sim) = reloaded.Match(queryAlice, threshold: 0.50f, modelId: "campplus.onnx");
         Assert.NotNull(hit);
         Assert.Equal("老张", hit!.Name);
         Assert.True(sim > 0.95f);
@@ -407,7 +407,7 @@ public sealed class OpenCapCoreTests : IDisposable
         // Unrelated vector must not falsely match
         float[] stranger = new float[64];
         stranger[40] = 1f;
-        (VoiceprintProfile? miss, _) = reloaded.Match(stranger, threshold: 0.50f);
+        (VoiceprintProfile? miss, _) = reloaded.Match(stranger, threshold: 0.50f, modelId: "campplus.onnx");
         Assert.Null(miss);
 
         // Rename & delete

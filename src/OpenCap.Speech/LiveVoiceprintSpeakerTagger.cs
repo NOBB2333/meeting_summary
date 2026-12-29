@@ -26,6 +26,9 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
     private readonly HashSet<string> _matchedKnownNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlyList<VoiceprintProfile> _knownProfiles;
     private readonly float _knownThreshold;
+    private readonly float _knownMinMargin;
+    private readonly string? _modelId;
+    private readonly string? _modelSha256;
     private readonly int _maxSpeakers;
     private readonly ISpeakerEmbeddingExtractor _extractor;
     private readonly bool _ownsExtractor;
@@ -52,9 +55,10 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         float threshold = 0.56f,
         string prefix = "说话人 ",
         IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
-        float knownThreshold = 0.50f,
+        float knownThreshold = 0.58f,
         int maxSpeakers = MaxSpeakers,
-        int numThreads = 1)
+        int numThreads = 1,
+        float knownMinMargin = 0.08f)
     {
         ArgumentNullException.ThrowIfNull(model);
         string embPath = Path.Combine(model.Directory, model.EmbeddingFileName);
@@ -63,7 +67,10 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         _extractor = new ManagedSpeakerEmbeddingExtractor(embPath, Math.Clamp(numThreads, 1, 2));
         _ownsExtractor = true;
         _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
-        _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
+        _knownThreshold = Math.Clamp(knownThreshold, 0.40f, 0.95f);
+        _knownMinMargin = Math.Clamp(knownMinMargin, 0f, 0.3f);
+        _modelId = model.EmbeddingFileName;
+        _modelSha256 = VoiceprintLibrary.ComputeFileSha256Cached(embPath);
         _maxSpeakers = Math.Clamp(maxSpeakers <= 0 ? MaxSpeakers : maxSpeakers, 1, 20);
         _prefix = prefix;
         _knownProfiles = knownProfiles ?? [];
@@ -74,9 +81,12 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         float threshold = 0.56f,
         string prefix = "说话人 ",
         IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
-        float knownThreshold = 0.50f,
-        int maxSpeakers = MaxSpeakers)
-        : this((ISpeakerEmbeddingExtractor)sharedExtractor, threshold, prefix, knownProfiles, knownThreshold, maxSpeakers)
+        float knownThreshold = 0.58f,
+        int maxSpeakers = MaxSpeakers,
+        string? modelId = null,
+        float knownMinMargin = 0.08f,
+        string? modelSha256 = null)
+        : this((ISpeakerEmbeddingExtractor)sharedExtractor, threshold, prefix, knownProfiles, knownThreshold, maxSpeakers, modelId, knownMinMargin, modelSha256)
     {
     }
 
@@ -85,14 +95,20 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
         float threshold = 0.56f,
         string prefix = "说话人 ",
         IReadOnlyList<VoiceprintProfile>? knownProfiles = null,
-        float knownThreshold = 0.50f,
-        int maxSpeakers = MaxSpeakers)
+        float knownThreshold = 0.58f,
+        int maxSpeakers = MaxSpeakers,
+        string? modelId = null,
+        float knownMinMargin = 0.08f,
+        string? modelSha256 = null)
     {
         ArgumentNullException.ThrowIfNull(sharedExtractor);
         _extractor = sharedExtractor;
         _ownsExtractor = false;
         _threshold = Math.Clamp(threshold, 0.3f, 0.9f);
-        _knownThreshold = Math.Clamp(knownThreshold, 0.35f, 0.9f);
+        _knownThreshold = Math.Clamp(knownThreshold, 0.40f, 0.95f);
+        _knownMinMargin = Math.Clamp(knownMinMargin, 0f, 0.3f);
+        _modelId = modelId;
+        _modelSha256 = modelSha256;
         _maxSpeakers = Math.Clamp(maxSpeakers <= 0 ? MaxSpeakers : maxSpeakers, 1, 20);
         _prefix = prefix;
         _knownProfiles = knownProfiles ?? [];
@@ -195,18 +211,17 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
             }
             if (vec is null || !Normalize(vec)) return null;
 
-            // 1) First match against persistent Voiceprint Library (音色库) so known speakers immediately get their real names!
-            VoiceprintProfile? softKnown = null;
-            float softKnownSim = 0f;
+            // 1) Match against persistent Voiceprint Library (音色库) with strict model compatibility & margin gating.
+            //    Never fall back to loose 0.42f soft matches that cause wrong-person attribution.
             if (_knownProfiles.Count > 0)
             {
-                (VoiceprintProfile? matched, float sim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, _knownThreshold);
+                (VoiceprintProfile? matched, _, _) = VoiceprintLibrary.MatchAgainstWithMargin(
+                    _knownProfiles, vec, _knownThreshold, _knownMinMargin, _modelId, _modelSha256);
                 if (matched is not null && !string.IsNullOrWhiteSpace(matched.Name))
                 {
                     lock (_modelGate) { _matchedKnownNames.Add(matched.Name); }
                     return matched.Name;
                 }
-                (softKnown, softKnownSim) = VoiceprintLibrary.MatchAgainst(_knownProfiles, vec, Math.Max(0.42f, _knownThreshold - 0.08f));
             }
 
             // 2) Fallback: online session clustering for unknown speakers, respecting preset attendee count cap.
@@ -215,19 +230,37 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
                 if (Volatile.Read(ref _disposed) != 0) return null;
                 SpeakerCentroid? best = null;
                 float bestSim = -1f;
+                float secondSim = -1f;
                 foreach (SpeakerCentroid c in _speakers)
                 {
                     float sim = CosineNormalized(vec, c.Vector);
-                    if (sim > bestSim) { bestSim = sim; best = c; }
+                    if (sim > bestSim)
+                    {
+                        secondSim = bestSim;
+                        bestSim = sim;
+                        best = c;
+                    }
+                    else if (sim > secondSim)
+                    {
+                        secondSim = sim;
+                    }
                 }
 
                 if (best is not null && bestSim >= _threshold)
                 {
-                    float weight = Math.Min(0.25f, 1f / (best.Count + 1));
-                    for (int i = 0; i < best.Vector.Length; i++)
-                        best.Vector[i] = best.Vector[i] * (1f - weight) + vec[i] * weight;
-                    Normalize(best.Vector);
-                    best.Count++;
+                    // Update centroids ONLY from clean, longer (>= 1.5s), high-confidence, well-separated utterances
+                    // so borderline or overlapped speech never drifts speaker prototypes together.
+                    bool highConfidence = slice.Length >= SampleRate16k * 3 / 2
+                        && bestSim >= _threshold + 0.05f
+                        && (secondSim <= -0.5f || bestSim - secondSim >= 0.06f);
+                    if (highConfidence)
+                    {
+                        float weight = Math.Min(0.18f, 1f / (best.Count + 1));
+                        for (int i = 0; i < best.Vector.Length; i++)
+                            best.Vector[i] = best.Vector[i] * (1f - weight) + vec[i] * weight;
+                        Normalize(best.Vector);
+                        best.Count++;
+                    }
                     return $"{_prefix}{best.Id}";
                 }
 
@@ -239,14 +272,7 @@ public sealed class LiveVoiceprintSpeakerTagger : IDisposable
                     return $"{_prefix}{created.Id}";
                 }
 
-                // Budget reached: prefer a soft match to an enrolled meeting attendee if stronger than existing unknown clusters.
-                if (softKnown is not null && !string.IsNullOrWhiteSpace(softKnown.Name) && softKnownSim >= bestSim)
-                {
-                    _matchedKnownNames.Add(softKnown.Name);
-                    return softKnown.Name;
-                }
-
-                return best is not null ? $"{_prefix}{best.Id}" : (softKnown?.Name);
+                return best is not null ? $"{_prefix}{best.Id}" : null;
             }
         }
         finally

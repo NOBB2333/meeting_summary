@@ -76,10 +76,30 @@ public sealed class AsrChannelProfile
     public bool FallbackToLocalOnError { get; set; } = true;
 }
 
+public enum TermMode
+{
+    HintOnly,
+    Exact,
+    Contextual
+}
+
 public sealed class GlossaryEntry
 {
     public string Wrong { get; set; } = "";
     public string Correct { get; set; } = "";
+    public TermMode Mode { get; set; } = TermMode.Exact;
+    public float Weight { get; set; } = 1.0f;
+    public List<string> Aliases { get; set; } = [];
+}
+
+/// <summary>Scene/project/attendee-scoped correction dictionary and hotword profile.</summary>
+public sealed class TermProfile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "通用会议";
+    public string Description { get; set; } = "";
+    public string Hotwords { get; set; } = "";
+    public List<GlossaryEntry> Entries { get; set; } = [];
 }
 
 public sealed class DualTrackManifest

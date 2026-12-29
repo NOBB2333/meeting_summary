@@ -623,7 +623,7 @@ public sealed class SpeechPipelineTests : IDisposable
         Assert.Equal("/opt/plugins/libdenoise.dylib", reloaded.Dsp.LocalPluginLibraryPath);
         Assert.Equal(6, reloaded.AsrChannels.Count);
         Assert.Equal(AsrChannelKind.CloudDeepgram, reloaded.EnsureActiveAsrChannel().Kind);
-        Assert.Equal(2, reloaded.Glossary.Count);
+        Assert.Equal(2, reloaded.EnsureActiveTermProfile().Entries.Count);
         Assert.Equal(("开帽", "OpenCap"), reloaded.GetGlossaryPairs()[0]);
         Assert.Equal(("阿瓦", "AwAUI"), reloaded.GetGlossaryPairs()[1]);
 

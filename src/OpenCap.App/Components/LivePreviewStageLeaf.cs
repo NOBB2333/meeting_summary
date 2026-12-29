@@ -85,7 +85,7 @@ public sealed partial class LivePreviewStageLeaf : Component
                             CheckedChanged = v =>
                             {
                                 cfg.ShowPreview = v;
-                                cfg.Save();
+                                _ = cfg.SaveAsync();
                                 r.SyncPreviewNow();
                                 _prefRev.Value++;
                             }

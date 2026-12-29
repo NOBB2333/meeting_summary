@@ -2,17 +2,21 @@
 
 <div class="oc-tr-root">
     @{
+        _ = _rev.Value;
+        BatchTranscribeCoordinator job = State.BatchTranscribe;
         IReadOnlyList<InstalledOfflineModel> offlineModels = State.OfflineModels.Value;
         IReadOnlyList<InstalledSpeakerModels> speakerModels = State.SpeakerModels.Value;
-        List<string> queue = _queue.Value;
-        bool busy = _isBusy.Value;
-        string channelMode = _channelMode.Value;
-        List<SimpleSegment> segs = _preview.Value;
+        NemotronDiarizationInstall? nemoInstall = State.NemotronInstall.Value;
+        List<string> queue = job.Queue.Value;
+        bool busy = job.IsRunning.Value;
+        string channelMode = job.ChannelMode.Value;
+        List<SimpleSegment> segs = job.Preview.Value;
+        bool hasAnySpeakerEngine = speakerModels.Count > 0 || nemoInstall is not null;
 
         var offlineOptions = offlineModels
             .Select(m => new SelectOption(m.Directory, m.DisplayName.Split('·')[0].Trim()))
             .ToArray();
-        string selectedModelDir = ResolveSelectedModelDir(offlineModels);
+        string selectedModelDir = job.ResolveSelectedModelDir(offlineModels);
 
         var cloudChannels = State.Settings.AsrChannels
             .Where(c => c.Kind is not (AsrChannelKind.LocalFlagshipOffline or AsrChannelKind.LocalStreamingWithReview))
@@ -20,7 +24,20 @@
         var cloudOptions = cloudChannels
             .Select(c => new SelectOption(c.Id, c.DisplayName.Split('(')[0].Trim()))
             .ToArray();
-        string selectedCloudId = ResolveSelectedCloudId(cloudChannels);
+        string selectedCloudId = job.ResolveSelectedCloudId(cloudChannels);
+
+        IReadOnlyList<SelectOption> speakerEngineOpts = BuildSpeakerEngineOptions(speakerModels.Count > 0, nemoInstall is not null);
+        string activeSpkEngine = ResolveSpeakerEngine(job.SpeakerEngine.Value, speakerModels.Count > 0, nemoInstall is not null);
+
+        string startDisabledReason = busy
+            ? "批量转写进行中，切到其他页面不会中断。"
+            : queue.Count == 0
+                ? "请先添加至少一个音视频文件。"
+                : channelMode == "local" && offlineOptions.Length == 0
+                    ? "尚未安装本地离线模型，请前往「设置 → 模型中心」下载。"
+                    : channelMode == "cloud" && !State.Settings.CloudAsrConsentGranted
+                        ? "使用云端通道前，请先在「设置 → 云端 ASR 与 AI」开启隐私授权。"
+                        : "";
     }
 
     <div class="oc-tr-deck">
@@ -31,7 +48,7 @@
                 <text class="oc-h2 oc-grow">批量媒体队列（已选 @queue.Count 个文件）</text>
                 @if (queue.Count > 0)
                 {
-                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => ClearQueue())">
+                    <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => job.ClearQueue())">
                         <text>清空</text>
                     </Button>
                 }
@@ -41,7 +58,7 @@
                           Multiple="true"
                           Title="点击选择或添加音视频文件"
                           Subtitle="支持 MP4 / M4A / WAV / MP3 / MKV · 原文件只读无损不改动"
-                          Files="@_dropFiles.Value"
+                          Files="@job.DropFiles.Value"
                           FilesChanged="@OnDropFilesChanged"
                           OnBrowseClick="@(() => _ = BrowseFilesAsync())" />
 
@@ -55,7 +72,7 @@
                         <div @key="path" class="oc-row px-2 py-1 rounded border border-border-subtle bg-surface-muted">
                             <Icon Document="@ArcIcons.FilePlay" Size="13px" Class="shrink-0" />
                             <text class="oc-caption oc-grow oc-truncate">@Path.GetFileName(path)</text>
-                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => RemoveQueuedFile(captured))">
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => job.RemoveQueuedFile(captured))">
                                 <Icon Document="@ArcIcons.X" Size="12px" />
                             </Button>
                         </div>
@@ -64,7 +81,7 @@
             }
         </div>
 
-        <!-- Right: Channel, Model & In-Process DSP Config -->
+        <!-- Right: Channel, Model, Term Profile, Speaker Engine & DSP Config -->
         <div class="oc-tr-panel">
             <div class="oc-row">
                 <Icon Document="@ArcIcons.SlidersHorizontal" Size="15px" />
@@ -73,7 +90,7 @@
                                   Disabled="@busy"
                                   Options="@_channelModeOptions"
                                   Value="@channelMode"
-                                  ValueChanged="@(v => _channelMode.Value = v)" />
+                                  ValueChanged="@(v => job.ChannelMode.Value = v)" />
             </div>
 
             @if (channelMode == "local")
@@ -85,7 +102,7 @@
                                 Disabled="@busy"
                                 Options="@offlineOptions"
                                 Value="@selectedModelDir"
-                                ValueChanged="@(v => _selectedModelDir.Value = v)"
+                                ValueChanged="@(v => job.SelectedModelDir.Value = v)"
                                 Placeholder="选择本地旗舰模型…"
                                 Class="flex-1" />
                     }
@@ -106,7 +123,7 @@
                             Disabled="@busy"
                             Options="@cloudOptions"
                             Value="@selectedCloudId"
-                            ValueChanged="@(v => _selectedCloudId.Value = v)"
+                            ValueChanged="@(v => job.SelectedCloudId.Value = v)"
                             Placeholder="选择云端 ASR 通道…"
                             Class="flex-1" />
                     <Badge Variant="@(State.Settings.CloudAsrConsentGranted ? BadgeVariant.Success : BadgeVariant.Warning)">
@@ -121,41 +138,75 @@
                     <Select Size="ControlSize.Small"
                             Disabled="@busy"
                             Options="@_denoiseOptions"
-                            Value="@_denoiseMode.Value"
-                            ValueChanged="@(v => _denoiseMode.Value = v)" />
+                            Value="@job.DenoiseMode.Value"
+                            ValueChanged="@(v => job.DenoiseMode.Value = v)" />
+                </div>
+                <div class="oc-col-tight">
+                    <text class="oc-caption">修正词场景（含精确替换 / hint 热词 / AI 上下文）</text>
+                    <div class="oc-rec-inline-action">
+                        <div class="oc-grow min-w-0">
+                            <Select Size="ControlSize.Small"
+                                    Disabled="@busy"
+                                    Options="@BuildTermProfileOptions(State.Settings)"
+                                    Value="@State.Settings.EnsureActiveTermProfile().Id"
+                                    ValueChanged="@OnTermProfileChanged"
+                                    Class="w-full min-w-0" />
+                        </div>
+                        <Button Variant="ButtonVariant.Secondary"
+                                Size="ControlSize.Small"
+                                Class="shrink-0"
+                                OnClick="@(_ => { State.PendingSettingsTab = "cloud_ai"; State.ActivePage.Value = StudioPage.Settings; })">
+                            <text>管理</text>
+                        </Button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="oc-form-grid-2">
+                <div class="oc-col-tight">
+                    <text class="oc-caption">说话人分离引擎</text>
+                    <Select Size="ControlSize.Small"
+                            Disabled="@(busy || !hasAnySpeakerEngine)"
+                            Options="@speakerEngineOpts"
+                            Value="@activeSpkEngine"
+                            ValueChanged="@(v => job.SpeakerEngine.Value = v)" />
                 </div>
                 <div class="oc-col-tight">
                     <text class="oc-caption">增强与后处理</text>
                     <div class="oc-row-wrap pt-1">
-                        <Switch Label="自动清晰 EQ" Checked="@_useAutoEq.Value" Disabled="@busy" CheckedChanged="@(v => _useAutoEq.Value = v)" />
-                        <Switch Label="响度均衡" Checked="@_useLoudnorm.Value" Disabled="@busy" CheckedChanged="@(v => _useLoudnorm.Value = v)" />
+                        <Switch Label="自动清晰 EQ" Checked="@job.UseAutoEq.Value" Disabled="@busy" CheckedChanged="@(v => job.UseAutoEq.Value = v)" />
+                        <Switch Label="响度均衡" Checked="@job.UseLoudnorm.Value" Disabled="@busy" CheckedChanged="@(v => job.UseLoudnorm.Value = v)" />
                     </div>
                 </div>
             </div>
 
             <div class="oc-row-wrap">
-                <Switch Label="自动说话人声纹（匹配音色库）" Checked="@_runSpeakers.Value" Disabled="@(busy || speakerModels.Count == 0)" CheckedChanged="@(v => _runSpeakers.Value = v)" />
-                <Switch Label="自动标点与术语词表" Checked="@_usePunctAndGlossary.Value" Disabled="@busy" CheckedChanged="@(v => _usePunctAndGlossary.Value = v)" />
-                <Switch Label="转写完成后自动入库" Checked="@_saveToLibrary.Value" Disabled="@busy" CheckedChanged="@(v => _saveToLibrary.Value = v)" />
+                <Switch Label="自动区分说话人" Checked="@job.RunSpeakers.Value" Disabled="@(busy || !hasAnySpeakerEngine)" CheckedChanged="@(v => job.RunSpeakers.Value = v)" />
+                <Switch Label="自动标点与术语词表" Checked="@job.UsePunctAndGlossary.Value" Disabled="@busy" CheckedChanged="@(v => job.UsePunctAndGlossary.Value = v)" />
+                <Switch Label="转写完成后自动入库" Checked="@job.SaveToLibrary.Value" Disabled="@busy" CheckedChanged="@(v => job.SaveToLibrary.Value = v)" />
             </div>
 
             <div class="oc-row-wrap pt-1">
                 <Button Variant="ButtonVariant.Primary"
                         Size="ControlSize.Medium"
-                        Disabled="@(busy || queue.Count == 0 || (channelMode == "local" && offlineOptions.Length == 0))"
+                        Disabled="@(busy || queue.Count == 0 || (channelMode == "local" && offlineOptions.Length == 0) || (channelMode == "cloud" && !State.Settings.CloudAsrConsentGranted))"
                         IsLoading="@busy"
-                        OnClick="@(e => _ = RunBatchAsync(offlineModels, cloudChannels, speakerModels))">
+                        OnClick="@(_ => StartBatch(offlineModels, cloudChannels, speakerModels, nemoInstall))">
                     <Icon Document="@ArcIcons.Play" Size="14px" />
                     <text>@(queue.Count > 1
-                        ? (_saveToLibrary.Value ? $"批量转写并入库（{queue.Count} 个）" : $"仅批量转写不入库（{queue.Count} 个）")
-                        : (_saveToLibrary.Value ? "开始转写并归档至会议库" : "仅转写（不存会议库）"))</text>
+                        ? (job.SaveToLibrary.Value ? $"批量转写并入库（{queue.Count} 个）" : $"仅批量转写不入库（{queue.Count} 个）")
+                        : (job.SaveToLibrary.Value ? "开始转写并归档至会议库" : "仅转写（不存会议库）"))</text>
                 </Button>
                 @if (busy)
                 {
-                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => _cts?.Cancel())">
+                    <Button Variant="ButtonVariant.Danger" Size="ControlSize.Small" OnClick="@(_ => job.Cancel())">
                         <Icon Document="@ArcIcons.X" Size="13px" />
                         <text>取消</text>
                     </Button>
+                }
+                @if (!string.IsNullOrWhiteSpace(startDisabledReason))
+                {
+                    <text class="oc-caption">@startDisabledReason</text>
                 }
             </div>
         </div>
@@ -163,17 +214,17 @@
 
     <!-- 4-Step Pipeline Stepper + Progress -->
     <div class="oc-tr-progress">
-        <Stepper Steps="@_steps" ActiveIndex="@_stepIndex.Value" />
-        <div class="oc-row">
-            <text class="oc-caption oc-grow oc-truncate">@_status.Value</text>
-            @if (busy || _progress.Value > 0)
+        <Stepper Steps="@_steps" ActiveIndex="@job.StepIndex.Value" />
+        <div class="oc-row items-start gap-2">
+            <text class="@(job.HasError.Value ? "oc-caption oc-grow text-danger" : "oc-caption oc-grow")">@job.Status.Value</text>
+            @if (busy || job.Progress.Value > 0)
             {
-                <text class="oc-caption oc-mono">@($"{_progress.Value:F0}%")</text>
+                <text class="oc-caption oc-mono oc-nowrap">@($"{job.ElapsedText.Value} · {job.Progress.Value:F0}%")</text>
             }
         </div>
         @if (busy)
         {
-            <Progress Value="@_progress.Value" Max="100" />
+            <Progress Value="@job.Progress.Value" Max="100" />
         }
     </div>
 
@@ -183,7 +234,7 @@
             <div class="oc-row-tight">
                 <Icon Document="@ArcIcons.ScanText" Size="14px" />
                 <text class="oc-h2">转写结果预览（@segs.Count 句）</text>
-                @if (!string.IsNullOrWhiteSpace(_lastSourcePath.Value) && _lastCreated.Value is null && segs.Count > 0)
+                @if (!string.IsNullOrWhiteSpace(job.LastSourcePath.Value) && job.LastCreated.Value is null && segs.Count > 0)
                 {
                     <Badge Variant="BadgeVariant.Outline">未入库</Badge>
                 }
@@ -191,7 +242,7 @@
             <div class="oc-row-wrap">
                 @if (segs.Count > 0)
                 {
-                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@(busy || _correctingAi.Value)" IsLoading="@_correctingAi.Value" OnClick="@(e => _ = CorrectPreviewWithAiAsync())">
+                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@(busy || job.CorrectingAi.Value)" IsLoading="@job.CorrectingAi.Value" OnClick="@(e => _ = job.CorrectPreviewWithAiAsync())">
                         <Icon Document="@ArcIcons.Sparkles" Size="13px" />
                         <text>整篇 AI 校对</text>
                     </Button>
@@ -204,16 +255,16 @@
                         <text>导出 TXT</text>
                     </Button>
                 }
-                @if (_lastCreated.Value is { } saved)
+                @if (job.LastCreated.Value is { } saved)
                 {
                     <Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => State.OpenMeeting(saved))">
                         <Icon Document="@ArcIcons.ArrowRight" Size="13px" />
                         <text>打开「@saved.Title」</text>
                     </Button>
                 }
-                else if (segs.Count > 0 && !string.IsNullOrWhiteSpace(_lastSourcePath.Value))
+                else if (segs.Count > 0 && !string.IsNullOrWhiteSpace(job.LastSourcePath.Value))
                 {
-                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@busy" OnClick="@(_ => ArchivePreviewManually())">
+                    <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@busy" OnClick="@(e => _ = job.ArchivePreviewManuallyAsync())">
                         <Icon Document="@ArcIcons.Folder" Size="13px" />
                         <text>手动存入会议库</text>
                     </Button>
@@ -227,7 +278,7 @@
                     <Icon Document="@ArcIcons.FilePlay" Size="20px" />
                 </div>
                 <text class="oc-h2">等待开始转写</text>
-                <text class="oc-caption">支持 FireRedASR2、Qwen3-ASR、FunASR-Nano、SenseVoice、Whisper Turbo 及云端通道，采用进程内 FFmpeg libavfilter 与神经降噪。</text>
+                <text class="oc-caption">支持 FireRedASR2、Qwen3-ASR、FunASR-Nano、SenseVoice、Whisper Turbo 及云端通道，采用进程内 FFmpeg libavfilter 与神经降噪；切换页面不会中断当前任务。</text>
             </div>
         }
         else
@@ -240,27 +291,7 @@
 @code {
     public AppState State { get; set; } = null!;
 
-    private readonly State<List<string>> _queue = new([]);
-    private readonly State<IReadOnlyList<DroppedFileInfo>> _dropFiles = new([]);
-    private readonly State<string> _channelMode = new("local");
-    private readonly State<string> _selectedModelDir = new("");
-    private readonly State<string> _selectedCloudId = new("");
-    private readonly State<string> _denoiseMode = new("Auto");
-    private readonly State<bool> _useAutoEq = new(true);
-    private readonly State<bool> _useLoudnorm = new(true);
-    private readonly State<bool> _runSpeakers = new(true);
-    private readonly State<bool> _usePunctAndGlossary = new(true);
-    private readonly State<bool> _saveToLibrary = new(true);
-    private readonly State<bool> _correctingAi = new(false);
-    private readonly State<bool> _isBusy = new(false);
-    private readonly State<int> _stepIndex = new(0);
-    private readonly State<double> _progress = new(0);
-    private readonly State<string> _status = new("添加一个或多个音视频文件；支持「仅转写不入库」与完成后「整篇 AI 校对」。");
-    private readonly State<List<SimpleSegment>> _preview = new([]);
-    private readonly State<MeetingMeta?> _lastCreated = new((MeetingMeta?)null);
-    private readonly State<string> _lastSourcePath = new("");
-    private double _lastDurationSec;
-    private CancellationTokenSource? _cts;
+    private readonly State<int> _rev = new(0);
 
     private static readonly IReadOnlyList<SegmentedOption> _channelModeOptions =
     [
@@ -287,36 +318,52 @@
 
     protected override void OnMount()
     {
-        DspOptions dsp = State.Settings.Dsp;
-        _denoiseMode.Value = dsp.FileDenoiseMode.ToString();
-        _useAutoEq.Value = dsp.EnableAutoClarityEq;
-        _useLoudnorm.Value = dsp.EnableLoudnorm;
-
         if (!string.IsNullOrWhiteSpace(State.PendingTranscribePath))
         {
-            AddPaths([State.PendingTranscribePath]);
+            State.BatchTranscribe.AddPaths([State.PendingTranscribePath]);
             State.PendingTranscribePath = "";
         }
     }
 
-    protected override void OnUnmount() => _cts?.Cancel();
-
-    private string ResolveSelectedModelDir(IReadOnlyList<InstalledOfflineModel> models)
+    private static IReadOnlyList<SelectOption> BuildSpeakerEngineOptions(bool hasSherpa, bool hasNemo)
     {
-        if (!string.IsNullOrWhiteSpace(_selectedModelDir.Value)
-            && models.Any(m => string.Equals(m.Directory, _selectedModelDir.Value, StringComparison.OrdinalIgnoreCase)))
-            return _selectedModelDir.Value;
-        if (!string.IsNullOrWhiteSpace(State.Settings.OfflineModelDir)
-            && models.Any(m => string.Equals(m.Directory, State.Settings.OfflineModelDir, StringComparison.OrdinalIgnoreCase)))
-            return State.Settings.OfflineModelDir;
-        return models.FirstOrDefault()?.Directory ?? "";
+        var opts = new List<SelectOption>();
+        if (hasNemo)
+        {
+            opts.Add(new("auto", "自动（优先 NVIDIA Nemotron-3-Diarization）"));
+            opts.Add(new("nemotron", "NVIDIA Nemotron-3-Diarization（重叠增强）"));
+        }
+        if (hasSherpa)
+            opts.Add(new("sherpa", "CAM++ / ERes2Net（匹配音色库）"));
+        if (opts.Count == 0)
+            opts.Add(new("none", "未安装说话人模型（请前往模型中心）"));
+        return opts;
     }
 
-    private string ResolveSelectedCloudId(List<AsrChannelProfile> channels)
+    private static string ResolveSpeakerEngine(string current, bool hasSherpa, bool hasNemo)
     {
-        if (!string.IsNullOrWhiteSpace(_selectedCloudId.Value) && channels.Any(c => c.Id == _selectedCloudId.Value))
-            return _selectedCloudId.Value;
-        return channels.FirstOrDefault()?.Id ?? "";
+        if (!hasSherpa && !hasNemo) return "none";
+        if (current == "nemotron" && hasNemo) return "nemotron";
+        if (current == "sherpa" && hasSherpa) return "sherpa";
+        if (hasNemo) return "auto";
+        return "sherpa";
+    }
+
+    private static IReadOnlyList<SelectOption> BuildTermProfileOptions(AppSettings cfg)
+    {
+        cfg.EnsureActiveTermProfile();
+        return cfg.TermProfiles
+            .Select(p => new SelectOption(p.Id, $"{p.Name} ({p.Entries.Count} 条)"))
+            .ToList();
+    }
+
+    private void OnTermProfileChanged(string profileId)
+    {
+        if (string.Equals(State.Settings.ActiveTermProfileId, profileId, StringComparison.Ordinal)) return;
+        State.Settings.ActiveTermProfileId = profileId;
+        _ = State.Settings.SaveAsync();
+        State.Recorder.ApplyHardwarePreferences();
+        _rev.Value++;
     }
 
     private void OnDropFilesChanged(IReadOnlyList<DroppedFileInfo> files)
@@ -324,51 +371,39 @@
         var existingPaths = files.Select(f => f.Name).Where(File.Exists).ToList();
         if (existingPaths.Count > 0)
         {
-            AddPaths(existingPaths);
+            State.BatchTranscribe.AddPaths(existingPaths);
             return;
         }
         if (files.Count > 0)
         {
             AppHost.Toast("未能读取拖拽文件的完整路径", "当前组件拖拽仅返回文件名，请点击「Browse files」选择音视频文件。", ToastTone.Warning);
         }
-        // Keep _dropFiles strictly synced with accepted _queue entries (no phantom rows)
-        AddPaths([]);
+        State.BatchTranscribe.AddPaths([]);
     }
 
     private async Task BrowseFilesAsync()
     {
         IReadOnlyList<string> picked = await AppHost.PickOpenFilesAsync("选择一个或多个音视频文件", allowMultiple: true);
-        if (picked.Count > 0) AddPaths(picked);
+        if (picked.Count > 0) State.BatchTranscribe.AddPaths(picked);
     }
 
-    private void AddPaths(IEnumerable<string> paths)
+    private void StartBatch(
+        IReadOnlyList<InstalledOfflineModel> offlineModels,
+        List<AsrChannelProfile> cloudChannels,
+        IReadOnlyList<InstalledSpeakerModels> speakerModels,
+        NemotronDiarizationInstall? nemoInstall)
     {
-        var next = _queue.Value.ToList();
-        foreach (string p in paths)
-        {
-            if (!string.IsNullOrWhiteSpace(p) && !next.Contains(p, StringComparer.OrdinalIgnoreCase))
-                next.Add(p);
-        }
-        _queue.Value = next;
-        _dropFiles.Value = next.Select(p =>
-        {
-            long len = File.Exists(p) ? new FileInfo(p).Length : 0;
-            return new DroppedFileInfo(Path.GetFileName(p), len, "audio/video");
-        }).ToArray();
-    }
-
-    private void RemoveQueuedFile(int index)
-    {
-        var next = _queue.Value.ToList();
-        if (index >= 0 && index < next.Count) next.RemoveAt(index);
-        _queue.Value = next;
-        _dropFiles.Value = next.Select(p => new DroppedFileInfo(Path.GetFileName(p), File.Exists(p) ? new FileInfo(p).Length : 0, "audio/video")).ToArray();
-    }
-
-    private void ClearQueue()
-    {
-        _queue.Value = [];
-        _dropFiles.Value = [];
+        _ = State.BatchTranscribe.TryStartBatch(
+            offlineModels,
+            cloudChannels,
+            speakerModels,
+            nemoInstall,
+            State.PunctuationModels.Value,
+            onSingleMeetingCreated: meta =>
+            {
+                if (State.ActivePage.Peek() == StudioPage.Transcribe)
+                    State.OpenMeeting(meta);
+            });
     }
 
     private async Task CopyPreviewAsync(List<SimpleSegment> segs)
@@ -383,346 +418,15 @@
     private async Task ExportPreviewTxtAsync(List<SimpleSegment> segs)
     {
         if (segs.Count == 0) return;
-        string baseName = string.IsNullOrWhiteSpace(_lastSourcePath.Value)
+        string lastPath = State.BatchTranscribe.LastSourcePath.Value;
+        string baseName = string.IsNullOrWhiteSpace(lastPath)
             ? $"转写_{DateTime.Now:MMdd_HHmm}"
-            : Path.GetFileNameWithoutExtension(_lastSourcePath.Value);
+            : Path.GetFileNameWithoutExtension(lastPath);
         string? dest = await AppHost.PickSaveFileAsync("导出纯文本 (.txt)", baseName + ".txt", "txt");
         if (string.IsNullOrWhiteSpace(dest)) return;
         string text = string.Join("\n", segs.Select(s =>
             $"[{s.TimeLabel}] {(string.IsNullOrWhiteSpace(s.Speaker) ? "" : s.Speaker + "：")}{s.Text}"));
-        File.WriteAllText(dest, text);
+        await File.WriteAllTextAsync(dest, text);
         AppHost.Toast("已导出转写文本", dest, ToastTone.Success);
-    }
-
-    private async Task CorrectPreviewWithAiAsync()
-    {
-        List<SimpleSegment> segs = _preview.Value;
-        if (segs.Count == 0 || _correctingAi.Value) return;
-        _correctingAi.Value = true;
-        _status.Value = "正在整篇合并发送 AI 上下文校对（40句一批，非逐句调用）…";
-        try
-        {
-            MeetingMeta? saved = _lastCreated.Value;
-            int changed = await AiTranscriptCorrector.CorrectAsync(State.Settings, State.Secrets, saved is not null ? State.Store : null, saved, segs);
-            if (saved is not null) State.Store.SaveTranscript(saved, segs);
-            _preview.Value = segs.ToList();
-            _status.Value = changed > 0
-                ? $"整篇 AI 校对完成！共上下文修正 {changed} 处同音/专业词偏差。"
-                : "整篇 AI 校对完成，当前语义已通顺无需修改。";
-            AppHost.Toast("整篇 AI 校对完成", $"共修订 {changed} 处", ToastTone.Success);
-        }
-        catch (Exception ex)
-        {
-            _status.Value = "AI 校对失败：" + ex.Message;
-            AppHost.Toast("AI 校对失败", ex.Message, ToastTone.Warning);
-        }
-        finally
-        {
-            _correctingAi.Value = false;
-        }
-    }
-
-    private void ArchivePreviewManually()
-    {
-        if (_lastCreated.Value is not null || string.IsNullOrWhiteSpace(_lastSourcePath.Value) || !File.Exists(_lastSourcePath.Value)) return;
-        string title = Path.GetFileNameWithoutExtension(_lastSourcePath.Value);
-        MeetingMeta meta = State.Store.CreateMeeting(title, _lastSourcePath.Value, copyMedia: true, durationSeconds: _lastDurationSec, sourceKind: "imported");
-        State.Store.SaveTranscript(meta, _preview.Value);
-        _lastCreated.Value = meta;
-        State.RefreshLibrary();
-        AppHost.Toast("已手动存入会议库", meta.Title, ToastTone.Success);
-    }
-
-    private async Task RunBatchAsync(
-        IReadOnlyList<InstalledOfflineModel> offlineModels,
-        List<AsrChannelProfile> cloudChannels,
-        IReadOnlyList<InstalledSpeakerModels> speakerModels)
-    {
-        List<string> files = _queue.Value.Where(File.Exists).ToList();
-        if (files.Count == 0 || _isBusy.Value) return;
-
-        bool useCloud = _channelMode.Value == "cloud";
-        if (useCloud && !State.Settings.CloudAsrConsentGranted)
-        {
-            AppHost.Toast("需要隐私授权", "请先在「设置 → 云端 ASR 与 AI」开启云端音频上传授权。", ToastTone.Warning);
-            return;
-        }
-
-        string modelDir = ResolveSelectedModelDir(offlineModels);
-        InstalledOfflineModel? localModel = offlineModels.FirstOrDefault(m => string.Equals(m.Directory, modelDir, StringComparison.OrdinalIgnoreCase))
-            ?? offlineModels.FirstOrDefault();
-        if (!useCloud && localModel is null)
-        {
-            AppHost.Toast("未安装离线模型", "请前往「设置 → 模型中心」下载至少一个离线识别模型。", ToastTone.Warning);
-            return;
-        }
-
-        AsrChannelProfile? cloudProfile = useCloud
-            ? cloudChannels.FirstOrDefault(c => c.Id == ResolveSelectedCloudId(cloudChannels)) ?? cloudChannels.FirstOrDefault()
-            : null;
-
-        _cts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _cts = cts;
-        _isBusy.Value = true;
-        _preview.Value = [];
-        _progress.Value = 2;
-
-        DenoiseMode denoise = Enum.TryParse(_denoiseMode.Value, out DenoiseMode dm) ? dm : DenoiseMode.Anlmdn;
-        var glossary = new GlossaryPostProcessor(State.Settings.GetGlossaryPairs());
-        InstalledPunctuationModel? punct = _usePunctAndGlossary.Value
-            ? State.PunctuationModels.Value.FirstOrDefault()
-            : null;
-        InstalledSpeakerModels? spkModel = _runSpeakers.Value ? speakerModels.FirstOrDefault() : null;
-        MeetingMeta? lastMeta = null;
-
-        try
-        {
-            for (int fIdx = 0; fIdx < files.Count; fIdx++)
-            {
-                cts.Token.ThrowIfCancellationRequested();
-                string path = files[fIdx];
-                string prefix = files.Count > 1 ? $"[{fIdx + 1}/{files.Count}] {Path.GetFileName(path)} · " : "";
-
-                // Step 0: Probe media
-                _stepIndex.Value = 0;
-                _progress.Value = 5;
-                _status.Value = $"{prefix}正在校验媒体文件…";
-                double durationSec = 0;
-                try { durationSec = (await FfmpegCli.ProbeAsync(path, cts.Token)).DurationSeconds; } catch { }
-
-                // Step 1: Non-destructive in-process DSP conditioning (FfmpegAudioFilterGraph / OfflineNeuralSpeechDenoiser)
-                _stepIndex.Value = 1;
-                _progress.Value = 16;
-                string? tempConditionedWav = null;
-                string inputForAsr = path;
-                try
-                {
-                    if (denoise != DenoiseMode.Off || _useAutoEq.Value || _useLoudnorm.Value)
-                    {
-                        _status.Value = $"{prefix}正在执行进程内音频增强预处理（不改动原文件）…";
-                        tempConditionedWav = await PreprocessAudioInProcessAsync(path, denoise, cts.Token);
-                        if (tempConditionedWav is not null) inputForAsr = tempConditionedWav;
-                    }
-
-                    // Step 2: ASR transcription (Local Flagship or Cloud Channel)
-                    _stepIndex.Value = 2;
-                    _progress.Value = 26;
-                    List<SimpleSegment> finalSegs;
-
-                    if (useCloud && cloudProfile is not null)
-                    {
-                        _status.Value = $"{prefix}正在使用云端通道 {cloudProfile.DisplayName.Split('(')[0].Trim()} 转写…";
-                        IAsrChannelProvider provider = State.AsrChannels.Get(cloudProfile.Kind);
-                        string apiKey = await State.Secrets.GetAsrKeyAsync(cloudProfile, cts.Token);
-                        AsrTranscriptionRequest req = State.Recorder.BuildAsrRequest(cloudProfile, apiKey, "file");
-                        var prog = new Progress<AsrBatchProgress>(bp =>
-                        {
-                            UiDispatcher.Post(() =>
-                            {
-                                _progress.Value = 26 + bp.Percent * 0.58;
-                                _status.Value = $"{prefix}{(string.IsNullOrWhiteSpace(bp.Message) ? bp.Stage : bp.Message)}";
-                            });
-                        });
-                        IReadOnlyList<AsrTranscriptSegment> cloudSegs = await provider.TranscribeFileAsync(inputForAsr, req, prog, cts.Token);
-                        finalSegs = cloudSegs.Select(s =>
-                        {
-                            SimpleSegment simple = s.ToSimpleSegment();
-                            if (_usePunctAndGlossary.Value) simple.Text = glossary.Process(simple.Text);
-                            return simple;
-                        }).ToList();
-                        UiDispatcher.Post(() => _preview.Value = finalSegs);
-                    }
-                    else
-                    {
-                        _status.Value = $"{prefix}正在使用本地模型 {localModel!.DisplayName.Split('·')[0].Trim()} 识别…";
-                        var opts = new OfflineTranscriptionOptions(
-                            Language: "auto",
-                            PunctuationRequested: _usePunctAndGlossary.Value && punct is not null,
-                            PunctuationModelDirectory: punct?.Directory,
-                            Hotwords: State.Settings.Hotwords ?? "",
-                            VadProfile: State.Settings.Dsp.VadProfile,
-                            PreferTenVad: State.Settings.Dsp.PreferTenVad,
-                            Glossary: _usePunctAndGlossary.Value ? State.Settings.GetGlossaryPairs() : null);
-
-                        var collected = new List<SimpleSegment>();
-                        var segProg = new Progress<FileSpeechSegment>(seg =>
-                        {
-                            collected.Add(new SimpleSegment
-                            {
-                                StartMs = Math.Max(0, seg.StartSample * 1000 / 16_000),
-                                EndMs = Math.Max(0, seg.EndSample * 1000 / 16_000),
-                                Text = seg.Text
-                            });
-                            double pct = durationSec > 0
-                                ? Math.Clamp(26 + seg.EndSample / (durationSec * 16_000.0) * 58.0, 26, 84)
-                                : 52;
-                            List<SimpleSegment> snap = collected.ToList();
-                            UiDispatcher.Post(() =>
-                            {
-                                _preview.Value = snap;
-                                _progress.Value = pct;
-                                _status.Value = $"{prefix}已识别 {snap.Count} 句…";
-                            });
-                        });
-                        var workProg = new Progress<FileTranscriptionProgress>(wp =>
-                        {
-                            if (wp.Stage == FileTranscriptionStage.LoadModel)
-                                UiDispatcher.Post(() => _status.Value = $"{prefix}正在校验并加载本地旗舰模型…");
-                        });
-
-                        var svc = new FileTranscriptionPreviewService();
-                        FileTranscriptionPreview res = await svc.TranscribeConfiguredAsync(
-                            inputForAsr, localModel.Directory, null, opts, segProg, workProg, cts.Token);
-
-                        finalSegs = res.Segments.Select(s => new SimpleSegment
-                        {
-                            StartMs = Math.Max(0, s.StartSample * 1000 / 16_000),
-                            EndMs = Math.Max(0, s.EndSample * 1000 / 16_000),
-                            Text = s.Text
-                        }).ToList();
-                    }
-
-                    // Step 3: Optional Speaker Diarization (matched against Voiceprint Library) & Optional Archive
-                    _stepIndex.Value = 3;
-                    _progress.Value = 88;
-                    if (spkModel is not null && finalSegs.Count > 0 && finalSegs.All(s => string.IsNullOrWhiteSpace(s.Speaker)))
-                    {
-                        IReadOnlyList<VoiceprintProfile> knownVoices = State.Voiceprints.GetSnapshot();
-                        _status.Value = knownVoices.Count > 0
-                            ? $"{prefix}正在进行声纹聚类并匹配音色库（{knownVoices.Count} 人）…"
-                            : $"{prefix}正在进行本地声纹说话人聚类…";
-                        try
-                        {
-                            List<SimpleSpeakerRunner.SpeakerSegmentTurn> turns = await SimpleSpeakerRunner.RunAsync(
-                                path, spkModel, speakerCount: 0, threshold: 0.55f,
-                                progress: new Progress<string>(msg => UiDispatcher.Post(() => _status.Value = $"{prefix}{msg}")),
-                                cancellationToken: cts.Token,
-                                knownProfiles: knownVoices);
-                            SimpleSpeakerRunner.ApplyToSegments(finalSegs, turns);
-                        }
-                        catch { /* Keep verified transcript even if diarization fails */ }
-                    }
-
-                    _lastSourcePath.Value = path;
-                    _lastDurationSec = durationSec;
-                    _preview.Value = finalSegs;
-
-                    if (_saveToLibrary.Value)
-                    {
-                        string title = Path.GetFileNameWithoutExtension(path);
-                        MeetingMeta meta = State.Store.CreateMeeting(title, path, copyMedia: true, durationSeconds: durationSec, sourceKind: "imported");
-                        State.Store.SaveTranscript(meta, finalSegs);
-                        lastMeta = meta;
-                        _lastCreated.Value = meta;
-                    }
-                    else
-                    {
-                        _lastCreated.Value = null;
-                    }
-                    _progress.Value = 100;
-                }
-                finally
-                {
-                    if (tempConditionedWav is not null) { try { File.Delete(tempConditionedWav); } catch { } }
-                }
-            }
-
-            if (_saveToLibrary.Value)
-            {
-                State.RefreshLibrary();
-                _status.Value = $"批量转写全部完成并归档！共处理 {files.Count} 个文件。";
-                if (lastMeta is not null)
-                {
-                    AppHost.Toast("转写归档完成", $"{lastMeta.Title} 已保存至会议库", ToastTone.Success);
-                    if (files.Count == 1) State.OpenMeeting(lastMeta);
-                }
-            }
-            else
-            {
-                _status.Value = $"转写完成（未入库，共 {_preview.Value.Count} 句）。可直接复制、导出 TXT，或点「整篇 AI 校对」。";
-                AppHost.Toast("转写完成（未入库）", "可直接复制、导出或执行整篇 AI 校对。", ToastTone.Success);
-            }
-        }
-        catch (OperationCanceledException) { _status.Value = "已取消批量转写。"; }
-        catch (Exception ex)
-        {
-            _status.Value = "转写失败：" + ex.Message;
-            AppHost.Toast("转写失败", ex.Message, ToastTone.Danger);
-        }
-        finally
-        {
-            _isBusy.Value = false;
-            if (ReferenceEquals(_cts, cts)) _cts = null;
-            cts.Dispose();
-        }
-    }
-
-    private Task<string?> PreprocessAudioInProcessAsync(string sourcePath, DenoiseMode denoise, CancellationToken ct)
-        => Task.Run<string?>(() =>
-        {
-            using var fs = File.OpenRead(sourcePath);
-            var pcm = new List<float>(16_000 * 60);
-            FfmpegAudioDecoder.Decode(fs, null, block =>
-            {
-                ct.ThrowIfCancellationRequested();
-                for (int i = 0; i < block.Samples.Length; i++)
-                    pcm.Add(block.Samples[i]);
-            }, ct);
-            if (pcm.Count == 0) return null;
-
-            float[] samples = pcm.ToArray();
-            bool didNeural = false;
-
-            if (denoise is DenoiseMode.NeuralDpdfnet or DenoiseMode.NeuralGtcrn or DenoiseMode.Auto)
-            {
-                using OfflineNeuralSpeechDenoiser? neural = OfflineNeuralSpeechDenoiser.TryCreate(
-                    denoise, State.Settings.ModelDir, State.Settings.Dsp.NeuralAttenuationLimitDb);
-                if (neural is not null)
-                {
-                    samples = neural.Denoise(samples, 16_000);
-                    didNeural = true;
-                }
-            }
-
-            bool runAnlmdn = !didNeural && (denoise is DenoiseMode.Anlmdn or DenoiseMode.Auto);
-            if (runAnlmdn || _useAutoEq.Value || _useLoudnorm.Value)
-            {
-                var filterOpts = new AudioFilterOptions(
-                    EnableAnlmdn: runAnlmdn,
-                    EnableClarityEq: false,
-                    EnableLoudnorm: _useLoudnorm.Value,
-                    EnableAutoClarityEq: _useAutoEq.Value);
-                samples = FfmpegAudioFilterGraph.ProcessMono16k(samples, filterOpts, out _);
-            }
-
-            string wavPath = Path.Combine(Path.GetTempPath(), $"opencap_dsp_{Guid.NewGuid():N}.wav");
-            WriteMono16kWav(wavPath, samples);
-            return wavPath;
-        }, ct);
-
-    private static void WriteMono16kWav(string path, float[] samples)
-    {
-        using var fs = File.Create(path);
-        using var bw = new BinaryWriter(fs);
-        int dataBytes = samples.Length * 2;
-        bw.Write("RIFF"u8);
-        bw.Write(36 + dataBytes);
-        bw.Write("WAVE"u8);
-        bw.Write("fmt "u8);
-        bw.Write(16);
-        bw.Write((short)1); // PCM
-        bw.Write((short)1); // Mono
-        bw.Write(16_000);
-        bw.Write(32_000);
-        bw.Write((short)2);
-        bw.Write((short)16);
-        bw.Write("data"u8);
-        bw.Write(dataBytes);
-        for (int i = 0; i < samples.Length; i++)
-        {
-            float s = Math.Clamp(float.IsFinite(samples[i]) ? samples[i] : 0f, -1f, 1f);
-            bw.Write((short)Math.Round(s * 32767f));
-        }
     }
 }

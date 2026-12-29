@@ -20,6 +20,7 @@ public sealed partial class VirtualizedTranscriptEditor : Component
     public string EditingSegmentId { get; set; } = "";
     public string EditDraft { get; set; } = "";
     public bool FollowPlayback { get; set; } = true;
+    public int SeekVersion { get; set; }
     public int Revision { get; set; }
 
     public Action<SimpleSegment, bool>? OnToggleKeep { get; set; }
@@ -36,6 +37,7 @@ public sealed partial class VirtualizedTranscriptEditor : Component
         && string.Equals(EditingSegmentId, o.EditingSegmentId, StringComparison.Ordinal)
         && string.Equals(EditDraft, o.EditDraft, StringComparison.Ordinal)
         && FollowPlayback == o.FollowPlayback
+        && SeekVersion == o.SeekVersion
         && Revision == o.Revision;
 
     protected override void AdoptProps(Component other)
@@ -46,6 +48,7 @@ public sealed partial class VirtualizedTranscriptEditor : Component
         EditingSegmentId = o.EditingSegmentId;
         EditDraft = o.EditDraft;
         FollowPlayback = o.FollowPlayback;
+        SeekVersion = o.SeekVersion;
         Revision = o.Revision;
         OnToggleKeep = o.OnToggleKeep;
         OnSeekToSegment = o.OnSeekToSegment;
@@ -57,10 +60,12 @@ public sealed partial class VirtualizedTranscriptEditor : Component
     }
 
     private readonly ScrollController _scroll = new();
+    private readonly Ref<Element> _repeaterRef = new();
     private readonly Func<object?, object> _itemKey;
     private readonly Func<object?, double> _estimateSize;
     private readonly Func<object?, Node> _itemTemplate;
     private string _lastScrolledActiveId = "";
+    private int _lastSeekVersion = -1;
 
     public VirtualizedTranscriptEditor()
     {
@@ -74,10 +79,62 @@ public sealed partial class VirtualizedTranscriptEditor : Component
         _estimateSize = static item =>
         {
             SimpleSegment s = (SimpleSegment)item!;
-            int lines = Math.Max(1, (s.Text.Length + 38) / 40) + (s.Text.Contains('\n') ? 1 : 0);
-            return 30 + lines * 22;
+            // Estimate weighted display columns (CJK counts ~2x ASCII width) + speaker pill row height when present.
+            int cols = 0;
+            int explicitLines = 1;
+            foreach (char ch in s.Text)
+            {
+                if (ch == '\n') { explicitLines++; cols = 0; continue; }
+                cols += ch > 127 ? 2 : 1;
+            }
+            int wrapped = Math.Max(explicitLines, (int)Math.Ceiling(Math.Max(1, cols) / 56.0));
+            double pillRow = (!string.IsNullOrWhiteSpace(s.Speaker) || !string.IsNullOrWhiteSpace(s.TrackLabel)) ? 22.0 : 0.0;
+            return 18.0 + pillRow + wrapped * 21.0;
         };
         _itemTemplate = RenderRow;
+    }
+
+    protected override void OnMount()
+    {
+        _lastScrolledActiveId = "";
+        _lastSeekVersion = -1;
+    }
+
+    private void ScrollActiveIntoView(int idx, int remainingRetries = 2)
+    {
+        if (idx < 0 || idx >= Segments.Count) return;
+        ItemsRepeater? rep = _scroll.Element?.Owner as ItemsRepeater
+            ?? _repeaterRef.Current?.Owner as ItemsRepeater;
+        if (rep is not null)
+        {
+            rep.JumpToIndex(idx, ScrollAlignment.Center);
+            if (remainingRetries > 0 && Root is not null)
+            {
+                // Variable-height rows may shift slightly once realized and measured around idx.
+                Root.RequestAfterLayout(() =>
+                {
+                    if (!IsMounted || !FollowPlayback) return;
+                    ItemsRepeater? liveRep = _scroll.Element?.Owner as ItemsRepeater
+                        ?? _repeaterRef.Current?.Owner as ItemsRepeater;
+                    if (liveRep is null) return;
+                    double target = Math.Clamp(
+                        liveRep.GetOffsetForIndex(idx, ScrollAlignment.Center),
+                        0,
+                        Math.Max(0, _scroll.MaxOffset.Y));
+                    if (Math.Abs(target - _scroll.OffsetY) > 12.0)
+                        ScrollActiveIntoView(idx, remainingRetries - 1);
+                });
+            }
+            return;
+        }
+
+        // Fallback if repeater ref is not yet realized: defer one frame and retry once.
+        if (remainingRetries > 0)
+            UiDispatcher.Post(() =>
+            {
+                if (IsMounted && FollowPlayback)
+                    ScrollActiveIntoView(idx, remainingRetries - 1);
+            });
     }
 
     private Node RenderRow(object? item)
@@ -209,26 +266,25 @@ public sealed partial class VirtualizedTranscriptEditor : Component
     protected override Node Build()
     {
         _ = Revision;
-        if (FollowPlayback && !string.IsNullOrEmpty(ActiveSegmentId) && ActiveSegmentId != _lastScrolledActiveId)
+        if (FollowPlayback
+            && !string.IsNullOrEmpty(ActiveSegmentId)
+            && (ActiveSegmentId != _lastScrolledActiveId || SeekVersion != _lastSeekVersion))
         {
             _lastScrolledActiveId = ActiveSegmentId;
+            _lastSeekVersion = SeekVersion;
             int idx = -1;
             for (int i = 0; i < Segments.Count; i++)
             {
                 if (Segments[i].Id == ActiveSegmentId) { idx = i; break; }
             }
             if (idx >= 0)
-            {
-                double estY = 0;
-                for (int i = 0; i < idx; i++) estY += _estimateSize(Segments[i]) + 6.0;
-                double targetY = Math.Max(0, estY - 96.0);
-                UiDispatcher.Post(() => _scroll.JumpTo(0, targetY));
-            }
+                UiDispatcher.Post(() => ScrollActiveIntoView(idx));
         }
 
         var list = Segments as System.Collections.IList ?? Segments.ToList();
         return new ItemsRepeater
         {
+            Ref = _repeaterRef,
             Plain = true,
             Class = "flex-1 min-h-0 px-3 py-2",
             ItemsSource = list,

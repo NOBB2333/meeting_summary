@@ -112,6 +112,78 @@ internal sealed class DashScopeWordDto
     [JsonPropertyName("punctuation")] public string? Punctuation { get; set; }
 }
 
+internal sealed class DashScopeUploadPolicyResponse
+{
+    [JsonPropertyName("data")] public DashScopeUploadPolicyData? Data { get; set; }
+}
+
+internal sealed class DashScopeUploadPolicyData
+{
+    [JsonPropertyName("upload_host")] public string? UploadHost { get; set; }
+    [JsonPropertyName("upload_dir")] public string? UploadDir { get; set; }
+    [JsonPropertyName("oss_access_key_id")] public string? OssAccessKeyId { get; set; }
+    [JsonPropertyName("policy")] public string? Policy { get; set; }
+    [JsonPropertyName("signature")] public string? Signature { get; set; }
+    [JsonPropertyName("x_oss_object_acl")] public string? ObjectAcl { get; set; }
+    [JsonPropertyName("x_oss_forbid_overwrite")] public string? ForbidOverwrite { get; set; }
+}
+
+internal sealed class DashScopeAsyncSubmitRequest
+{
+    [JsonPropertyName("model")] public string Model { get; set; } = "paraformer-v2";
+    [JsonPropertyName("input")] public DashScopeAsyncInput Input { get; set; } = new();
+    [JsonPropertyName("parameters")] public DashScopeAsyncParameters Parameters { get; set; } = new();
+}
+
+internal sealed class DashScopeAsyncInput
+{
+    [JsonPropertyName("file_urls")] public List<string> FileUrls { get; set; } = [];
+}
+
+internal sealed class DashScopeAsyncParameters
+{
+    [JsonPropertyName("diarization_enabled")] public bool DiarizationEnabled { get; set; } = true;
+    [JsonPropertyName("language_hints")] public string[]? LanguageHints { get; set; }
+}
+
+internal sealed class DashScopeTaskResponse
+{
+    [JsonPropertyName("request_id")] public string? RequestId { get; set; }
+    [JsonPropertyName("code")] public string? Code { get; set; }
+    [JsonPropertyName("message")] public string? Message { get; set; }
+    [JsonPropertyName("output")] public DashScopeTaskOutput? Output { get; set; }
+}
+
+internal sealed class DashScopeTaskOutput
+{
+    [JsonPropertyName("task_id")] public string? TaskId { get; set; }
+    [JsonPropertyName("task_status")] public string? TaskStatus { get; set; }
+    [JsonPropertyName("code")] public string? Code { get; set; }
+    [JsonPropertyName("message")] public string? Message { get; set; }
+    [JsonPropertyName("results")] public List<DashScopeTaskResultItem>? Results { get; set; }
+}
+
+internal sealed class DashScopeTaskResultItem
+{
+    [JsonPropertyName("file_url")] public string? FileUrl { get; set; }
+    [JsonPropertyName("transcription_url")] public string? TranscriptionUrl { get; set; }
+    [JsonPropertyName("subtask_status")] public string? SubtaskStatus { get; set; }
+    [JsonPropertyName("code")] public string? Code { get; set; }
+    [JsonPropertyName("message")] public string? Message { get; set; }
+}
+
+internal sealed class DashScopeTranscriptionFile
+{
+    [JsonPropertyName("transcripts")] public List<DashScopeTranscriptChannel>? Transcripts { get; set; }
+}
+
+internal sealed class DashScopeTranscriptChannel
+{
+    [JsonPropertyName("channel_id")] public int ChannelId { get; set; }
+    [JsonPropertyName("text")] public string? Text { get; set; }
+    [JsonPropertyName("sentences")] public List<DashScopeSentenceDto>? Sentences { get; set; }
+}
+
 internal sealed class VolcengineStartRequest
 {
     [JsonPropertyName("user")] public VolcengineUserDto User { get; set; } = new();
@@ -261,6 +333,10 @@ internal sealed class DeepgramCloseStreamMessage
 [JsonSerializable(typeof(OpenAiTranscriptionResponse))]
 [JsonSerializable(typeof(DashScopeCommandMessage))]
 [JsonSerializable(typeof(DashScopeEventMessage))]
+[JsonSerializable(typeof(DashScopeUploadPolicyResponse))]
+[JsonSerializable(typeof(DashScopeAsyncSubmitRequest))]
+[JsonSerializable(typeof(DashScopeTaskResponse))]
+[JsonSerializable(typeof(DashScopeTranscriptionFile))]
 [JsonSerializable(typeof(VolcengineStartRequest))]
 [JsonSerializable(typeof(VolcengineHotwordContextDto))]
 [JsonSerializable(typeof(VolcengineServerResponse))]

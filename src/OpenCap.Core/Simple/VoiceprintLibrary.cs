@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace OpenCap.Core.Simple;
@@ -10,6 +12,7 @@ public sealed class VoiceprintProfile
     public float[] Embedding { get; set; } = [];
     public int SampleCount { get; set; } = 1;
     public string ModelId { get; set; } = "";
+    public string ModelSha256 { get; set; } = "";
     public string Note { get; set; } = "";
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.Now;
@@ -46,6 +49,7 @@ public sealed class VoiceprintLibrary
                 Embedding = p.Embedding.ToArray(),
                 SampleCount = p.SampleCount,
                 ModelId = p.ModelId,
+                ModelSha256 = p.ModelSha256,
                 Note = p.Note,
                 CreatedAt = p.CreatedAt,
                 UpdatedAt = p.UpdatedAt
@@ -53,7 +57,51 @@ public sealed class VoiceprintLibrary
         }
     }
 
-    public VoiceprintProfile EnrollOrUpdate(string name, float[] rawEmbedding, string modelId = "", string note = "")
+    private static readonly ConcurrentDictionary<string, (long Size, DateTime WriteUtc, string Sha256)> ModelHashCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Computes and caches a model file's SHA-256 keyed by full path, size, and mtime UTC.</summary>
+    public static string ComputeFileSha256Cached(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return "";
+        try
+        {
+            string full = Path.GetFullPath(path);
+            var info = new FileInfo(full);
+            if (ModelHashCache.TryGetValue(full, out var cached)
+                && cached.Size == info.Length && cached.WriteUtc == info.LastWriteTimeUtc)
+                return cached.Sha256;
+            using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+            byte[] digest = SHA256.HashData(fs);
+            string hex = Convert.ToHexStringLower(digest);
+            ModelHashCache[full] = (info.Length, info.LastWriteTimeUtc, hex);
+            return hex;
+        }
+        catch { return ""; }
+    }
+
+    public static bool IsModelCompatible(string? profileModelId, string? queryModelId)
+    {
+        bool pEmpty = string.IsNullOrWhiteSpace(profileModelId);
+        bool qEmpty = string.IsNullOrWhiteSpace(queryModelId);
+        // Never allow unknown-source profiles to silently blend or match against known models.
+        if (pEmpty && qEmpty) return true;
+        if (pEmpty || qEmpty) return false;
+        return string.Equals(profileModelId!.Trim(), queryModelId!.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsModelIdentityCompatible(string? profileModelId, string? profileSha256, string? queryModelId, string? querySha256)
+    {
+        if (!string.IsNullOrWhiteSpace(querySha256))
+        {
+            if (string.IsNullOrWhiteSpace(profileSha256)) return false;
+            return string.Equals(profileSha256.Trim(), querySha256.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        if (!string.IsNullOrWhiteSpace(profileSha256) && !string.IsNullOrWhiteSpace(queryModelId))
+            return IsModelCompatible(profileModelId, queryModelId);
+        return IsModelCompatible(profileModelId, queryModelId);
+    }
+
+    public VoiceprintProfile EnrollOrUpdate(string name, float[] rawEmbedding, string modelId = "", string note = "", string modelSha256 = "")
     {
         string cleanName = (name ?? "").Trim();
         if (string.IsNullOrEmpty(cleanName))
@@ -70,15 +118,24 @@ public sealed class VoiceprintLibrary
             VoiceprintProfile? existing = _profiles.FirstOrDefault(p =>
                 string.Equals(p.Name, cleanName, StringComparison.OrdinalIgnoreCase));
 
-            if (existing is not null && existing.Embedding.Length == vec.Length)
+            bool sameModel = existing is not null
+                && existing.Embedding.Length == vec.Length
+                && IsModelIdentityCompatible(
+                    existing.ModelId,
+                    existing.ModelSha256,
+                    string.IsNullOrWhiteSpace(modelId) ? existing.ModelId : modelId,
+                    modelSha256);
+
+            if (existing is not null && sameModel)
             {
-                // Running centroid average so multiple enrollments make recognition progressively stronger!
+                // Running centroid average ONLY across compatible embeddings from the same model.
                 float weight = Math.Clamp(1f / (existing.SampleCount + 1), 0.15f, 0.5f);
                 for (int i = 0; i < existing.Embedding.Length; i++)
                     existing.Embedding[i] = existing.Embedding[i] * (1f - weight) + vec[i] * weight;
                 Normalize(existing.Embedding);
                 existing.SampleCount++;
                 if (!string.IsNullOrWhiteSpace(modelId)) existing.ModelId = modelId;
+                if (!string.IsNullOrWhiteSpace(modelSha256)) existing.ModelSha256 = modelSha256;
                 if (!string.IsNullOrWhiteSpace(note)) existing.Note = note;
                 existing.UpdatedAt = DateTimeOffset.Now;
                 SaveLocked();
@@ -87,10 +144,11 @@ public sealed class VoiceprintLibrary
 
             if (existing is not null)
             {
-                // Model embedding dimension changed: replace cleanly
+                // Model or embedding dimension changed: replace cleanly (never mix incompatible spaces).
                 existing.Embedding = vec;
                 existing.SampleCount = 1;
                 existing.ModelId = modelId;
+                existing.ModelSha256 = modelSha256;
                 existing.Note = note;
                 existing.UpdatedAt = DateTimeOffset.Now;
                 SaveLocked();
@@ -103,6 +161,7 @@ public sealed class VoiceprintLibrary
                 Embedding = vec,
                 SampleCount = 1,
                 ModelId = modelId,
+                ModelSha256 = modelSha256,
                 Note = note,
                 CreatedAt = DateTimeOffset.Now,
                 UpdatedAt = DateTimeOffset.Now
@@ -139,35 +198,60 @@ public sealed class VoiceprintLibrary
         }
     }
 
-    public (VoiceprintProfile? Profile, float Similarity) Match(ReadOnlySpan<float> normalizedEmbedding, float threshold = 0.50f)
+    public (VoiceprintProfile? Profile, float Similarity) Match(ReadOnlySpan<float> normalizedEmbedding, float threshold = 0.58f, string? modelId = null)
     {
         lock (_gate)
         {
-            return MatchAgainst(_profiles, normalizedEmbedding, threshold);
+            return MatchAgainst(_profiles, normalizedEmbedding, threshold, modelId);
         }
     }
 
     public static (VoiceprintProfile? Profile, float Similarity) MatchAgainst(
         IReadOnlyList<VoiceprintProfile>? profiles,
         ReadOnlySpan<float> normalizedEmbedding,
-        float threshold = 0.50f)
+        float threshold = 0.50f,
+        string? modelId = null)
+    {
+        (VoiceprintProfile? profile, float bestSim, _) = MatchAgainstWithMargin(
+            profiles, normalizedEmbedding, threshold, minMargin: 0f, modelId: modelId);
+        return (profile, bestSim);
+    }
+
+    public static (VoiceprintProfile? Profile, float Similarity, float Margin) MatchAgainstWithMargin(
+        IReadOnlyList<VoiceprintProfile>? profiles,
+        ReadOnlySpan<float> normalizedEmbedding,
+        float threshold = 0.58f,
+        float minMargin = 0.08f,
+        string? modelId = null,
+        string? modelSha256 = null)
     {
         if (profiles is null || profiles.Count == 0 || normalizedEmbedding.Length == 0)
-            return (null, 0f);
+            return (null, 0f, 0f);
 
         VoiceprintProfile? best = null;
         float bestSim = -1f;
+        float secondSim = -1f;
         foreach (VoiceprintProfile p in profiles)
         {
             if (p.Embedding is null || p.Embedding.Length != normalizedEmbedding.Length) continue;
+            if (!IsModelIdentityCompatible(p.ModelId, p.ModelSha256, modelId, modelSha256)) continue;
             float sim = CosineNormalized(normalizedEmbedding, p.Embedding);
             if (sim > bestSim)
             {
+                secondSim = bestSim;
                 bestSim = sim;
                 best = p;
             }
+            else if (sim > secondSim)
+            {
+                secondSim = sim;
+            }
         }
-        return best is not null && bestSim >= threshold ? (best, bestSim) : (null, Math.Max(0f, bestSim));
+        float margin = secondSim > -0.5f ? bestSim - secondSim : bestSim;
+        bool passMargin = minMargin <= 0f || secondSim <= -0.5f || (bestSim - secondSim) >= minMargin;
+        return best is not null && bestSim >= threshold && passMargin
+            ? (best, bestSim, Math.Max(0f, margin))
+            : (null, Math.Max(0f, bestSim), Math.Max(0f, margin));
     }
 
     public static bool Normalize(float[] vector)

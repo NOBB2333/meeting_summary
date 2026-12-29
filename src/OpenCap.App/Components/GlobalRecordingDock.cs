@@ -32,6 +32,8 @@ public sealed partial class GlobalRecordingDock : Component
         StudioPage page = State.ActivePage.Value;
         string channel = r.ActiveChannelLabel.Value;
         string aec = r.ActiveAecBackend.Value;
+        string sizeText = r.RecordedSizeText.Value;
+        bool isSwitching = r.IsSwitchingPipeline.Value;
         string modeLabel = r.Mode.Value switch
         {
             0 => "全屏录制",
@@ -101,8 +103,9 @@ public sealed partial class GlobalRecordingDock : Component
                         },
                         new Text(isPaused ? "已暂停" : "REC") { Class = "oc-h2 oc-nowrap" },
                         new RecordingTimerLeaf { Engine = r, CssClass = "oc-dock-timer oc-clock-leaf" },
+                        new Badge { Variant = BadgeVariant.Outline, Children = [new Text($"已落盘 {sizeText}")] },
                         new Badge { Variant = BadgeVariant.Outline, Children = [new Text(modeLabel)] },
-                        new Badge { Variant = BadgeVariant.Secondary, Children = [new Text(channel)] },
+                        new Badge { Variant = BadgeVariant.Secondary, Children = [new Text(isSwitching ? "热切中…" : channel)] },
                         new Badge { Variant = BadgeVariant.Outline, Children = [new Text(aec)] }
                     ]
                 },

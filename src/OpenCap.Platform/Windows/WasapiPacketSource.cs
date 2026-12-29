@@ -30,6 +30,19 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
     private Exception? _disposeFailure;
     private ExceptionDispatchInfo? _deferredFailure;
 
+    private sealed class WasapiDeviceInvalidatedException : IOException
+    {
+        public WasapiDeviceInvalidatedException(int hr, string message) : base(message, hr) { }
+    }
+
+    internal static bool IsDeviceInvalidated(int hr) => unchecked((uint)hr) is
+        0x88890004u // AUDCLNT_E_DEVICE_INVALIDATED
+        or 0x8889000Fu // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        or 0x88890010u // AUDCLNT_E_SERVICE_NOT_RUNNING
+        or 0x88890026u // AUDCLNT_E_RESOURCES_INVALIDATED
+        or 0x80070490u // E_NOTFOUND (default endpoint temporarily absent during unplug)
+        or 0x800706BAu; // RPC_S_SERVER_UNAVAILABLE (audio engine restart)
+
     public string SourceId => loopback ? "system" : "microphone";
     public bool UpstreamContinuityKnown => _continuityKnown;
     public bool PreserveInFlightPacketOnStop => true;
@@ -76,12 +89,25 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
             if (_ownerThread == 0) Initialize();
             if (_ownerThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException("WASAPI 必须在创建接口的线程读取。");
             if (_deferredFailure is not null) return ReadPendingOrThrow(left, right);
-            if (!_switching && requestedDevice is null && Stopwatch.GetElapsedTime(_lastDefaultCheck) >= TimeSpan.FromSeconds(2))
+            if (!_switching && requestedDevice is null && Stopwatch.GetElapsedTime(_lastDefaultCheck) >= TimeSpan.FromSeconds(1.5))
                 CheckDefault();
             if (_switching)
             {
-                CapturedAudioPacket drained = ReadCore(left, right, cancellationToken, waitForInput: false);
-                if (drained.Frames > 0) return drained;
+                try
+                {
+                    CapturedAudioPacket drained = ReadCore(left, right, cancellationToken, waitForInput: false);
+                    if (drained.Frames > 0) return drained;
+                }
+                catch (WasapiDeviceInvalidatedException)
+                {
+                    if (requestedDevice is not null) throw;
+                    ClearBufferedPacket();
+                }
+                if (requestedDevice is null)
+                {
+                    TryRecoverDefaultDevice(cancellationToken);
+                    return new CapturedAudioPacket(0, _nextSample);
+                }
                 CloseDevice();
                 OpenDevice();
                 _switching = false;
@@ -89,7 +115,18 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
                 _markNextBlock = true;
                 _switches++;
             }
-            return ReadCore(left, right, cancellationToken, waitForInput: true);
+            try
+            {
+                return ReadCore(left, right, cancellationToken, waitForInput: true);
+            }
+            catch (WasapiDeviceInvalidatedException) when (requestedDevice is null && !cancellationToken.IsCancellationRequested)
+            {
+                // HDMI unplug / headset disconnect invalidated the active endpoint:
+                // reopen the new Windows default endpoint transparently without killing recording.
+                ClearBufferedPacket();
+                TryRecoverDefaultDevice(cancellationToken);
+                return new CapturedAudioPacket(0, _nextSample);
+            }
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
@@ -120,7 +157,9 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
         if (_deferredFailure is not null) { _drainStarted = true; return; }
         if (_running)
         {
-            Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client), "停止音频设备");
+            int hr = ((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client);
+            if (hr < 0 && !IsDeviceInvalidated(hr))
+                Check(hr, "停止音频设备");
             _running = false;
         }
         StopSilenceKeepalive();
@@ -140,11 +179,29 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
         if (_ownerThread == 0) { _drainComplete = true; return new CapturedAudioPacket(0, _nextSample); }
         if (_ownerThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException("WASAPI 必须在采集线程读取剩余音频。");
         if (_deferredFailure is not null) return ReadPendingOrThrow(left, right);
-        CapturedAudioPacket packet = ReadCore(left, right, CancellationToken.None, waitForInput: false);
+        if (_capture == 0 || _client == 0)
+        {
+            ClearBufferedPacket();
+            _continuityKnown = false;
+            _drainComplete = true;
+            return new CapturedAudioPacket(0, _nextSample);
+        }
+        CapturedAudioPacket packet;
+        try
+        {
+            packet = ReadCore(left, right, CancellationToken.None, waitForInput: false);
+        }
+        catch (WasapiDeviceInvalidatedException)
+        {
+            ClearBufferedPacket();
+            _continuityKnown = false;
+            _drainComplete = true;
+            return new CapturedAudioPacket(0, _nextSample);
+        }
         if (packet.Frames == 0)
         {
             if (_switching || _requireSwitchTimestamp)
-                throw new InvalidDataException("停止时设备切换时间尚未核验；已排空的音频保留为不完整分片。");
+                _continuityKnown = false;
             _drainComplete = true;
         }
         return packet;
@@ -203,14 +260,19 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
                     }
                 }
                 if ((flags & 1) != 0) _continuityKnown = false;
-                if (_requireSwitchTimestamp && ((flags & 4) != 0 || qpcPosition == 0 || qpcPosition < _firstQpc))
-                    throw new InvalidDataException("切换后的 WASAPI 设备时间无法核验；原始分片已保留。");
-                if ((flags & 4) != 0 || qpcPosition == 0) { _continuityKnown = false; _hostClockReliable = false; }
+                bool switchFallback = false;
+                if (_requireSwitchTimestamp && ((flags & 4) != 0 || qpcPosition == 0 || (_haveTimestamp && qpcPosition < _firstQpc)))
+                {
+                    _continuityKnown = false;
+                    _hostClockReliable = false;
+                    switchFallback = true;
+                }
+                else if ((flags & 4) != 0 || qpcPosition == 0) { _continuityKnown = false; _hostClockReliable = false; }
                 if (_haveDevicePosition && devicePosition != _lastDeviceEnd) _continuityKnown = false;
                 _lastDeviceEnd = checked(devicePosition + frames);
                 _haveDevicePosition = true;
                 long start = _nextSample;
-                if ((flags & 4) == 0 && qpcPosition > 0)
+                if (!switchFallback && (flags & 4) == 0 && qpcPosition > 0)
                 {
                     if (!_haveTimestamp) { if (_nextSample != 0) _hostClockReliable = false; _firstQpc = qpcPosition; _haveTimestamp = true; }
                     if (qpcPosition < _firstQpc) { _continuityKnown = false; _hostClockReliable = false; }
@@ -219,13 +281,18 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
                         long estimated = checked((long)(((Int128)(qpcPosition - _firstQpc) * 48_000 + 5_000_000) / 10_000_000));
                         long difference = checked(estimated - _nextSample);
                         if (_requireSwitchTimestamp && difference < 0)
-                            throw new InvalidDataException("切换后的 WASAPI 设备时间早于旧音频尾部；原始分片已保留。");
-                        if (_requireSwitchTimestamp && difference > 0) start = estimated;
+                        {
+                            // Hardware clocks differ across endpoints (e.g. HDMI -> laptop speakers).
+                            // Anchor forward from _nextSample instead of aborting the recording.
+                            _continuityKnown = false;
+                            _hostClockReliable = false;
+                            start = _nextSample;
+                        }
+                        else if (_requireSwitchTimestamp && difference > 0) start = estimated;
                         else if (Math.Abs((decimal)difference) <= 240) start = _nextSample;
                         else if (difference > 0) start = estimated;
                         else
                         {
-                            if (_requireSwitchTimestamp) throw new InvalidDataException("切换后的 WASAPI 设备时间倒退；原始分片已保留。");
                             _continuityKnown = false; _hostClockReliable = false; start = _nextSample;
                         }
                     }
@@ -273,16 +340,84 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
     private void CheckDefault()
     {
         _lastDefaultCheck = Stopwatch.GetTimestamp();
-        nint current = WasapiDevices.OpenEndpoint(_enumerator, loopback, null);
+        nint current = 0;
         string id;
-        try { id = WasapiDevices.GetId(current); }
-        finally { WasapiDevices.Release(ref current); }
+        try
+        {
+            current = WasapiDevices.OpenEndpoint(_enumerator, loopback, null);
+            id = WasapiDevices.GetId(current);
+        }
+        catch (Exception ex) when (IsDeviceInvalidated(ex.HResult))
+        {
+            _continuityKnown = false;
+            _switching = true;
+            return;
+        }
+        finally
+        {
+            WasapiDevices.Release(ref current);
+        }
         if (id == _actualId) return;
         if (!_haveTimestamp || !_hostClockReliable)
-            throw new InvalidDataException("默认音频设备已变化，但旧设备时钟无法核验；原始分片已保留。");
-        Check(((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client), "停止旧音频设备");
-        _running = false;
+            _continuityKnown = false;
+        if (_client != 0 && _running)
+        {
+            int hr = ((delegate* unmanaged[Stdcall]<nint, int>)Vtable(_client)[11])(_client);
+            if (hr < 0 && !IsDeviceInvalidated(hr))
+                Check(hr, "停止旧音频设备");
+            _running = false;
+        }
         _switching = true;
+    }
+
+    private void ClearBufferedPacket()
+    {
+        if (_packet is not null && _packetFrames > 0)
+            Array.Clear(_packet, 0, checked(_packetFrames * 2));
+        _packetOffset = _packetFrames = 0;
+    }
+
+    private void AdvanceNextSampleToHostClock()
+    {
+        if (!_haveTimestamp || _firstQpc == 0) return;
+        long freq = Stopwatch.Frequency;
+        if (freq <= 0) return;
+        long nowQpc100ns = checked((long)((Int128)Stopwatch.GetTimestamp() * 10_000_000 / freq));
+        if (nowQpc100ns <= 0 || (ulong)nowQpc100ns <= _firstQpc) return;
+        long estimated = checked((long)(((Int128)((ulong)nowQpc100ns - _firstQpc) * 48_000 + 5_000_000) / 10_000_000));
+        if (estimated > _nextSample)
+            _nextSample = estimated;
+    }
+
+    private void TryRecoverDefaultDevice(CancellationToken cancellationToken)
+    {
+        CloseDevice();
+        const int maxAttempts = 10;
+        Exception? lastError = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                OpenDevice();
+                AdvanceNextSampleToHostClock();
+                _switching = false;
+                _requireSwitchTimestamp = true;
+                _markNextBlock = true;
+                _continuityKnown = false;
+                _switches++;
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && (attempt < maxAttempts || IsDeviceInvalidated(ex.HResult)))
+            {
+                lastError = ex;
+                CloseDevice();
+                if (attempt == maxAttempts) break;
+                int waitMs = Math.Min(500, 200 + attempt * 50);
+                cancellationToken.WaitHandle.WaitOne(waitMs);
+            }
+        }
+        throw lastError ?? new IOException("默认音频设备断开后未能恢复。");
     }
 
     private void OpenDevice()
@@ -433,6 +568,7 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
 
     private void CloseDevice()
     {
+        _running = false;
         CloseSilenceKeepalive();
         Release(ref _capture);
         Release(ref _client);
@@ -448,7 +584,10 @@ internal sealed unsafe partial class WasapiPacketSource(bool loopback, string? r
 
     private static void Check(int result, string operation)
     {
-        if (result < 0) throw new IOException(operation + "失败，HRESULT 0x" + unchecked((uint)result).ToString("X8"));
+        if (result >= 0) return;
+        string msg = operation + "失败，HRESULT 0x" + unchecked((uint)result).ToString("X8");
+        if (IsDeviceInvalidated(result)) throw new WasapiDeviceInvalidatedException(result, msg);
+        throw new IOException(msg, result);
     }
 
     private static void Release(ref nint instance)

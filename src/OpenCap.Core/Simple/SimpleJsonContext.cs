@@ -18,9 +18,15 @@ namespace OpenCap.Core.Simple;
 [JsonSerializable(typeof(List<AsrChannelProfile>))]
 [JsonSerializable(typeof(GlossaryEntry))]
 [JsonSerializable(typeof(List<GlossaryEntry>))]
+[JsonSerializable(typeof(TermProfile))]
+[JsonSerializable(typeof(List<TermProfile>))]
 [JsonSerializable(typeof(DualTrackManifest))]
+[JsonSerializable(typeof(ActiveRecordingState))]
+[JsonSerializable(typeof(ActiveTrackFragment))]
+[JsonSerializable(typeof(List<ActiveTrackFragment>))]
 [JsonSerializable(typeof(TranscriptCorrectionSnapshot))]
 [JsonSerializable(typeof(MeetingMeta))]
+[JsonSerializable(typeof(SimpleSegment))]
 [JsonSerializable(typeof(List<SimpleSegment>))]
 [JsonSerializable(typeof(SimpleSegment[]))]
 [JsonSerializable(typeof(VoiceprintProfile))]
@@ -42,7 +48,25 @@ public partial class SimpleJsonContext : JsonSerializerContext
             new JsonStringEnumConverter<DenoiseMode>(),
             new JsonStringEnumConverter<VadProfile>(),
             new JsonStringEnumConverter<MicSpeakerMode>(),
-            new JsonStringEnumConverter<AsrChannelKind>()
+            new JsonStringEnumConverter<AsrChannelKind>(),
+            new JsonStringEnumConverter<TermMode>()
+        },
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    });
+
+    /// <summary>Single-line UTF-8 context for append-only NDJSON (transcript.jsonl).</summary>
+    public static SimpleJsonContext Compact { get; } = new(new JsonSerializerOptions
+    {
+        WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters =
+        {
+            new JsonStringEnumConverter<DenoiseMode>(),
+            new JsonStringEnumConverter<VadProfile>(),
+            new JsonStringEnumConverter<MicSpeakerMode>(),
+            new JsonStringEnumConverter<AsrChannelKind>(),
+            new JsonStringEnumConverter<TermMode>()
         },
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     });

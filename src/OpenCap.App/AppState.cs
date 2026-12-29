@@ -1,7 +1,10 @@
+using System.Diagnostics;
 using AwA.Arc;
 using AwAUI.Platform;
 using AwAUI.UI;
+using OpenCap.Core.Recording;
 using OpenCap.Core.Simple;
+using OpenCap.Media;
 using OpenCap.Platform;
 using OpenCap.Speech;
 using OpenCap.Speech.Channels;
@@ -147,6 +150,8 @@ public sealed class AppState : IDisposable
     public AppUpdateService Updater { get; }
     public CrossPlatformTrayController Tray { get; }
     public RecordingEngine Recorder { get; }
+    public SpeakerAnalysisCoordinator SpeakerAnalysis { get; }
+    public BatchTranscribeCoordinator BatchTranscribe { get; }
 
     public State<StudioPage> ActivePage { get; } = new(StudioPage.Record);
     public State<bool> RailCollapsed { get; } = new(false);
@@ -161,6 +166,8 @@ public sealed class AppState : IDisposable
     public State<IReadOnlyList<InstalledOfflineModel>> OfflineModels { get; } = new([]);
     public State<IReadOnlyList<InstalledOnlineModel>> OnlineModels { get; } = new([]);
     public State<IReadOnlyList<InstalledSpeakerModels>> SpeakerModels { get; } = new([]);
+    public State<NemotronDiarizationInstall?> NemotronInstall { get; } = new((NemotronDiarizationInstall?)null);
+    public State<VoxLockInstall?> VoxLockInstall { get; } = new((VoxLockInstall?)null);
     public State<IReadOnlyList<InstalledPunctuationModel>> PunctuationModels { get; } = new([]);
     public State<IReadOnlyList<InstalledAuxiliaryModel>> AuxiliaryModels { get; } = new([]);
 
@@ -218,15 +225,26 @@ public sealed class AppState : IDisposable
             onMeetingSaved: RefreshLibrary,
             onRecordingVisualState: (rec, paused, timer) => Tray.UpdateState(rec, paused, timer));
 
+        SpeakerAnalysis = new SpeakerAnalysisCoordinator(Store, RefreshLibrary);
+        BatchTranscribe = new BatchTranscribeCoordinator(
+            Settings,
+            Store,
+            AsrChannels,
+            Secrets,
+            Voiceprints,
+            buildAsrRequest: (prof, apiKey, mode) => Recorder.BuildAsrRequest(prof, apiKey, mode),
+            onLibraryChanged: RefreshLibrary);
+
         Tray.UpdateHotkeys(Settings.HotkeyRecord, Settings.HotkeyPause);
         IsDark.Value = AppThemeController.ParseAppearance(Settings.Theme) == ArcAppearance.Dark;
         AppThemeController.ThemeChanged += OnThemeChanged;
         AppHost.HostAttached += OnHostAttached;
 
-        // Kick off lightweight disk catalog scan off the UI thread (zero Keychain popups, zero ONNX model preloading!).
+        // Kick off lightweight disk catalog scan & crash recovery off the UI thread (zero Keychain popups, zero ONNX model preloading!).
         _ = Task.Run(async () =>
         {
             try { await Secrets.InitializeAndMigrateAsync(Settings); } catch { }
+            try { await RecoverIncompleteMeetingsAsync(); } catch { }
             await RefreshModelCatalogAsync();
             RefreshLibrary();
             Updater.ScheduleStartupCheck();
@@ -262,6 +280,8 @@ public sealed class AppState : IDisposable
             IReadOnlyList<InstalledOfflineModel> offline = InstalledOfflineModelCatalog.FindKnownLocations(requireVad: false);
             IReadOnlyList<InstalledOnlineModel> online = InstalledOnlineModelCatalog.FindKnownLocations();
             IReadOnlyList<InstalledSpeakerModels> speakers = OfflineSpeakerAnalyzer.FindKnownLocations();
+            NemotronDiarizationInstall? nemotron = NemotronDiarizationRunner.FindLocalInstall(Settings.ModelDir);
+            VoxLockInstall? voxLock = VoxLockOverlapSeparator.FindLocalInstall(Settings.ModelDir);
             IReadOnlyList<InstalledPunctuationModel> punct = OfflinePunctuation.FindKnownLocations();
             IReadOnlyList<InstalledAuxiliaryModel> aux = AuxiliaryModelCatalog.FindKnownLocations(Settings.ModelDir);
 
@@ -274,6 +294,8 @@ public sealed class AppState : IDisposable
                     OfflineModels.Value = offline;
                     OnlineModels.Value = online;
                     SpeakerModels.Value = speakers;
+                    NemotronInstall.Value = nemotron;
+                    VoxLockInstall.Value = voxLock;
                     PunctuationModels.Value = punct;
                     AuxiliaryModels.Value = aux;
                 });
@@ -323,6 +345,115 @@ public sealed class AppState : IDisposable
         ActivePage.Value = StudioPage.Transcribe;
     }
 
+    private async Task RecoverIncompleteMeetingsAsync()
+    {
+        if (_disposed) return;
+        var callbacks = new MeetingRecoveryCallbacks(
+            RecoverVideoFragment: static async (src, dst, ct) =>
+            {
+                try
+                {
+                    await using var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    await using var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
+                    var remuxer = new FfmpegRecordingFragmentRemuxer();
+                    RecordingRemuxResult res = remuxer.Remux(input, output, ct);
+                    return res.VideoPackets > 0;
+                }
+                catch
+                {
+                    return await TryFfmpegRescueCopyAsync(src, dst, videoOnly: true, ct).ConfigureAwait(false);
+                }
+            },
+            RecoverAudioFragment: static async (src, dst, ct) =>
+            {
+                try
+                {
+                    await using var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    await using var output = new FileStream(dst, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                    var finalizer = new FfmpegAacM4aFinalizer();
+                    return finalizer.Remux(input, output, ct) > 0;
+                }
+                catch
+                {
+                    return await TryFfmpegRescueCopyAsync(src, dst, videoOnly: false, ct).ConfigureAwait(false);
+                }
+            },
+            ConcatMedia: static async (inputs, dst, ct) =>
+            {
+                if (!FfmpegCli.IsAvailable) return false;
+                try { await FfmpegCli.ConcatMediaAsync(inputs.ToList(), dst, ct).ConfigureAwait(false); return true; }
+                catch { return false; }
+            },
+            MixAudio: static async (sys, mic, dst, ct) =>
+            {
+                if (!FfmpegCli.IsAvailable) return false;
+                try { await FfmpegCli.MixAudioAsync(sys, mic, dst, offsetMs: 0, ct: ct).ConfigureAwait(false); return true; }
+                catch { return false; }
+            },
+            MuxVideoAudio: static async (vid, aud, dst, ct) =>
+            {
+                if (!FfmpegCli.IsAvailable) return false;
+                try { await FfmpegCli.MuxVideoAudioAsync(vid, aud, dst, ct).ConfigureAwait(false); return true; }
+                catch { return false; }
+            },
+            ProbeDuration: static async (media, ct) =>
+            {
+                if (!FfmpegCli.IsAvailable) return 0;
+                return (await FfmpegCli.ProbeAsync(media, ct).ConfigureAwait(false)).DurationSeconds;
+            },
+            IsProcessAlive: IsOpenCapProcessAlive);
+
+        List<RecoveredMeetingInfo> recovered = await Store.RecoverIncompleteRecordingsAsync(callbacks).ConfigureAwait(false);
+        if (recovered.Count > 0)
+        {
+            string summary = recovered.Count == 1
+                ? $"已自动恢复未完成录制「{recovered[0].Meta.Title}」（{recovered[0].SegmentCount} 句字幕）"
+                : $"已自动恢复 {recovered.Count} 场未完成录制与增量字幕";
+            AppHost.Toast("检测到未完成录制并已恢复", summary, ToastTone.Info);
+        }
+    }
+
+    private static bool IsOpenCapProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        if (pid == Environment.ProcessId) return true;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited && proc.ProcessName.Contains("OpenCap", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static async Task<bool> TryFfmpegRescueCopyAsync(string src, string dst, bool videoOnly, CancellationToken ct)
+    {
+        string? ffmpeg = FfmpegCli.FindFfmpeg();
+        if (string.IsNullOrWhiteSpace(ffmpeg)) return false;
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = ffmpeg,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            string[] args = videoOnly
+                ? ["-y", "-v", "error", "-fflags", "+discardcorrupt", "-i", src, "-an", "-c", "copy", "-movflags", "+faststart", dst]
+                : ["-y", "-v", "error", "-fflags", "+discardcorrupt", "-i", src, "-vn", "-c", "copy", "-movflags", "+faststart", dst];
+            foreach (string a in args) proc.StartInfo.ArgumentList.Add(a);
+            proc.Start();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            _ = await errTask.ConfigureAwait(false);
+            return proc.ExitCode == 0 && File.Exists(dst) && new FileInfo(dst).Length > 0;
+        }
+        catch { return false; }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -331,8 +462,11 @@ public sealed class AppState : IDisposable
         AppHost.HostAttached -= OnHostAttached;
         Updater.Dispose();
         Tray.Dispose();
+        SpeakerAnalysis.Dispose();
+        BatchTranscribe.Dispose();
         Recorder.Dispose();
         Capture.Dispose();
         Search.Dispose();
+        AppSettings.FlushPendingSaves();
     }
 }

@@ -307,7 +307,7 @@ public sealed class AppUpdateService : IDisposable
         string ver = LatestVersion.Peek();
         if (string.IsNullOrWhiteSpace(ver)) return;
         _settings.SkippedUpdateVersion = ver;
-        _settings.Save();
+        _ = _settings.SaveAsync();
         HasUpdateBadge.Value = false;
         Status.Value = AppUpdateStatus.Idle;
         StatusMessage.Value = $"已跳过 v{ver}（不再启动提醒，点「检查更新」仍可下载）";

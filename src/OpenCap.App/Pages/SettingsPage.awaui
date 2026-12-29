@@ -89,7 +89,7 @@
                     <div class="oc-row">
                         <div class="oc-col-tight oc-grow">
                             <text class="oc-h1">本地模型仓库</text>
-                            <text class="oc-caption">新手只需保留带「★ 强烈推荐 / ★ 必装」的模型即可，其余按需选装。</text>
+                            <text class="oc-caption">新用户直接按下方「新用户满血推荐清单」下载即可，默认安装包不内置大模型与第三方运行时。</text>
                         </div>
                         @if (aux.Count < 3)
                         {
@@ -106,6 +106,17 @@
                             <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
                             <text>打开目录</text>
                         </Button>
+                    </div>
+
+                    <div class="oc-guide-card">
+                        <div class="oc-row-wrap">
+                            <Badge Variant="BadgeVariant.Success">新用户满血推荐清单（约 850 MB 全套）</Badge>
+                            <text class="oc-caption">开箱即用的最优组合，兼顾中文高准确率、低占用与多人重叠识别：</text>
+                        </div>
+                        <text class="oc-caption">① FireRedASR2 CTC (~520 MB · 旗舰离线定稿) + ② Zipformer 中文增强 (~168 MB · 实时流式草稿)</text>
+                        <text class="oc-caption">③ TEN-VAD (0.3 MB) + ④ DPDFNet (9.8 MB) + ⑤ 3D-Speaker CAM++ 中文声纹 (~28 MB · 音色库匹配)</text>
+                        <text class="oc-caption">⑥ 核心外置推荐：NVIDIA Nemotron-3-Diarization (~115 MB · Apache-2.0，实时 + 重叠增强；见下方卡片安装)</text>
+                        <text class="oc-caption">⑦ 可选外置：VoxLock INT8 (~69 MB · 仅在重叠时间窗口按需剥离说话人，干净单人段零改动)</text>
                     </div>
 
                     <div class="oc-row">
@@ -261,6 +272,72 @@
                                 <text>下载</text>
                             </Button>
                         }
+                    </div>
+                </div>
+
+                @{
+                    NemotronDiarizationInstall? nemoInstall = State.NemotronInstall.Value;
+                    VoxLockInstall? voxInstall = State.VoxLockInstall.Value;
+                    string nemoTargetDir = Path.Combine(cfg.ModelDir, "diarization", "nemo");
+                    string voxTargetDir = Path.Combine(cfg.ModelDir, "separation", "voxlock", "sherpa-onnx-voxlock-int8");
+                }
+                <div class="oc-set-section">
+                    <div class="oc-row">
+                        <div class="oc-col-tight oc-grow">
+                            <text class="oc-h2">高精外置扩展插件（默认安装包不捆绑 · 按需本地放置）</text>
+                            <text class="oc-caption">保持默认安装包精简与合规；放置完成后点右上角「重新扫描」即可生效。</text>
+                        </div>
+                        <Badge Variant="BadgeVariant.Outline">已装 @((nemoInstall is not null ? 1 : 0) + (voxInstall is not null ? 1 : 0))/2</Badge>
+                    </div>
+
+                    <div class="@(nemoInstall is not null ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                        <div class="oc-col-tight oc-grow min-w-0">
+                            <div class="oc-row-wrap">
+                                <text class="oc-h2">★ 核心推荐 · NVIDIA Nemotron-3-Diarization (~115 MB · Apache-2.0)</text>
+                                <Badge Variant="@(nemoInstall is not null ? BadgeVariant.Success : BadgeVariant.Warning)">
+                                    @(nemoInstall is not null ? "已安装 ✓" : "未安装")
+                                </Badge>
+                            </div>
+                            <text class="oc-caption">Sortformer V3（8 槽位 / 10ms 重叠检测），支持实时流式与离线高精说话人分析。需放置 nemo_speech_asr_c.dll + Nemotron-3-Diarization.q8_0.gguf。</text>
+                            <text class="oc-caption oc-mono oc-truncate">@($"安装路径：{nemoTargetDir}")</text>
+                        </div>
+                        <div class="oc-row-wrap shrink-0">
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync("https://github.com/NVIDIA/NeMo-Speech.cpp/releases"))">
+                                <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                                <text>运行时</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync("https://huggingface.co/nvidia/Nemotron-3-Diarization"))">
+                                <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                                <text>模型</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(nemoInstall is not null ? Path.GetDirectoryName(nemoInstall.ModelPath)! : cfg.ModelDir, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>目录</text>
+                            </Button>
+                        </div>
+                    </div>
+
+                    <div class="@(voxInstall is not null ? "oc-model-row oc-model-row-active" : "oc-model-row")">
+                        <div class="oc-col-tight oc-grow min-w-0">
+                            <div class="oc-row-wrap">
+                                <text class="oc-h2">可选增强 · VoxLock INT8 重叠目标说话人剥离 (~69 MB)</text>
+                                <Badge Variant="@(voxInstall is not null ? BadgeVariant.Success : BadgeVariant.Outline)">
+                                    @(voxInstall is not null ? "已安装 ✓" : "未安装")
+                                </Badge>
+                            </div>
+                            <text class="oc-caption">仅在 NVIDIA Nemotron-3-Diarization 检出重叠说话窗口时按需剥离并转写（绝不修改干净单人段或物理双轨），含 enroll.onnx + chunk_int8.onnx。</text>
+                            <text class="oc-caption oc-mono oc-truncate">@($"安装路径：{voxTargetDir}")</text>
+                        </div>
+                        <div class="oc-row-wrap shrink-0">
+                            <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync("https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/sherpa-onnx-voxlock-int8.tar.bz2"))">
+                                <Icon Document="@ArcIcons.Download" Size="13px" />
+                                <text>下载压缩包</text>
+                            </Button>
+                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = AppHost.OpenPathAsync(voxInstall is not null ? voxInstall.Directory : cfg.ModelDir, revealInFileManager: true))">
+                                <Icon Document="@ArcIcons.FolderOpen" Size="13px" />
+                                <text>目录</text>
+                            </Button>
+                        </div>
                     </div>
                 </div>
             }
@@ -498,8 +575,9 @@
                             <text class="oc-caption">系统声音增益（100%–300%）</text>
                             <Select Size="ControlSize.Small" Options="@_gainOptions" Value="@ClosestGain(cfg.SystemAudioGain)" ValueChanged="@OnGainChanged" />
                         </div>
-                        <div class="oc-col-tight justify-end">
-                            <Switch Label="双轨独立备份（tracks/system.m4a &amp; microphone.m4a）" Checked="@cfg.SaveSeparateAudio" CheckedChanged="@(v => { cfg.SaveSeparateAudio = v; cfg.Save(); _rev.Value++; })" />
+                        <div class="oc-col-tight justify-end gap-1.5">
+                            <Switch Label="保留分析用独立双轨（推荐开 · 说话人分人依赖）" Checked="@cfg.RetainAnalysisTracks" CheckedChanged="@(v => { cfg.RetainAnalysisTracks = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
+                            <Switch Label="导出时附带独立双轨备份" Checked="@cfg.SaveSeparateAudio" CheckedChanged="@(v => { cfg.SaveSeparateAudio = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                         </div>
                     </div>
                 </div>
@@ -516,23 +594,23 @@
                     <div class="oc-form-grid-2">
                         <div class="oc-col-tight">
                             <text class="oc-caption">实时录制降噪引擎</text>
-                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.LiveDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.LiveDenoiseMode = m; cfg.Save(); _rev.Value++; } })" />
+                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.LiveDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.LiveDenoiseMode = m; _ = cfg.SaveAsync(); _rev.Value++; } })" />
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">文件转写默认降噪引擎</text>
-                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.FileDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.FileDenoiseMode = m; cfg.Save(); _rev.Value++; } })" />
+                            <Select Size="ControlSize.Small" Options="@_denoiseOptions" Value="@dsp.FileDenoiseMode.ToString()" ValueChanged="@(v => { if (Enum.TryParse(v, out DenoiseMode m)) { dsp.FileDenoiseMode = m; _ = cfg.SaveAsync(); _rev.Value++; } })" />
                         </div>
                     </div>
                     <div class="oc-form-grid-2">
                         <div class="oc-col-tight">
                             <text class="oc-caption">神经降噪最大衰减上限 (dB)</text>
                             <NumberField Value="@dsp.NeuralAttenuationLimitDb"
-                                         ValueChanged="@(v => { dsp.NeuralAttenuationLimitDb = (float)Math.Clamp(v, 3, 30); cfg.Save(); _rev.Value++; })"
+                                         ValueChanged="@(v => { dsp.NeuralAttenuationLimitDb = (float)Math.Clamp(v, 3, 30); _ = cfg.SaveAsync(); _rev.Value++; })"
                                          Min="3" Max="30" Step="1" ShowSteppers="true" Size="ControlSize.Small" />
                         </div>
                         <div class="oc-col-tight justify-end gap-2">
-                            <Switch Label="闷声自动清晰均衡 (Auto Clarity EQ)" Checked="@dsp.EnableAutoClarityEq" CheckedChanged="@(v => { dsp.EnableAutoClarityEq = v; cfg.Save(); _rev.Value++; })" />
-                            <Switch Label="响度归一化 (loudnorm -16 LUFS)" Checked="@dsp.EnableLoudnorm" CheckedChanged="@(v => { dsp.EnableLoudnorm = v; cfg.Save(); _rev.Value++; })" />
+                            <Switch Label="闷声自动清晰均衡 (Auto Clarity EQ)" Checked="@dsp.EnableAutoClarityEq" CheckedChanged="@(v => { dsp.EnableAutoClarityEq = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
+                            <Switch Label="响度归一化 (loudnorm -16 LUFS)" Checked="@dsp.EnableLoudnorm" CheckedChanged="@(v => { dsp.EnableLoudnorm = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                         </div>
                     </div>
                 </div>
@@ -555,7 +633,7 @@
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">本地用户默认称呼</text>
-                            <Input Value="@cfg.LocalUserSpeakerName" ValueChanged="@(v => { cfg.LocalUserSpeakerName = v; cfg.Save(); })" Placeholder="我" Size="ControlSize.Small" />
+                            <Input Value="@cfg.LocalUserSpeakerName" ValueChanged="@(v => { cfg.LocalUserSpeakerName = v; _ = cfg.SaveAsync(); })" Placeholder="我" Size="ControlSize.Small" />
                         </div>
                     </div>
                 </div>
@@ -564,7 +642,7 @@
                     <text class="oc-h1">可选本地音频增强插件槽（IAudioEnhancementPlugin）</text>
                     <text class="oc-caption">OpenCap 严格遵守开源合规，不内置任何专有第三方动态库；如有本地自有 DSP 插件库，可在此显式指向。</text>
                     <div class="oc-row">
-                        <Input Value="@dsp.LocalPluginLibraryPath" ValueChanged="@(v => { dsp.LocalPluginLibraryPath = v; cfg.Save(); })" Placeholder="留空以使用内置开源 DSP 管线…" Size="ControlSize.Small" Class="flex-1" />
+                        <Input Value="@dsp.LocalPluginLibraryPath" ValueChanged="@(v => { dsp.LocalPluginLibraryPath = v; _ = cfg.SaveAsync(); })" Placeholder="留空以使用内置开源 DSP 管线…" Size="ControlSize.Small" Class="flex-1" />
                         <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickPluginPathAsync())">
                             <text>浏览</text>
                         </Button>
@@ -617,18 +695,18 @@
                     <div class="oc-form-grid-2">
                         <div class="oc-col-tight">
                             <text class="oc-caption">配置名称</text>
-                            <Input Value="@activeAi.Name" ValueChanged="@(v => { activeAi.Name = v; cfg.Save(); })" Size="ControlSize.Small" />
+                            <Input Value="@activeAi.Name" ValueChanged="@(v => { activeAi.Name = v; _ = cfg.SaveAsync(); })" Size="ControlSize.Small" />
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">协议</text>
-                            <Select Size="ControlSize.Small" Options="@_aiProtocolOptions" Value="@activeAi.Protocol" ValueChanged="@(v => { activeAi.Protocol = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); _rev.Value++; })" />
+                            <Select Size="ControlSize.Small" Options="@_aiProtocolOptions" Value="@activeAi.Protocol" ValueChanged="@(v => { activeAi.Protocol = v; cfg.SyncLegacyAiFields(activeAi); _ = cfg.SaveAsync(); _rev.Value++; })" />
                         </div>
                     </div>
 
                     <div class="oc-form-grid-2">
                         <div class="oc-col-tight">
                             <text class="oc-caption">基础 URL（远程需 HTTPS，本机允许 HTTP）</text>
-                            <Input Value="@activeAi.BaseUrl" ValueChanged="@(v => { activeAi.BaseUrl = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); })" Placeholder="https://api.openai.com/v1 或自定义兼容地址" Size="ControlSize.Small" />
+                            <Input Value="@activeAi.BaseUrl" ValueChanged="@(v => { activeAi.BaseUrl = v; cfg.SyncLegacyAiFields(activeAi); _ = cfg.SaveAsync(); })" Placeholder="https://api.openai.com/v1 或自定义兼容地址" Size="ControlSize.Small" />
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">API Key（OS 安全凭据库）</text>
@@ -642,9 +720,9 @@
                             <div class="oc-row">
                                 @if (modelSelectOpts.Length > 0)
                                 {
-                                    <Select Size="ControlSize.Small" Options="@modelSelectOpts" Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); _rev.Value++; })" Class="flex-1" />
+                                    <Select Size="ControlSize.Small" Options="@modelSelectOpts" Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); _ = cfg.SaveAsync(); _rev.Value++; })" Class="flex-1" />
                                 }
-                                <Input Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); cfg.Save(); })" Placeholder="填写模型 ID 或点击右侧拉取 /models" Size="ControlSize.Small" Class="flex-1" />
+                                <Input Value="@activeAi.Model" ValueChanged="@(v => { activeAi.Model = v; cfg.SyncLegacyAiFields(activeAi); _ = cfg.SaveAsync(); })" Placeholder="填写模型 ID 或点击右侧拉取 /models" Size="ControlSize.Small" Class="flex-1" />
                                 <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="@_fetchingModels.Value" IsLoading="@_fetchingModels.Value" OnClick="@(e => _ = FetchRemoteModelsAsync(cfg, activeAi))">
                                     <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
                                     <text>拉取 /models</text>
@@ -660,7 +738,7 @@
 
                     <div class="oc-col-tight">
                         <text class="oc-caption">自定义纪要提示词模板（可选）</text>
-                        <Textarea Value="@cfg.AiTemplate" ValueChanged="@(v => { cfg.AiTemplate = v; cfg.Save(); })" Placeholder="## 会议结论&#10;## 待办事项（负责人 + 截止时间）" Rows="3" />
+                        <Textarea Value="@cfg.AiTemplate" ValueChanged="@(v => { cfg.AiTemplate = v; _ = cfg.SaveAsync(); })" Placeholder="## 会议结论&#10;## 待办事项（负责人 + 截止时间）" Rows="3" />
                     </div>
                 </div>
 
@@ -677,7 +755,7 @@
 
                     <Switch Label="我已知悉并授权：仅在显式选择「云端通道」时，才将音频流发送至所配置的云端 ASR 服务"
                             Checked="@cfg.CloudAsrConsentGranted"
-                            CheckedChanged="@(v => { cfg.CloudAsrConsentGranted = v; cfg.Save(); State.Recorder.UpdateLiveStatusText(); _rev.Value++; })" />
+                            CheckedChanged="@(v => { cfg.CloudAsrConsentGranted = v; _ = cfg.SaveAsync(); State.Recorder.UpdateLiveStatusText(); _rev.Value++; })" />
 
                     <div class="oc-row">
                         <Select Size="ControlSize.Small" Options="@cloudSelectOpts" Value="@activeCloud.Id" ValueChanged="@(v => SelectCloudChannel(cfg, v))" Class="flex-1" />
@@ -690,11 +768,11 @@
                     <div class="oc-form-grid-2">
                         <div class="oc-col-tight">
                             <text class="oc-caption">Endpoint URL</text>
-                            <Input Value="@activeCloud.EndpointUrl" ValueChanged="@(v => { activeCloud.EndpointUrl = v; cfg.Save(); })" Size="ControlSize.Small" />
+                            <Input Value="@activeCloud.EndpointUrl" ValueChanged="@(v => { activeCloud.EndpointUrl = v; _ = cfg.SaveAsync(); })" Size="ControlSize.Small" />
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">Model ID</text>
-                            <Input Value="@activeCloud.ModelId" ValueChanged="@(v => { activeCloud.ModelId = v; cfg.Save(); })" Size="ControlSize.Small" />
+                            <Input Value="@activeCloud.ModelId" ValueChanged="@(v => { activeCloud.ModelId = v; _ = cfg.SaveAsync(); })" Size="ControlSize.Small" />
                         </div>
                     </div>
 
@@ -708,15 +786,15 @@
                             <div class="oc-col-tight">
                                 <text class="oc-caption">火山引擎 AppID / ResourceID</text>
                                 <div class="oc-row">
-                                    <Input Value="@activeCloud.AppId" ValueChanged="@(v => { activeCloud.AppId = v; cfg.Save(); })" Placeholder="AppID" Size="ControlSize.Small" Class="flex-1" />
-                                    <Input Value="@activeCloud.ResourceId" ValueChanged="@(v => { activeCloud.ResourceId = v; cfg.Save(); })" Placeholder="volc.bigasr.sauc.duration" Size="ControlSize.Small" Class="flex-1" />
+                                    <Input Value="@activeCloud.AppId" ValueChanged="@(v => { activeCloud.AppId = v; _ = cfg.SaveAsync(); })" Placeholder="AppID" Size="ControlSize.Small" Class="flex-1" />
+                                    <Input Value="@activeCloud.ResourceId" ValueChanged="@(v => { activeCloud.ResourceId = v; _ = cfg.SaveAsync(); })" Placeholder="volc.bigasr.sauc.duration" Size="ControlSize.Small" Class="flex-1" />
                                 </div>
                             </div>
                         }
                         else
                         {
                             <div class="oc-col-tight justify-end">
-                                <Switch Label="云端失败时自动回退至本地旗舰模型" Checked="@activeCloud.FallbackToLocalOnError" CheckedChanged="@(v => { activeCloud.FallbackToLocalOnError = v; cfg.Save(); _rev.Value++; })" />
+                                <Switch Label="云端失败时自动回退至本地旗舰模型" Checked="@activeCloud.FallbackToLocalOnError" CheckedChanged="@(v => { activeCloud.FallbackToLocalOnError = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                             </div>
                         }
                     </div>
@@ -727,17 +805,59 @@
                     }
                 </div>
 
+                @{
+                    TermProfile activeTerm = cfg.EnsureActiveTermProfile();
+                    List<SelectOption> termOpts = cfg.TermProfiles
+                        .Select(p => new SelectOption(p.Id, $"{p.Name} ({p.Entries.Count} 条)"))
+                        .ToList();
+                }
                 <div class="oc-set-section">
-                    <text class="oc-h1">热词、术语纠错表与自动校对</text>
+                    <div class="oc-row justify-between flex-wrap gap-2">
+                        <text class="oc-h1">多场景热词、修正词表与自动校对</text>
+                        <div class="oc-row-tight">
+                            <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => AddTermProfile(cfg))">
+                                <Icon Document="@ArcIcons.Plus" Size="13px" />
+                                <text>新建场景</text>
+                            </Button>
+                            @if (cfg.TermProfiles.Count > 1)
+                            {
+                                <Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => DeleteTermProfile(cfg, activeTerm))">
+                                    <Icon Document="@ArcIcons.Trash2" Size="13px" />
+                                    <text>删除场景</text>
+                                </Button>
+                            }
+                        </div>
+                    </div>
+                    <div class="oc-form-grid-2">
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">当前修正词场景（首页可一键切换）</text>
+                            <Select Size="ControlSize.Small"
+                                    Options="@termOpts"
+                                    Value="@activeTerm.Id"
+                                    ValueChanged="@(id => SelectTermProfile(cfg, id))" />
+                        </div>
+                        <div class="oc-col-tight">
+                            <text class="oc-caption">场景名称</text>
+                            <Input Value="@activeTerm.Name"
+                                   ValueChanged="@(v => { activeTerm.Name = v; SaveAndApplyHw(); })"
+                                   Placeholder="例如：研发周会 / 客户A / 董事会"
+                                   Size="ControlSize.Small" />
+                        </div>
+                    </div>
                     <div class="oc-col-tight">
-                        <text class="oc-caption">热词词表（逗号分隔，用于实时识别与 AI 校对）</text>
+                        <text class="oc-caption">本场景专属热词（支持逗号/顿号/斜杠分隔，自动与通用热词合并传入 ASR 热词与 AI 校对；CI/CD、A/B 等缩写不会被拆分）</text>
+                        <Input Value="@activeTerm.Hotwords" ValueChanged="@(v => { activeTerm.Hotwords = v; SaveAndApplyHw(); })" Placeholder="张三、李四、Q4 OKR、品牌A/品牌B" Size="ControlSize.Small" />
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">通用热词兜底（所有场景都会生效）</text>
                         <Input Value="@cfg.Hotwords" ValueChanged="@(v => { cfg.Hotwords = v; SaveAndApplyHw(); })" Placeholder="OpenCap,AwAUI,季度复盘" Size="ControlSize.Small" />
                     </div>
                     <div class="oc-col-tight">
-                        <text class="oc-caption">确定性术语纠错表（每行一条：错词 => 正词，实时与离线全通道生效）</text>
-                        <Textarea Value="@_glossaryDraft.Value" ValueChanged="@OnGlossaryChanged" Placeholder="阿瓦UI => AwAUI&#10;开普 => OpenCap" Rows="4" />
+                        <text class="oc-caption">本场景修正词表（精确替换实时生效 · hint 热词仅 Zipformer/Qwen3/FunASR-Nano 且重开生效 · ctx 与自动 AI 校对在停止后整篇执行）</text>
+                        <Textarea Value="@_glossaryDraft.Value" ValueChanged="@OnGlossaryChanged" Placeholder="阿瓦UI|啊瓦UI => AwAUI  （精确替换，实时生效）&#10;hint: 部门名、人名、产品名  （直接写词不带 => 也会按 hint 保存）&#10;ctx: 易混缩写、定制品  （仅用于停止后或手动 AI 上下文纠偏）&#10;ctx: 开普|开帽 => OpenCap" Rows="6" />
+                        <text class="oc-caption">建议按客户/项目新建独立场景（保持「通用会议」干净）；直接粘贴 `词A、词B` 或 `品牌A/品牌B` 不会再被丢弃，会自动解析为 `hint:` 提示词。</text>
                     </div>
-                    <Switch Label="停止录制后自动执行全文上下文 AI 校对" Checked="@cfg.AutoAiCorrectionAfterStop" CheckedChanged="@(v => { cfg.AutoAiCorrectionAfterStop = v; cfg.Save(); _rev.Value++; })" />
+                    <Switch Label="停止录制后自动执行全文上下文 AI 校对（含本场景上下文提示词）" Checked="@cfg.AutoAiCorrectionAfterStop" CheckedChanged="@(v => { cfg.AutoAiCorrectionAfterStop = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                 </div>
             }
             else if (tab == "record")
@@ -755,12 +875,12 @@
                         </div>
                         <div class="oc-col-tight">
                             <text class="oc-caption">默认帧率画质预设</text>
-                            <Select Size="ControlSize.Small" Options="@_qualityOptions" Value="@cfg.QualityPreset" ValueChanged="@(v => { cfg.QualityPreset = v; cfg.Fps = v == "compact" ? 10 : v == "quality" ? 30 : 15; cfg.Save(); _rev.Value++; })" />
+                            <Select Size="ControlSize.Small" Options="@_qualityOptions" Value="@cfg.QualityPreset" ValueChanged="@(v => { cfg.QualityPreset = v; cfg.Fps = v == "compact" ? 10 : v == "quality" ? 30 : 15; _ = cfg.SaveAsync(); _rev.Value++; })" />
                         </div>
                     </div>
                     <div class="oc-col-tight">
                         <text class="oc-caption">视频编码器策略</text>
-                        <Select Size="ControlSize.Small" Options="@_encoderOptions" Value="@cfg.VideoEncoderPreference" ValueChanged="@(v => { cfg.VideoEncoderPreference = v; cfg.Save(); _rev.Value++; })" />
+                        <Select Size="ControlSize.Small" Options="@_encoderOptions" Value="@cfg.VideoEncoderPreference" ValueChanged="@(v => { cfg.VideoEncoderPreference = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                     </div>
                     <div class="oc-form-grid-2">
                         <Switch Label="录制时隐藏 OpenCap 窗口（防套娃入镜）" Checked="@cfg.ExcludeAppFromCapture" CheckedChanged="@(v => { cfg.ExcludeAppFromCapture = v; SaveAndApplyHw(); })" />
@@ -773,6 +893,11 @@
                     <div class="oc-form-grid-2">
                         <Switch Label="实时声纹说话人标签" Checked="@cfg.EnableLiveSpeakerTag" CheckedChanged="@(v => { cfg.EnableLiveSpeakerTag = v; SaveAndApplyHw(); })" />
                         <Switch Label="实时自动标点恢复" Checked="@cfg.EnableLivePunctuation" CheckedChanged="@(v => { cfg.EnableLivePunctuation = v; SaveAndApplyHw(); })" />
+                    </div>
+                    <div class="oc-col-tight">
+                        <text class="oc-caption">实时说话人分离引擎</text>
+                        <Select Size="ControlSize.Small" Options="@_liveSpeakerEngineOptions" Value="@cfg.LiveSpeakerEngine" ValueChanged="@(v => { cfg.LiveSpeakerEngine = v; SaveAndApplyHw(); })" />
+                        <text class="oc-caption">@(State.NemotronInstall.Value is not null ? "已检测到本地 NVIDIA Nemotron-3-Diarization：实时仅在系统音轨启用（16 kHz / ~1 MB 环形缓冲），麦克风单人直标「我」，避免双倍 CPU 占用。" : "本机未检测到 NVIDIA Nemotron-3-Diarization（可选本地插件），自动使用 Sherpa-ONNX CAM++ / ERes2Net。")</text>
                     </div>
                     <div class="oc-col-tight">
                         <text class="oc-caption">本地旗舰 / 二遍精校指定模型</text>
@@ -802,7 +927,7 @@
                                 <Badge Variant="@HotkeyBadgeVariant(recDiag.State)">@recDiag.Message</Badge>
                             </div>
                             <ShortcutRecorder Shortcut="@cfg.HotkeyRecord"
-                                              ShortcutChanged="@(s => { cfg.HotkeyRecord = s; cfg.Save(); ApplyHotkeys(cfg); })"
+                                              ShortcutChanged="@(s => { cfg.HotkeyRecord = s; _ = cfg.SaveAsync(); ApplyHotkeys(cfg); })"
                                               Bindings="@BuildOtherShortcutBindings(cfg, forRecord: true)"
                                               ResetShortcut="Ctrl+Alt+F9"
                                               IsModifierRequired="true"
@@ -819,7 +944,7 @@
                                 <Badge Variant="@HotkeyBadgeVariant(pauseDiag.State)">@pauseDiag.Message</Badge>
                             </div>
                             <ShortcutRecorder Shortcut="@cfg.HotkeyPause"
-                                              ShortcutChanged="@(s => { cfg.HotkeyPause = s; cfg.Save(); ApplyHotkeys(cfg); })"
+                                              ShortcutChanged="@(s => { cfg.HotkeyPause = s; _ = cfg.SaveAsync(); ApplyHotkeys(cfg); })"
                                               Bindings="@BuildOtherShortcutBindings(cfg, forRecord: false)"
                                               ResetShortcut="Ctrl+Alt+F10"
                                               IsModifierRequired="true"
@@ -965,7 +1090,7 @@
                         <div class="oc-col-tight">
                             <Switch Label="启动时自动检查新版本"
                                     Checked="@cfg.AutoCheckUpdates"
-                                    CheckedChanged="@(v => { cfg.AutoCheckUpdates = v; cfg.Save(); _rev.Value++; })" />
+                                    CheckedChanged="@(v => { cfg.AutoCheckUpdates = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                             <text class="oc-caption">通过 Releases latest/download/update.json 检查，免 API 限流，下载自动核验 SHA-256。</text>
                         </div>
                         <div class="oc-col-tight">
@@ -973,7 +1098,7 @@
                             <SegmentedControl Size="ControlSize.Small"
                                               Options="@_updateChannelOptions"
                                               Value="@cfg.UpdateChannel"
-                                              ValueChanged="@(v => { cfg.UpdateChannel = v; cfg.Save(); _rev.Value++; })" />
+                                              ValueChanged="@(v => { cfg.UpdateChannel = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
                         </div>
                     </div>
                     <text class="oc-caption oc-mono oc-truncate">@($"清单地址：{UpdateCheckEndpoints.LatestUpdateManifestUrl}")</text>
@@ -1073,7 +1198,7 @@
                 <div class="oc-set-section">
                     <text class="oc-h1">会议库存储目录</text>
                     <div class="oc-row">
-                        <Input Value="@cfg.LibraryDir" ValueChanged="@(v => { cfg.LibraryDir = v; cfg.Save(); State.RefreshLibrary(); })" Size="ControlSize.Small" Class="flex-1" />
+                        <Input Value="@cfg.LibraryDir" ValueChanged="@(v => { cfg.LibraryDir = v; _ = cfg.SaveAsync(); State.RefreshLibrary(); })" Size="ControlSize.Small" Class="flex-1" />
                         <Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(e => _ = PickLibraryDirAsync())">
                             <text>选择目录</text>
                         </Button>
@@ -1082,6 +1207,10 @@
                             <text>打开</text>
                         </Button>
                     </div>
+                    <Switch Label="删除会议移至回收站（关闭则直接永久删除）"
+                            Checked="@cfg.MoveDeletedToRecycleBin"
+                            CheckedChanged="@(v => { cfg.MoveDeletedToRecycleBin = v; _ = cfg.SaveAsync(); _rev.Value++; })" />
+                    <text class="oc-caption">开启后在「会议与剪辑」删除会议会先移入系统回收站 / 废纸篓，误删可恢复；若系统回收站不可用会弹出错误提示，绝不会静默永久删除。</text>
                 </div>
 
                 <div class="oc-set-section">
@@ -1276,6 +1405,13 @@
         new("quality", "高画质 (30fps)")
     ];
 
+    private static readonly IReadOnlyList<SelectOption> _liveSpeakerEngineOptions =
+    [
+        new("auto", "自动（优先实时 NVIDIA Nemotron-3-Diarization）"),
+        new("nemotron", "NVIDIA Nemotron-3-Diarization（实时 · 重叠增强）"),
+        new("sherpa", "Sherpa-ONNX CAM++ / ERes2Net（省 CPU · 音色库）")
+    ];
+
     private static readonly IReadOnlyList<SelectOption> _encoderOptions =
     [
         new("automatic", "自动（优先硬件编码）"),
@@ -1370,7 +1506,7 @@
 
     private void SaveAndApplyHw()
     {
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
         State.Recorder.ApplyHardwarePreferences();
         _rev.Value++;
     }
@@ -1396,7 +1532,7 @@
     {
         State.Settings.ModelDir = dir;
         Environment.SetEnvironmentVariable("OPENCAP_MODEL_DIR", dir);
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
     }
 
     private async Task PickModelDirAsync()
@@ -1413,7 +1549,7 @@
         string? p = await AppHost.PickFolderAsync("选择会议保存目录");
         if (string.IsNullOrWhiteSpace(p)) return;
         State.Settings.LibraryDir = p;
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
         State.RefreshLibrary();
         _rev.Value++;
     }
@@ -1423,7 +1559,7 @@
         string? p = await AppHost.PickOpenFileAsync("选择本地音频增强动态库");
         if (string.IsNullOrWhiteSpace(p)) return;
         State.Settings.Dsp.LocalPluginLibraryPath = p;
-        State.Settings.Save();
+        _ = State.Settings.SaveAsync();
         _rev.Value++;
     }
 
@@ -1469,7 +1605,7 @@
 
     private void ApplyAppearance(AppSettings cfg)
     {
-        cfg.Save();
+        _ = cfg.SaveAsync();
         AppThemeController.Apply(cfg.Theme, cfg.UiDensity, cfg.MotionLevel);
         _rev.Value++;
     }
@@ -1497,7 +1633,7 @@
     private void SelectAiProfile(AppSettings cfg, AiProfile profile)
     {
         cfg.SyncLegacyAiFields(profile);
-        cfg.Save();
+        _ = cfg.SaveAsync();
         _aiKeyDraft.Value = State.Secrets.GetAiKey(profile);
         _aiStatus.Value = $"已切换至「{profile.Name}」";
         _rev.Value++;
@@ -1521,7 +1657,7 @@
     {
         cfg.AiProfiles.Remove(active);
         AiProfile next = cfg.EnsureActiveAiProfile();
-        cfg.Save();
+        _ = cfg.SaveAsync();
         _aiKeyDraft.Value = State.Secrets.GetAiKey(next);
         _aiStatus.Value = "已删除配置。";
         _rev.Value++;
@@ -1552,7 +1688,7 @@
         if (ch is not null)
         {
             cfg.ActiveAsrChannelId = ch.Id;
-            cfg.Save();
+            _ = cfg.SaveAsync();
             _asrKeyDraft.Value = State.Secrets.GetAsrKey(ch);
             _asrHealthStatus.Value = "";
             State.Recorder.UpdateLiveStatusText();
@@ -1565,6 +1701,37 @@
     {
         _asrKeyDraft.Value = secret;
         _ = State.Secrets.SaveAsrKeyAsync(cfg, channel, secret);
+    }
+
+    private void SelectTermProfile(AppSettings cfg, string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId)) return;
+        cfg.ActiveTermProfileId = profileId;
+        TermProfile active = cfg.EnsureActiveTermProfile();
+        _glossaryDraft.Value = AppSettings.FormatGlossaryEntries(active.Entries);
+        SaveAndApplyHw();
+    }
+
+    private void AddTermProfile(AppSettings cfg)
+    {
+        var added = new TermProfile
+        {
+            Name = $"场景 {cfg.TermProfiles.Count + 1}",
+            Description = "项目/客户/参会人专属修正词表",
+            Hotwords = "",
+            Entries = []
+        };
+        cfg.TermProfiles.Add(added);
+        SelectTermProfile(cfg, added.Id);
+    }
+
+    private void DeleteTermProfile(AppSettings cfg, TermProfile active)
+    {
+        if (cfg.TermProfiles.Count <= 1) return;
+        cfg.TermProfiles.Remove(active);
+        TermProfile next = cfg.EnsureActiveTermProfile();
+        _glossaryDraft.Value = AppSettings.FormatGlossaryEntries(next.Entries);
+        SaveAndApplyHw();
     }
 
     private void OnGlossaryChanged(string text)
@@ -1596,7 +1763,7 @@
             if (string.IsNullOrWhiteSpace(active.Model) && active.CachedModels.Count > 0)
                 active.Model = active.CachedModels[0];
             cfg.SyncLegacyAiFields(active);
-            cfg.Save();
+            _ = cfg.SaveAsync();
             _aiStatus.Value = $"连接成功！已拉取 {active.CachedModels.Count} 个可用模型。";
             AppHost.Toast("AI 连接测试通过", $"已获取 {active.CachedModels.Count} 个模型", ToastTone.Success);
             _rev.Value++;
@@ -1680,7 +1847,8 @@
         try
         {
             float[] emb = await VoiceprintService.ExtractFromMediaAsync(path, spkModel);
-            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(name, emb, spkModel.EmbeddingFileName, $"导入自 {Path.GetFileName(path)}");
+            string embSha = VoiceprintLibrary.ComputeFileSha256Cached(Path.Combine(spkModel.Directory, spkModel.EmbeddingFileName));
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(name, emb, spkModel.EmbeddingFileName, $"导入自 {Path.GetFileName(path)}", embSha);
             State.RefreshVoiceprints();
             _vpNameDraft.Value = "";
             _vpEnrollPct.Value = 100;
@@ -1782,7 +1950,7 @@
                 threshold: 0.55f,
                 progress: new Progress<string>(msg => UiDispatcher.Post(() => _vpStatus.Value = msg)),
                 knownProfiles: State.Voiceprints.GetSnapshot(),
-                includeAllTracks: true);
+                includeAllTracks: false);
             State.Store.SaveTranscript(detail.Meta, detail.Segments);
             _vpEnrollPct.Value = 100;
             await LoadMeetingSpeakersForVoiceprintsAsync(folderPath);
@@ -1812,7 +1980,8 @@
         try
         {
             float[] emb = await VoiceprintService.ExtractFromMediaAsync(mediaPath, spkModel, cand.Ranges);
-            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"选人自「{_vpLoadedMeeting.Meta.Title}」");
+            string embSha = VoiceprintLibrary.ComputeFileSha256Cached(Path.Combine(spkModel.Directory, spkModel.EmbeddingFileName));
+            VoiceprintProfile saved = State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"选人自「{_vpLoadedMeeting.Meta.Title}」", embSha);
             // Sync renamed speaker back to the meeting transcript too!
             if (!string.Equals(cand.RawSpeaker, targetName, StringComparison.Ordinal))
             {
@@ -1859,7 +2028,8 @@
                 try
                 {
                     float[] emb = await VoiceprintService.ExtractFromMediaAsync(mediaPath, spkModel, cand.Ranges);
-                    State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"批量选人自「{_vpLoadedMeeting.Meta.Title}」");
+                    string embSha = VoiceprintLibrary.ComputeFileSha256Cached(Path.Combine(spkModel.Directory, spkModel.EmbeddingFileName));
+                    State.Voiceprints.EnrollOrUpdate(targetName, emb, spkModel.EmbeddingFileName, $"批量选人自「{_vpLoadedMeeting.Meta.Title}」", embSha);
                     if (!string.Equals(cand.RawSpeaker, targetName, StringComparison.Ordinal))
                     {
                         foreach (SimpleSegment s in _vpLoadedMeeting.Segments)
